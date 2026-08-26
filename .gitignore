@@ -1,0 +1,24 @@
+# 本地各端目录（master 分支作为 Release 门户，不跟踪各端源码）
+android/
+desktop/
+server/
+server-node/
+web/
+docs/
+scripts/
+backup/
+tmp/
+syncclipboard-client/
+.artifacts/
+
+# 操作系统与通用配置
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# IDE 与临时文件
+.idea/
+.vscode/
+*.swp
+*.tmp
