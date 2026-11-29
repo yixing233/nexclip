@@ -213,7 +213,10 @@ export class AnnotationEditor {
 
     this.stage.on("mousedown touchstart", (e) => this.onDown(e));
     this.stage.on("mousemove touchmove", (e) => this.onMove(e));
-    this.stage.on("mouseup touchend", () => this.onUp());
+    this.stage.on("mouseup touchend", (e) => {
+      if (this.tool === "line" && this.drawing) this.onMove(e);
+      this.onUp();
+    });
     this.stage.on("contextmenu", (e) => e.evt.preventDefault());
   }
 
@@ -347,18 +350,29 @@ export class AnnotationEditor {
     } else if (node instanceof Konva.Line && node.getLayer() === this.layer) {
       node.stroke(c.color);
       node.strokeWidth(c.strokeWidth);
-      node.dash(this.lineDash());
+      if (node.getAttr("__tool") === "line") node.setAttrs(this.lineStrokeStyle());
     }
     this.layer.batchDraw();
   }
 
-  private lineDash(): number[] | undefined {
+  private lineStrokeStyle() {
     const w = Math.max(1, this.config.strokeWidth);
-    switch (this.config.lineStyle) {
-      case "dotted": return [0.1, w * 2.2];
-      case "dashed": return [w * 3, w * 2.2];
-      default: return undefined;
+    const dotted = this.config.lineStyle === "dotted";
+    return {
+      // 零长度虚线段配圆端点生成正圆;空数组显式清除旧线型。
+      dash: dotted ? [0, w * 2.2] : this.config.lineStyle === "dashed" ? [w * 3, w * 2.2] : [],
+      lineCap: dotted ? "round" as const : "butt" as const,
+    };
+  }
+
+  private linePoints(x0: number, y0: number, x1: number, y1: number): number[] {
+    // Canvas 不描画完全重合的端点;极短路径让单击也留下一个圆点。
+    if (x0 === x1 && y0 === y1 && this.config.lineStyle === "dotted") {
+      return [x0, y0, x0 + 0.01, y0];
     }
+    return this.config.lineShape === "wavy"
+      ? this.wavyPoints(x0, y0, x1, y1)
+      : [x0, y0, x1, y1];
   }
 
   // ---- 效果底图缓存(按 intensity 重建) ----
@@ -546,10 +560,10 @@ export class AnnotationEditor {
       }
       case "line": {
         const node = new Konva.Line({
-          points: [pos.x, pos.y, pos.x, pos.y],
+          points: this.linePoints(pos.x, pos.y, pos.x, pos.y),
           stroke: this.config.color,
           strokeWidth: this.config.strokeWidth,
-          dash: this.lineDash(),
+          ...this.lineStrokeStyle(),
         });
         this.layer.add(node);
         this.drawing = node;
@@ -740,7 +754,7 @@ export class AnnotationEditor {
       default:
         return;
     }
-    (this.drawing as Konva.Shape).draw();
+    this.drawing?.getLayer()?.batchDraw();
   }
 
   /** 波形线点生成(flashot lineShape=wavy 的等价实现) */
@@ -852,8 +866,8 @@ export class AnnotationEditor {
         node.globalCompositeOperation() !== "destination-out" &&
         (this.tool === "line" || (this.tool === "highlight" && this.config.highlightMode === "straight"));
       if (isStraight) {
-        if (this.tool === "line" && this.config.lineShape === "wavy") {
-          node.points(this.wavyPoints(s.x, s.y, pos.x, pos.y) as never);
+        if (this.tool === "line") {
+          node.points(this.linePoints(s.x, s.y, pos.x, pos.y));
         } else {
           node.points([s.x, s.y, pos.x, pos.y] as never);
         }
@@ -861,7 +875,7 @@ export class AnnotationEditor {
         // 画笔/自由高亮/橡皮:逐点追加
         node.points([...(node.points() as number[]), pos.x, pos.y] as never);
       }
-      node.draw();
+      this.layer.batchDraw();
       return;
     }
     if (node instanceof Konva.Rect) {
@@ -1053,6 +1067,17 @@ export class AnnotationEditor {
       for (const raw of data.nodes) {
         // Konva.Node.create 需要完整节点 JSON;此处用 stage 临时创建后取出
         const tmp = Konva.Node.create(JSON.stringify(raw)) as Konva.Node;
+        if (tmp instanceof Konva.Line && tmp.getAttr("__tool") === "line") {
+          const dash = tmp.dash();
+          if (dash?.length === 2 && dash[0] <= 0.1) {
+            tmp.dash([0, Math.max(1, tmp.strokeWidth()) * 2.2]);
+            tmp.lineCap("round");
+            const points = tmp.points();
+            if (points.length === 4 && points[0] === points[2] && points[1] === points[3]) {
+              tmp.points([points[0], points[1], points[0] + 0.01, points[1]]);
+            }
+          }
+        }
         this.layer.add(tmp as Konva.Shape);
         // 保持可选中/可删除语义
         if (!(tmp instanceof Konva.Group)) tmp.draggable(false);
