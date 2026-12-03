@@ -307,9 +307,9 @@ export default function ClipboardPopup() {
   }, []);
 
   // Refresh the loaded range so search, pinyin and category filtering stay authoritative.
-  const refreshCurrent = useCallback(async () => {
+  const refreshCurrent = useCallback(async (preserveScroll = rememberScroll) => {
     if (category === "chat") return;
-    const keep = rememberScroll ? captureBookmark(listRef.current, loadedCount.current) : undefined;
+    const keep = preserveScroll ? captureBookmark(listRef.current, loadedCount.current) : undefined;
     restoringScroll.current = true;
     fetchingMore.current = false;
     setLoadingMore(false);
@@ -482,18 +482,7 @@ export default function ClipboardPopup() {
                 onSelect={() => setSelectedId(item.id)}
                 onCopy={() => void copy(item)}
                 onPaste={() => void paste(item)}
-                onEdited={(text) => {
-                  setItems((prev) =>
-                    prev.map((it) => (it.id === item.id ? { ...it, text } : it)),
-                  );
-                  void historyUpdateText(item.id, text);
-                }}
-                onRemark={(remark) => {
-                  setItems((prev) =>
-                    prev.map((it) => (it.id === item.id ? { ...it, remark } : it)),
-                  );
-                  void historyUpdateRemark(item.id, remark);
-                }}
+                onUpdated={() => { void refreshCurrent(true).catch(console.error); }}
                 onToggleStar={() =>
                   void historyToggleStar(item.id, !item.starred).then(() => {
                     setItems((prev) =>
@@ -590,7 +579,7 @@ function ToolbarButton({
 }
 
 function EntryCard({
-  item, selected, onSelect, onCopy, onPaste, onToggleStar, onDelete, onEdited, onRemark,
+  item, selected, onSelect, onCopy, onPaste, onToggleStar, onDelete, onUpdated,
 }: {
   item: HistoryItem;
   selected: boolean;
@@ -599,8 +588,7 @@ function EntryCard({
   onPaste: () => void;
   onToggleStar: () => void;
   onDelete: () => void;
-  onEdited: (text: string) => void;
-  onRemark: (remark: string | null) => void;
+  onUpdated: () => void;
 }) {
   const [hover, setHover] = useState(false);
   const [smart, setSmart] = useState<SmartAction | null>(null);
@@ -608,6 +596,7 @@ function EntryCard({
   const [editText, setEditText] = useState(item.text ?? "");
   const [remarking, setRemarking] = useState(false);
   const [remarkText, setRemarkText] = useState(item.remark ?? "");
+  const [savingRemark, setSavingRemark] = useState(false);
 
   // 菜单打开时检测智能动作(完整元数据,不受开关门控)
   const detectSmart = useCallback(() => {
@@ -786,7 +775,7 @@ function EntryCard({
         onOk={async () => {
           try {
             await historyUpdateText(item.id, editText);
-            onEdited(editText);
+            onUpdated();
           } catch (e) {
             console.error(e);
           }
@@ -808,9 +797,19 @@ function EntryCard({
         open={remarking}
         okText="保存"
         cancelText="取消"
+        confirmLoading={savingRemark}
         onOk={async () => {
-          await onRemark(remarkText.trim() || null);
-          setRemarking(false);
+          setSavingRemark(true);
+          try {
+            await historyUpdateRemark(item.id, remarkText.trim() || null);
+            setRemarking(false);
+            onUpdated();
+          } catch (error) {
+            console.error("备注保存失败", error);
+            void message.error("备注保存失败");
+          } finally {
+            setSavingRemark(false);
+          }
         }}
         onCancel={() => setRemarking(false)}
         width={380}
@@ -990,11 +989,16 @@ function EntryBody({ item }: { item: HistoryItem }) {
     );
   }
   const text = item.text ?? "";
-  const isUrl = /^https?:\/\//.test(text);
+  const remark = item.remark?.trim();
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-      {isUrl && <Icon name="link" size={13} style={{ flexShrink: 0 }} />}
-      <Tooltip title={text} placement="top" mouseEnterDelay={0.4}>
+    <Tooltip
+      title={<span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</span>}
+      placement="top"
+      mouseEnterDelay={0.4}
+      styles={{ body: { maxHeight: 240, overflow: "auto", userSelect: "none" } }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        {item.isLink && <Icon name="link" size={13} style={{ flexShrink: 0 }} />}
         <span
           style={{
             fontSize: 13,
@@ -1004,10 +1008,10 @@ function EntryBody({ item }: { item: HistoryItem }) {
             textOverflow: "ellipsis",
           }}
         >
-          {text}
+          {remark || text}
         </span>
-      </Tooltip>
-    </div>
+      </div>
+    </Tooltip>
   );
 }
 

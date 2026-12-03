@@ -3,7 +3,7 @@
 //! 移植自 C# ClipboardMonitor 的防御工程(裁剪至无 UI 依赖):
 //! - WM_CLIPBOARDUPDATE 触发 → 记录序列号 → 150ms 后序列号未变才捕获(去抖);
 //! - 2s 轮询兜底(GetClipboardSequenceNumber 短路,零开销检查);
-//! - 防回环:跳过 writer 写入的序列号;
+//! - 防回环:跳过历史条目回写的序列号;
 //! - 熔断:OpenClipboard 连续失败(剪贴板被独占)时退避;
 //! - 过滤:远程控制应用 + 用户自定义进程名。
 
@@ -307,7 +307,13 @@ fn run_capture_worker(
         }
         // 去抖:等待 150ms 后序列号未变才捕获(连续复制时只取最后一次)
         std::thread::sleep(std::time::Duration::from_millis(DEBOUNCE_MS));
-        if unsafe { GetClipboardSequenceNumber() } != seq {
+        if unsafe { GetClipboardSequenceNumber() } != seq
+            || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst)
+        {
+            continue;
+        }
+        if super::writer::is_history_write(seq) {
+            mark_captured(seq);
             continue;
         }
         // 捕获放短命线程执行:GetClipboardData 可能被挂起的延迟渲染 owner

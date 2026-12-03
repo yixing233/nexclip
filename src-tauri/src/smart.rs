@@ -71,8 +71,11 @@ fn re(pattern: &str) -> regex::Regex {
 /// 检测入口。forToast=true 时按开关过滤(列表卡片色块始终要完整元数据)。
 pub fn detect(raw_text: &str, toggles: SmartToggles, for_toast: bool) -> Option<SmartAction> {
     let text = raw_text.trim();
-    if text.is_empty() || text.chars().count() > 2000 {
+    if text.is_empty() {
         return None;
+    }
+    if text.chars().take(2001).count() > 2000 {
+        return if !for_toast || toggles.url { detect_general_url(text) } else { None };
     }
 
     // 1. 颜色
@@ -480,25 +483,78 @@ fn detect_netdisk(text: &str) -> Option<SmartAction> {
 
 // ---- 通用网址 ----
 
-fn detect_general_url(text: &str) -> Option<SmartAction> {
-    let lower = text.to_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+pub(crate) fn parse_web_link(text: &str) -> Option<reqwest::Url> {
+    let text = text.trim();
+    let explicit = text
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || text
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+    let address = if explicit { text.split_once("://")?.1 } else { text };
+    let authority = address.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || text.contains('\\') {
         return None;
     }
-    let url = text.trim();
-    let host = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split(['/', '?', ':']).next())
-        .unwrap_or("");
-    let title = if !host.is_empty() {
-        format!("访问 {host}")
+    if !explicit && !authority.contains(['.', ':']) && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if text.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+
+    let raw_host = authority.rsplit('@').next()?;
+    let url = if explicit {
+        reqwest::Url::parse(text).ok()?
+    } else if let Ok(ip) = address.parse::<std::net::Ipv6Addr>() {
+        reqwest::Url::parse(&format!("http://[{ip}]")).ok()?
     } else {
-        "打开网页链接".into()
+        if authority.contains('@') || authority.ends_with(':') {
+            return None;
+        }
+        let host_without_port = raw_host.split(':').next()?;
+        let scheme = if raw_host.starts_with('[')
+            || host_without_port.parse::<std::net::Ipv4Addr>().is_ok()
+            || host_without_port.eq_ignore_ascii_case("localhost")
+        {
+            "http"
+        } else {
+            "https"
+        };
+        reqwest::Url::parse(&format!("{scheme}://{text}")).ok()?
     };
+
+    let host = url.host_str()?;
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        raw_host.split(':').next()?.parse::<std::net::Ipv4Addr>().ok()?;
+    } else if !host.starts_with('[') && !is_web_domain(host, explicit) {
+        return None;
+    }
+    Some(url)
+}
+
+fn is_web_domain(host: &str, explicit: bool) -> bool {
+    let domain = host.strip_suffix('.').unwrap_or(host);
+    if domain.len() > 253 || !domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return false;
+    }
+    explicit || domain == "localhost" || domain.rsplit_once('.').is_some_and(|(_, suffix)| {
+        suffix.starts_with("xn--")
+            || (suffix.len() >= 2 && suffix.bytes().all(|byte| byte.is_ascii_alphabetic()))
+    })
+}
+
+fn detect_general_url(text: &str) -> Option<SmartAction> {
+    let url = parse_web_link(text)?;
     Some(SmartAction {
         kind: SmartKind::Url,
-        title,
+        title: format!("访问 {}", url.host_str()?),
         subtitle: url.to_string(),
         primary: SmartActionSpec { kind: "open_url".into(), arg: url.to_string() },
         secondary: None,
@@ -563,9 +619,38 @@ mod tests {
 
     #[test]
     fn general_url() {
-        let a = detect("https://example.com/page?x=1", ALL, false).unwrap();
-        assert!(matches!(a.kind, SmartKind::Url));
-        assert_eq!(a.title, "访问 example.com");
+        for (input, expected) in [
+            ("https://example.com/page?x=1", "https://example.com/page?x=1"),
+            (" HTTP://Example.COM:8080/ ", "http://example.com:8080/"),
+            ("example.com", "https://example.com/"),
+            ("example.com:80/path", "https://example.com:80/path"),
+            ("例子.测试", "https://xn--fsqu00a.xn--0zwm56d/"),
+            ("192.0.2.1", "http://192.0.2.1/"),
+            ("192.0.2.1:443/path", "http://192.0.2.1:443/path"),
+            ("2001:db8::1", "http://[2001:db8::1]/"),
+            ("[2001:db8::1]:8080/api", "http://[2001:db8::1]:8080/api"),
+            ("localhost:3000", "http://localhost:3000/"),
+        ] {
+            let action = detect(input, ALL, false).unwrap_or_else(|| panic!("Expected link: {input}"));
+            assert_eq!(action.kind, SmartKind::Url, "{input}");
+            assert_eq!(action.primary.arg, expected, "{input}");
+        }
+
+        for input in [
+            "https://",
+            "http:///example.com",
+            "https://example.com prose",
+            "ftp://example.com",
+            "me@example.com",
+            "1234",
+            "192.168",
+            "999.0.0.1",
+            "example.com:65536",
+            "-example.com",
+            r"C:\folder\example.com",
+        ] {
+            assert!(parse_web_link(input).is_none(), "{input}");
+        }
     }
 
     #[test]

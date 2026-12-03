@@ -391,16 +391,15 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
                     let guard = guard.lock().unwrap_or_else(|p| p.into_inner());
                     guard
                         .history
-                        .query(None, None, false, true, 5, 0)
+                        .query(None, None, false, true, 1, 0)
                         .ok()
-                        .and_then(|rows| {
-                            rows.into_iter()
-                                .find(|r| r.text.as_deref().is_some_and(|t| t.starts_with("http")))
-                        })
-                        .and_then(|r| r.text)
+                        .and_then(|rows| rows.into_iter().next())
+                        .and_then(|row| row.text)
+                        .as_deref()
+                        .and_then(crate::smart::parse_web_link)
                 };
                 if let Some(url) = url {
-                    let _ = std::process::Command::new("explorer").arg(&url).spawn();
+                    let _ = std::process::Command::new("explorer").arg(url.as_str()).spawn();
                 }
             }
             platform::hotkey::HotkeyAction::Topmost => {
@@ -493,7 +492,7 @@ fn setup_tray(app: &AppHandle) {
             _ => {}
         });
     if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+        builder = builder.icon(rounded_tray_icon(icon));
     }
     builder
         .on_tray_icon_event(|tray, event| {
@@ -508,6 +507,48 @@ fn setup_tray(app: &AppHandle) {
         .build(app)
         .map(|_| ())
         .unwrap_or_else(|e| log::error!("托盘创建失败: {e}"));
+}
+
+fn rounded_tray_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let (width, height) = (icon.width(), icon.height());
+    let radius = width.min(height) as f32 * 0.25;
+    let (half_width, half_height) = (width as f32 / 2.0, height as f32 / 2.0);
+    let mut rgba = icon.rgba().to_vec();
+
+    for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        let x = (index % width as usize) as f32 + 0.5;
+        let y = (index / width as usize) as f32 + 0.5;
+        let dx = (x - half_width).abs() - (half_width - radius);
+        let dy = (y - half_height).abs() - (half_height - radius);
+        if dx > 0.0 && dy > 0.0 {
+            let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+            pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
+        }
+    }
+
+    tauri::image::Image::new_owned(rgba, width, height)
+}
+
+#[cfg(test)]
+mod tray_icon_tests {
+    use super::rounded_tray_icon;
+    use tauri::image::Image;
+
+    #[test]
+    fn tray_icon_has_smooth_transparent_corners_at_small_sizes() {
+        for size in [16, 20, 24, 32] {
+            let source = Image::new_owned([16, 24, 32, 200].repeat(size * size), size as u32, size as u32);
+            let rounded = rounded_tray_icon(&source);
+            let alpha = |x: usize, y: usize| rounded.rgba()[(y * size + x) * 4 + 3];
+
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                assert_eq!(alpha(x, y), 0, "corner at {size}px");
+            }
+            assert_eq!(alpha(size / 2, 0), 200, "edge at {size}px");
+            assert_eq!(alpha(size / 2, size / 2), 200, "center at {size}px");
+            assert!(rounded.rgba().chunks_exact(4).any(|pixel| (1..200).contains(&pixel[3])));
+        }
+    }
 }
 
 /// 构建托盘菜单(截图项显示当前设置的热键)。

@@ -1,10 +1,10 @@
 //! 剪贴板写入:专用线程 + OpenClipboard 竞争重试。
 //!
 //! 约束(旧版 ClipboardWriter 踩坑):SetClipboardData 是跨进程 OLE 调用、
-//! 无超时,绝不能在 GUI 线程直接调用;写入完成后记录剪贴板序列号,
-//! 监听端据此跳过自己写的内容(防回环)。所有权移交系统,无需保活。
+//! 无超时,绝不能在 GUI 线程直接调用。回写历史条目时记录序列号,
+//! 监听端据此跳过回写。所有权移交系统,无需保活。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ pub enum WritePayload {
 
 struct Job {
     payload: WritePayload,
+    skip_capture: bool,
     reply: mpsc::Sender<Result<(), String>>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
@@ -49,8 +50,12 @@ static WRITER_RX: OnceLock<Arc<Mutex<mpsc::Receiver<Job>>>> = OnceLock::new();
 static WRITER_GEN: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-/// 自己最后一次写入后的剪贴板序列号(监听端防回环)。
-pub static LAST_SELF_SEQ: Mutex<u32> = Mutex::new(0);
+/// 上一次历史条目回写的序列号。
+static LAST_HISTORY_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn is_history_write(seq: u32) -> bool {
+    seq != 0 && seq == LAST_HISTORY_WRITE_SEQ.load(Ordering::SeqCst)
+}
 
 /// 启动写入线程。
 pub fn start() {
@@ -83,11 +88,6 @@ fn spawn_writer(generation: u64) {
                     }
                     let result = if job.expired() { Err("写入请求已过期".into()) }
                         else { unsafe { write(&job) } };
-                    // 记录序列号(成功或失败都刷新一次读数,失败也可能动了剪贴板)
-                    unsafe {
-                        let seq = GetClipboardSequenceNumber();
-                        *LAST_SELF_SEQ.lock().unwrap_or_else(|p| p.into_inner()) = seq;
-                    }
                     let _ = job.reply.send(result);
                 }
                 Err(_) => return,
@@ -99,11 +99,19 @@ fn spawn_writer(generation: u64) {
 
 /// 提交一次写入,阻塞等待结果(带超时兜底,防止剪贴板被独占时调用方卡死)。
 pub fn submit(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
+    enqueue(payload, timeout_ms, false)
+}
+
+pub fn submit_history(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
+    enqueue(payload, timeout_ms, true)
+}
+
+fn enqueue(payload: WritePayload, timeout_ms: u64, skip_capture: bool) -> Result<(), String> {
     let tx = WRITER_TX.get().ok_or("写入线程未启动")?;
     let gen_before = WRITER_GEN.load(Ordering::SeqCst);
     let (reply_tx, reply_rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    tx.send(Job { payload, reply: reply_tx, deadline: Instant::now() + Duration::from_millis(timeout_ms), cancelled: cancelled.clone() })
+    tx.send(Job { payload, skip_capture, reply: reply_tx, deadline: Instant::now() + Duration::from_millis(timeout_ms), cancelled: cancelled.clone() })
         .map_err(|_| "写入线程已退出")?;
     match reply_rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
         Ok(r) => r,
@@ -143,7 +151,7 @@ unsafe fn write(job: &Job) -> Result<(), String> {
     }
 
     let result = if job.expired() { Err("写入请求已过期".into()) }
-        else { write_locked(&prepared) };
+        else { write_locked(&prepared, job.skip_capture) };
     let _ = CloseClipboard();
     result
 }
@@ -186,7 +194,7 @@ fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
     }
 }
 
-unsafe fn write_locked(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+unsafe fn write_locked(formats: &[(u32, Vec<u8>)], skip_capture: bool) -> Result<(), String> {
     EmptyClipboard().map_err(|e| e.to_string())?;
     let mut written = false;
     let mut last_error = String::new();
@@ -195,6 +203,10 @@ unsafe fn write_locked(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
             Ok(()) => written = true,
             Err(e) => last_error = e,
         }
+    }
+    if skip_capture {
+        // 必须在释放剪贴板之前记录,避免误标随后由其他应用写入的序列号。
+        LAST_HISTORY_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
     }
     if written { Ok(()) } else { Err(last_error) }
 }
@@ -311,6 +323,7 @@ mod tests {
         let (reply, _) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut job = Job { payload: WritePayload::Text { text: "hello".into(), html: None },
+            skip_capture: false,
             reply, deadline: Instant::now() + Duration::from_secs(1), cancelled: cancel.clone() };
         assert!(!job.expired());
         cancel.store(true, Ordering::SeqCst);

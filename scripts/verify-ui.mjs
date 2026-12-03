@@ -18,7 +18,7 @@ async function openPage(label = "main", width = 420) {
     state.history = Array.from({ length: 160 }, (_, index) => ({
       id: 160 - index, entryType: "Text", text: `history-${160 - index} sample`,
       html: null, imagePath: null, files: [], deviceId: "self", deviceName: "Desktop",
-      createdAt: now - index * 1000, origin: 0, starred: false, oversized: false, isManual: false,
+      createdAt: now - index * 1000, origin: 0, starred: false, remark: null, isLink: false, oversized: false, isManual: false,
     }));
     state.messages = Array.from({ length: 30 }, (_, index) => ({
       id: index + 1, entryType: "Text", text: `chat-${index + 1}`, imagePath: null,
@@ -49,14 +49,20 @@ async function openPage(label = "main", width = 420) {
         if (cmd === "settings_set") { Object.assign(state.settings, args.patch); return; }
         if (cmd === "history_query") {
           let rows = state.history.filter((row) => (!args.entryType || row.entryType === args.entryType)
-            && (!args.search || row.text?.includes(args.search)) && (!args.starredOnly || row.starred)
-            && (!args.urlOnly || row.text?.startsWith("https://")));
+            && (!args.search || row.text?.includes(args.search) || row.remark?.includes(args.search))
+            && (!args.starredOnly || row.starred) && (!args.urlOnly || row.isLink));
           rows = rows.slice(args.offset, args.offset + args.limit);
           if (state.delay[args.search]) await new Promise((resolve) => setTimeout(resolve, state.delay[args.search]));
           return rows;
         }
         if (cmd === "history_delete") { state.history = state.history.filter((row) => row.id !== args.id); return; }
         if (cmd === "history_toggle_star") { state.history.find((row) => row.id === args.id).starred = args.starred; return; }
+        if (cmd === "history_update_remark") {
+          const row = state.history.find((entry) => entry.id === args.id);
+          row.remark = args.remark;
+          if (args.remark) row.starred = true;
+          return;
+        }
         if (cmd === "chat_query") return [...state.messages];
         if (cmd === "transfer_files_query") return [...state.files];
         if (cmd === "devices_cached" || cmd === "sync_devices_refresh") return [{ id: "phone", name: "Phone", online: true }];
@@ -187,6 +193,44 @@ try {
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "paste_item").length), 0);
   results.push("Image preview blocks background Enter paste");
   await page.close();
+
+  const history = await openPage();
+  const card = history.locator('.entry-card[data-id="159"]');
+  const text = card.getByText("history-159 sample", { exact: true });
+  await text.dblclick();
+  assert.equal(await history.evaluate(() => window.getSelection().toString()), "");
+  assert.equal(await history.evaluate(() => getComputedStyle(document.querySelector('.entry-card[data-id="159"]')).userSelect), "none");
+  assert.deepEqual(await history.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "paste_item").map(({ args }) => args.id)), [159]);
+  results.push("Double-click pastes the selected history row without selecting text");
+
+  await text.click({ button: "right" });
+  await history.getByRole("menuitem", { name: "备注…" }).click();
+  const remarkDialog = history.getByRole("dialog", { name: "备注" });
+  await remarkDialog.getByRole("textbox").fill("  项目常用地址  ");
+  await remarkDialog.getByRole("button", { name: /^保\s*存$/ }).click();
+  const remark = card.getByText("项目常用地址", { exact: true });
+  await remark.waitFor();
+  assert.equal(await card.getByText("history-159 sample", { exact: true }).count(), 0);
+  await remark.hover();
+  await history.getByRole("tooltip").getByText("history-159 sample", { exact: true }).waitFor();
+  await history.locator('.ant-segmented-item').nth(6).click();
+  await remark.waitFor();
+  assert.equal(await history.locator('.entry-card[data-id]').count(), 1);
+  results.push("Saving a remark displays it, previews the original on hover, and adds the item to favorites");
+
+  await history.evaluate(() => {
+    const values = ["http://example.com", "https://example.com", "example.net", "192.0.2.1", "2001:db8::1"];
+    for (const [index, text] of values.entries()) {
+      Object.assign(fixture.history[index], { text, isLink: true });
+    }
+  });
+  await history.locator('.ant-segmented-item').nth(4).click();
+  await history.locator('.entry-card[data-id="156"]').waitFor();
+  assert.equal(await history.locator('.entry-card[data-id]').count(), 5);
+  assert.equal(await history.locator('.entry-card[data-id="159"] .lucide-link').count(), 1);
+  assert.equal(await history.locator('.entry-card[data-id="157"]').getByText("192.0.2.1").count(), 1);
+  results.push("Links view shows recognized schemes, domains and IP addresses with link icons");
+  await history.close();
 
   const toast = await openPage("toast", 360);
   await toast.waitForTimeout(250);

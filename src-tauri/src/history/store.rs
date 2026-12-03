@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::pinyin;
@@ -283,7 +284,7 @@ impl HistoryStore {
                 conds.push("starred = 1".to_string());
             }
             if url_only {
-                conds.push("(type = 'Text' AND (text LIKE 'http://%' OR text LIKE 'https://%'))".to_string());
+                conds.push("(type = 'Text' AND is_web_link(text))".to_string());
             }
             if !conds.is_empty() {
                 sql += " WHERE ";
@@ -781,15 +782,14 @@ impl HistoryStore {
     /// 更新条目自定义备注。若 remark 为空或纯空白则存为 NULL。
     pub fn update_remark(&self, id: i64, remark: Option<&str>) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            let conn = &inner.conn;
             let trimmed = remark.map(str::trim).filter(|s| !s.is_empty());
-            conn.execute(
-                "UPDATE entries SET remark = ?1 WHERE id = ?2",
+            let tx = inner.conn.transaction()?;
+            tx.execute(
+                "UPDATE entries SET remark = ?1, starred = CASE WHEN ?1 IS NULL THEN starred ELSE 1 END WHERE id = ?2",
                 params![trimmed, id],
             )?;
-            // 备注同样参与拼音检索,改完一并重算
-            refresh_search_blobs(conn, id)?;
-            Ok(())
+            refresh_search_blobs(&tx, id)?;
+            tx.commit()
         })
     }
 
@@ -849,6 +849,15 @@ fn map_io<T>(r: Result<T, std::io::Error>) -> Result<T, rusqlite::Error> {
 /// 只是崩溃时可能丢掉最后一个事务(对剪贴板历史完全可以接受)。
 fn open_connection(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(db_path)?;
+    conn.create_scalar_function(
+        "is_web_link",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let text = ctx.get_raw(0).as_str().ok();
+            Ok(text.and_then(crate::smart::parse_web_link).is_some())
+        },
+    )?;
     if let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
         // 储存目录在只读/网络盘等场景可能不支持 WAL:退回默认模式也要能用
         log::warn!("启用 WAL 失败,继续使用默认日志模式: {e}");
@@ -1632,11 +1641,16 @@ mod tests {
         store.update_text(1, "我的文档").unwrap();
         // "我的文档" 更新后按拼音可搜到
         assert_eq!(store.query(Some("wendang"), None, false, false, 500, 0).unwrap().len(), 1);
-        store.update_remark(1, Some("重要资料")).unwrap();
-        assert_eq!(store.query(Some("zhongyao"), None, false, false, 500, 0).unwrap().len(), 1);
-        // 空白备注落为 NULL
+        store.update_remark(1, Some(" 重要资料 ")).unwrap();
+        let starred = store.query(Some("zhongyao"), None, true, false, 500, 0).unwrap();
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].remark.as_deref(), Some("重要资料"));
+        assert_eq!(starred[0].text.as_deref(), Some("我的文档"));
         store.update_remark(1, Some("   ")).unwrap();
-        assert_eq!(store.find_by_hash("").unwrap(), None);
+        let updated = store.find_by_id(1).unwrap().unwrap();
+        assert_eq!(updated.remark, None);
+        assert!(updated.starred);
+        assert!(store.query(Some("zhongyao"), None, false, false, 500, 0).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1706,11 +1720,29 @@ mod tests {
     fn url_only_filter() {
         let dir = temp_dir("url");
         let store = HistoryStore::open(&dir).unwrap();
-        store.insert(&item(TYPE_TEXT, Some("https://github.com"), "PC")).unwrap();
-        store.insert(&item(TYPE_TEXT, Some("http://example.com/x"), "PC")).unwrap();
-        store.insert(&item(TYPE_TEXT, Some("plain text"), "PC")).unwrap();
-        let rows = store.query(None, None, false, true, 500, 0).unwrap();
-        assert_eq!(rows.len(), 2);
+        let entries = [
+            "https://github.com",
+            " HTTP://example.com/x ",
+            "example.com",
+            "192.0.2.1:8080",
+            "2001:db8::1",
+            "plain text",
+            "https://",
+        ];
+        for (index, text) in entries.into_iter().enumerate() {
+            let mut row = item(TYPE_TEXT, Some(text), "PC");
+            row.created_at_ticks += index as i64 * 10_000;
+            store.insert(&row).unwrap();
+        }
+        let rows = store.query(None, None, false, true, 10, 0).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_deref().unwrap()).collect::<Vec<_>>(),
+            entries[..5].iter().rev().copied().collect::<Vec<_>>()
+        );
+        let rows = store.query(Some("example.com"), None, false, true, 1, 1).unwrap();
+        assert_eq!(rows[0].text.as_deref(), Some(" HTTP://example.com/x "));
+        store.update_text(rows[0].id, "plain text").unwrap();
+        assert_eq!(store.query(Some("example.com"), None, false, true, 10, 0).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

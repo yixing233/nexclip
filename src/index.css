@@ -131,6 +131,7 @@ html[color-scheme="dark"] .chat-composer {
 }
 .entry-card {
   animation: entry-fade-up 0.22s ease-out both;
+  user-select: none;
 }
 
 /* 更新日志 Markdown 样式(紧凑,跟随主题色) */

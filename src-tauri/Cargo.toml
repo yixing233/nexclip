@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.1"
+version = "2.0.2"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -17,7 +17,7 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 log = { version = "0.4", features = ["std"] }

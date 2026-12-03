@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter};
 use crate::clipboard::files_meta as file_meta;
 use crate::clipboard::hash;
 use crate::history::{now_ticks, HistoryItem, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
-use crate::platform::monitor;
+use crate::platform::{monitor, writer};
 use crate::AppState;
 
 /// 捕获入口(剪贴板捕获工作线程内调用)。
@@ -74,6 +74,10 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         }
     };
     if unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() } != seq {
+        return;
+    }
+    if writer::is_history_write(seq) {
+        monitor::mark_captured(seq);
         return;
     }
     // 富文本开关关闭:只保留纯文本(与旧版 RichTextEnabled 语义一致)。

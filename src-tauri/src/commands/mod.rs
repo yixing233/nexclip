@@ -40,6 +40,7 @@ pub struct HistoryItemDto {
     pub origin: i32,
     pub starred: bool,
     pub remark: Option<String>,
+    pub is_link: bool,
     /// 图片原始体积超过同步上限(10MB):仅本地保存,不参与同步。
     pub oversized: bool,
     pub is_manual: bool,
@@ -98,6 +99,8 @@ pub(crate) fn to_dto_with_platform(
         origin: item.origin,
         starred: item.starred,
         remark: item.remark.clone(),
+        is_link: item.entry_type == crate::history::TYPE_TEXT
+            && item.text.as_deref().and_then(crate::smart::parse_web_link).is_some(),
         oversized: item.oversized,
         is_manual: item.is_manual(),
     }
@@ -950,7 +953,7 @@ pub async fn copy_item(state: State<'_, SharedState>, id: i64) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || {
         let item = item_by_id(&state, id)?;
         let rich_text = state.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
-        crate::platform::writer::submit(payload_from_item(&item, rich_text)?, 3000)
+        crate::platform::writer::submit_history(payload_from_item(&item, rich_text)?, 3000)
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -984,7 +987,7 @@ pub async fn paste_item(
             let item = item_by_id(&state2, id)?;
             let rich_text = state2.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
             let payload = payload_from_item(&item, rich_text)?;
-            crate::platform::writer::submit(payload, 3000)
+            crate::platform::writer::submit_history(payload, 3000)
         })
         .await.map_err(|e| e.to_string())??;
 

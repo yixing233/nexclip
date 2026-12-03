@@ -28,6 +28,7 @@ export interface HistoryItem {
   origin: number;
   starred: boolean;
   remark: string | null;
+  isLink: boolean;
   /** 图片原始体积超过 10MB:仅本地保存,不参与同步(可能只有降采样预览) */
   oversized: boolean;
   isManual: boolean;
