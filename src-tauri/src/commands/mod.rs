@@ -761,7 +761,7 @@ pub struct AppInfo {
 #[tauri::command]
 pub fn app_info() -> Result<AppInfo, String> {
     Ok(AppInfo {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: crate::VERSION.to_string(),
         os: format!("Windows {} 位", std::env::consts::ARCH.to_uppercase()),
     })
 }
@@ -865,7 +865,7 @@ pub async fn check_update(state: State<'_, SharedState>) -> Result<UpdateResultD
             guard.settings.server_url.clone(),
         )
     };
-    let current = env!("CARGO_PKG_VERSION").to_string();
+    let current = crate::VERSION.to_string();
     let r = crate::update::check(&source, &server_url, &current).await;
     crate::update::cache_result(&r);
     Ok(UpdateResultDto {
@@ -1294,7 +1294,7 @@ pub fn exec_spec(action: crate::smart::SmartActionSpec) -> Result<(), String> {
             }
             Ok(())
         }
-        "copy_text" => crate::platform::writer::submit(
+        "copy_text" => crate::platform::writer::submit_history(
             crate::platform::writer::WritePayload::Text { text: action.arg, html: None },
             3000,
         ),
@@ -1406,7 +1406,7 @@ pub async fn sync_send_file(
             guard.settings.device_name.clone(),
         )
     };
-    let file = crate::sync::api::upload_file(&server_url, &token, &file_path, &device_id, &device_name, "Windows", env!("CARGO_PKG_VERSION"), &targets)
+    let file = crate::sync::api::upload_file(&server_url, &token, &file_path, &device_id, &device_name, "Windows", crate::VERSION, &targets)
         .await
         .map_err(|e| e.to_string())?.ok_or("服务器返回的文件记录无效")?;
     let value = serde_json::to_value(&file).map_err(|e| e.to_string())?;

@@ -501,6 +501,32 @@ mod tests {
     }
 
     #[test]
+    fn hotfix_version_is_public_and_orders_between_patch_releases() {
+        assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION").replace('+', "."));
+        assert_eq!(compare_versions("2.0.3.1", "2.0.3"), 1);
+        assert_eq!(compare_versions("2.0.3", "2.0.3.1"), -1);
+        assert_eq!(compare_versions("2.0.3.1", "2.0.3.1"), 0);
+        assert_eq!(compare_versions("2.0.3.10", "2.0.3.9"), 1);
+        assert_eq!(compare_versions("2.0.4", "2.0.3.1"), 1);
+        assert_eq!(compare_versions("2.0.3.1", "2.0.4"), -1);
+    }
+
+    #[test]
+    fn both_channels_recognize_hotfix_without_offering_older_releases() {
+        let mut release = tauri_release();
+        release["tag_name"] = Value::String("v2.0.3.1".into());
+        release["assets"][0]["name"] = Value::String("NexClip_Tauri_2.0.3.1_x64-setup.exe".into());
+        release["assets"][0]["browser_download_url"] = Value::String("https://example.com/NexClip_Tauri_2.0.3.1_x64-setup.exe".into());
+        let manifest = serde_json::json!({ "windowsTauri": {
+            "version": "2.0.3.1", "filename": "NexClip_Tauri_2.0.3.1_x64-setup.exe"
+        }});
+        for (current, expected) in [("2.0.3", true), (crate::VERSION, false), ("2.0.4", false)] {
+            assert_eq!(github_release_result(&release, current).unwrap().has_update, expected);
+            assert_eq!(direct_release_result(&manifest, "https://example.com", current).unwrap().has_update, expected);
+        }
+    }
+
+    #[test]
     fn platform_notes_extraction() {
         let body = "## Windows\r\n### 剪贴板\r\n- 修复粘贴\r\n\r\n### 托盘\r\n- 优化图标\r\n\r\n## Android\r\n- 其他改动";
         assert_eq!(

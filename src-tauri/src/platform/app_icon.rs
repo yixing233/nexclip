@@ -16,11 +16,27 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON};
 
 /// 获取或提取应用图标,返回本地 PNG 路径(失败返回 None)。
 pub fn get_or_create(executable_path: &str) -> Option<String> {
+    if let Some(icon) = cached(executable_path) {
+        return Some(icon);
+    }
     let path = PathBuf::from(executable_path);
     if !path.is_file() {
         return None;
     }
-    let process_name = path
+    let target = icon_path(executable_path);
+    let _ = std::fs::create_dir_all(icon_dir());
+    let png = extract_icon_png(executable_path)?;
+    std::fs::write(&target, &png).ok()?;
+    Some(target.to_string_lossy().into_owned())
+}
+
+pub fn cached(executable_path: &str) -> Option<String> {
+    let target = icon_path(executable_path);
+    target.is_file().then(|| target.to_string_lossy().into_owned())
+}
+
+fn icon_path(executable_path: &str) -> PathBuf {
+    let process_name = PathBuf::from(executable_path)
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "app".into());
@@ -33,16 +49,7 @@ pub fn get_or_create(executable_path: &str) -> Option<String> {
     }
     let key = format!("{process_name}_{hash:08X}");
 
-    let icon_dir = icon_dir();
-    let _ = std::fs::create_dir_all(&icon_dir);
-    let target = icon_dir.join(format!("{key}.png"));
-    if target.is_file() {
-        return Some(target.to_string_lossy().into_owned());
-    }
-
-    let png = extract_icon_png(executable_path)?;
-    std::fs::write(&target, &png).ok()?;
-    Some(target.to_string_lossy().into_owned())
+    icon_dir().join(format!("{key}.png"))
 }
 
 fn icon_dir() -> PathBuf {

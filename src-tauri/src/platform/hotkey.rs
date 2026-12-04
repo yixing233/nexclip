@@ -191,7 +191,7 @@ unsafe fn run_thread(specs: Vec<HotkeySpec>) {
 
 unsafe fn register_all(hwnd: HWND, specs: &[HotkeySpec]) {
     // 先注销全部再注册(设置页可能改了同一个键)
-    for id in 1..=4 {
+    for id in 1..=8 {
         let _ = UnregisterHotKey(hwnd, id);
     }
     let mut guard = SPECS.lock().unwrap_or_else(|p| p.into_inner());
@@ -230,6 +230,7 @@ unsafe extern "system" fn wnd_proc(
             .find(|s| spec_id(s) == id)
             .map(|s| s.action);
         if let (Some(action), Some(handler)) = (action, HANDLER.get()) {
+            log::info!("全局热键触发: {action:?}");
             handler(action);
         }
         return LRESULT(0);
@@ -280,6 +281,35 @@ unsafe fn key_input(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_releases_screenshot_and_pin_shortcuts() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(),
+                WINDOW_STYLE::default(), 0, 0, 0, 0, HWND_MESSAGE, None, None, None,
+            ).unwrap();
+            let actions = [HotkeyAction::Screenshot, HotkeyAction::ScreenshotScreen,
+                HotkeyAction::ScreenshotWindow, HotkeyAction::PinFromClipboard];
+            let specs: Vec<_> = actions.into_iter().enumerate().map(|(index, action)| HotkeySpec {
+                action, modifiers: 0x0007, vk: 0x7C + index as u32,
+            }).collect();
+            register_all(hwnd, &specs);
+            assert_eq!(SPECS.lock().unwrap().len(), specs.len());
+            register_all(hwnd, &specs);
+            assert_eq!(SPECS.lock().unwrap().len(), specs.len());
+            register_all(hwnd, &[]);
+            for spec in &specs {
+                assert!(RegisterHotKey(None, spec_id(spec), HOT_KEY_MODIFIERS(spec.modifiers), spec.vk).is_ok(),
+                    "old shortcut is still registered: {:?}", spec.action);
+                UnregisterHotKey(None, spec_id(spec)).unwrap();
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn parse_basic() {

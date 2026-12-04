@@ -357,86 +357,57 @@ impl HistoryStore {
         })
     }
 
-    /// 外部复制与已有内容重复时,不新增条目,直接把该内容最新一条置顶
-    /// (created_at 更新为当前),并同步 server_id / 设备信息。返回是否命中已有条目。
-    #[allow(clippy::too_many_arguments)]
-    pub fn touch_by_hash(
-        &self,
-        content_hash: &str,
-        server_id: Option<i64>,
-        device_id: &str,
-        device_name: Option<&str>,
-        created_at_ticks: i64,
-        source_app_name: Option<&str>,
-        source_app_path: Option<&str>,
-        source_app_icon: Option<&str>,
-    ) -> Result<bool, rusqlite::Error> {
-        if content_hash.is_empty() {
+    /// 外部复制或远端新内容重复时,置顶普通剪贴板条目并更新本次来源。
+    /// 互传消息不参与去重,保留发送方和发送时间;历史内部回写在监听层过滤。
+    pub fn touch_by_hash(&self, item: &HistoryItem) -> Result<bool, rusqlite::Error> {
+        if item.is_manual() {
             return Ok(false);
         }
+        let Some(content_hash) = item.content_hash.as_deref().filter(|hash| !hash.is_empty()) else {
+            return Ok(false);
+        };
         self.with_inner(|inner| {
             let conn = &mut inner.conn;
             let tx = conn.transaction()?;
 
-            let row: Option<(i64, i64, Option<String>, Option<String>, Option<String>, Option<String>)> = tx
+            let row: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT id, origin, device_name, source_app_name, source_app_path, source_app_icon
-                     FROM entries WHERE content_hash = ?1 ORDER BY created_at DESC LIMIT 1",
+                    "SELECT id, created_at FROM entries WHERE content_hash = ?1
+                     AND origin != 2 AND COALESCE(source_app_name, '') NOT IN ('即时互传', '手动推送')
+                     ORDER BY created_at DESC LIMIT 1",
                     params![content_hash],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    },
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let (id, origin, old_device, old_app, old_path, old_icon) = match row {
+            let (id, old_created_at) = match row {
                 Some(v) => v,
                 None => return Ok(false),
             };
-
-            // 来源/设备只在「本地捕获条目」上改写。
-            // 远端(origin=1,含即时互传/手动推送)条目的发送方是另一台设备,
-            // 本机之后再复制到相同内容不能把发送方改成自己 —— 否则互传页
-            // 会把「小米 14 发来的图」显示成「GIGA-XXCCBB(本机)发来的」。
-            let is_local_origin = origin == ORIGIN_LOCAL as i64;
-
-            // 与 UPDATE 中的 COALESCE 语义保持一致:传入 None 表示"保留原值",
-            // 因此只有传入非空且与旧值不同时,才算真的改动了检索串来源。
-            let blobs_need_refresh = is_local_origin
-                && (changed(device_name, old_device.as_deref())
-                    || changed(source_app_name, old_app.as_deref())
-                    || changed(source_app_path, old_path.as_deref())
-                    || changed(source_app_icon, old_icon.as_deref()));
+            // 补齐旧历史和迟到的捕获结果不能覆盖更新的来源或倒退排序。
+            if item.created_at_ticks < old_created_at {
+                return Ok(true);
+            }
 
             tx.execute(
                 "UPDATE entries SET
-                    created_at = CASE WHEN origin = 2 OR source_app_name IN ('即时互传', '手动推送')
-                        THEN created_at ELSE ?1 END,
-                    device_id = CASE WHEN origin = 0 THEN ?2 ELSE device_id END,
-                    device_name = CASE WHEN origin = 0 THEN ?3 ELSE device_name END,
-                    source_app_name = CASE WHEN origin = 0 THEN COALESCE(?4, source_app_name) ELSE source_app_name END,
-                    source_app_path = CASE WHEN origin = 0 THEN COALESCE(?5, source_app_path) ELSE source_app_path END,
-                    source_app_icon = CASE WHEN origin = 0 THEN COALESCE(?6, source_app_icon) ELSE source_app_icon END
+                    created_at = ?1, device_id = ?2, device_name = ?3,
+                    source_app_name = ?4, source_app_path = ?5, source_app_icon = ?6,
+                    origin = ?8
                  WHERE id = ?7",
                 params![
-                    created_at_ticks,
-                    device_id,
-                    device_name,
-                    source_app_name,
-                    source_app_path,
-                    source_app_icon,
+                    item.created_at_ticks,
+                    item.device_id,
+                    item.device_name,
+                    item.source_app_name,
+                    item.source_app_path,
+                    item.source_app_icon,
                     id,
+                    item.origin,
                 ],
             )?;
 
             // server_id 单独更新:若与其它行 UNIQUE 冲突(极端情况)则保留原值
-            if let Some(sid) = server_id {
+            if let Some(sid) = item.server_id {
                 if tx
                     .execute("UPDATE entries SET server_id = ?1 WHERE id = ?2", params![sid, id])
                     .is_err()
@@ -444,10 +415,7 @@ impl HistoryStore {
                     log::debug!("TouchByHash 更新 server_id 冲突,保留原值");
                 }
             }
-            // 来源应用/设备名参与拼音检索,但只有它们真的变了才需要重算检索串
-            if blobs_need_refresh {
-                refresh_search_blobs(&tx, id)?;
-            }
+            refresh_search_blobs(&tx, id)?;
             tx.commit()?;
             Ok(true)
         })
@@ -609,13 +577,21 @@ impl HistoryStore {
     }
 
     /// 回填单条来源图标(短锁写入)。
-    pub fn set_source_icon(&self, id: i64, icon: &str) -> Result<usize, rusqlite::Error> {
+    pub fn set_source_icon(&self, id: i64, path: &str, icon: &str) -> Result<usize, rusqlite::Error> {
         self.with_inner(|inner| {
             inner.conn.execute(
-                "UPDATE entries SET source_app_icon = ?1 WHERE id = ?2",
-                params![icon, id],
+                "UPDATE entries SET source_app_icon = ?1 WHERE id = ?2 AND source_app_path = ?3",
+                params![icon, id, path],
             )
         })
+    }
+
+    /// 图标提取完成时只更新仍来自该应用的条目,避免旧任务覆盖新来源。
+    pub fn set_source_icon_for_path(&self, path: &str, icon: &str) -> Result<usize, rusqlite::Error> {
+        self.with_inner(|inner| inner.conn.execute(
+            "UPDATE entries SET source_app_icon = ?1 WHERE source_app_path = ?2 AND source_app_icon IS NULL",
+            params![icon, path],
+        ))
     }
 
     /// 本地已同步条目的最大 server_id(增量补齐远端历史的起点)。
@@ -1174,14 +1150,6 @@ fn resolve_content_hash(item: &HistoryItem) -> Option<String> {
     }
 }
 
-/// 与 COALESCE 语义一致:传入非空且与旧值不同才算真的改动。
-fn changed(new: Option<&str>, old: Option<&str>) -> bool {
-    match new {
-        Some(n) if !n.is_empty() => old != Some(n),
-        _ => false,
-    }
-}
-
 /// 超限清理:只淘汰最旧的未收藏条目并清理其图片文件。独立连接版本。
 fn trim_to_limit(conn: &Connection, limit: i64) -> Result<(), rusqlite::Error> {
     let doomed: Vec<i64> = {
@@ -1472,9 +1440,13 @@ mod tests {
         let ticks_before = a.created_at_ticks;
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let touched = store
-            .touch_by_hash(&a.content_hash.unwrap(), Some(7), "PC-B", Some("手机"), now_ticks(), None, None, None)
-            .unwrap();
+        let mut incoming = a.clone();
+        incoming.server_id = Some(7);
+        incoming.device_id = "PC-B".into();
+        incoming.device_name = Some("手机".into());
+        incoming.origin = ORIGIN_REMOTE;
+        incoming.created_at_ticks = now_ticks();
+        let touched = store.touch_by_hash(&incoming).unwrap();
         assert!(touched);
 
         let rows = store.query(None, None, false, false, 500, 0).unwrap();
@@ -1504,11 +1476,15 @@ mod tests {
         remote.server_id = Some(12355);
         store.insert(&remote).unwrap();
 
-        // 本机随后复制到同内容:去重置顶不能把发送方改成本机
-        let touched = store
-            .touch_by_hash("h-remote", None, "self-id", Some("GIGA-XXCCBB"), now_ticks(), Some("ChatGPT"), None, None)
-            .unwrap();
-        assert!(touched);
+        // 外部复制同内容时新建普通剪贴板记录,不能改写互传消息。
+        let mut copied = remote.clone();
+        copied.server_id = None;
+        copied.device_id = "self-id".into();
+        copied.device_name = Some("GIGA-XXCCBB".into());
+        copied.origin = ORIGIN_LOCAL;
+        copied.source_app_name = Some("ChatGPT".into());
+        copied.created_at_ticks = remote.created_at_ticks + 100;
+        assert!(!store.touch_by_hash(&copied).unwrap());
 
         let rows = store.query(None, None, false, false, 500, 0).unwrap();
         assert_eq!(rows.len(), 1);
@@ -1516,10 +1492,91 @@ mod tests {
         assert_eq!(rows[0].device_name.as_deref(), Some("手机"));
         assert_eq!(rows[0].source_app_name.as_deref(), Some("即时互传"));
         assert_eq!(rows[0].created_at_ticks, remote.created_at_ticks, "复制互传消息不改写发送时间");
+        let copied_id = store.insert(&copied).unwrap();
+        let rows = store.query(None, None, false, false, 500, 0).unwrap();
+        assert_eq!(rows[0].id, copied_id, "外部复制的记录应在顶部");
+        assert_eq!(rows[0].source_app_name.as_deref(), Some("ChatGPT"));
+        let messages = store.query_chat(50).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].device_id, "phone-id");
         store.repair_image_cache("h-remote", "C:\\cache\\restored.png", true).unwrap();
         let repaired = store.find_by_server_id(12355).unwrap().unwrap();
         assert_eq!(repaired.image_path.as_deref(), Some("C:\\cache\\restored.png"));
         assert!(repaired.oversized);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn external_copy_updates_source_and_moves_the_existing_entry_to_top() {
+        let dir = temp_dir("external-copy-source");
+        let store = HistoryStore::open(&dir).unwrap();
+        let mut original = item(TYPE_TEXT, Some("repeat"), "Desktop");
+        original.content_hash = Some(hash::hash_text("repeat", None));
+        original.source_app_name = Some("记事本".into());
+        original.source_app_path = Some("C:\\notepad.exe".into());
+        original.source_app_icon = Some("old-icon.png".into());
+        original.starred = true;
+        original.remark = Some("keep this note".into());
+        let id = store.insert(&original).unwrap();
+        let mut other = item(TYPE_TEXT, Some("newer"), "Desktop");
+        other.created_at_ticks = original.created_at_ticks + 10;
+        store.insert(&other).unwrap();
+        let mut copied = original.clone();
+        copied.created_at_ticks += 20;
+        copied.source_app_name = Some("浏览器".into());
+        copied.source_app_path = Some("C:\\browser.exe".into());
+        copied.source_app_icon = None;
+        copied.starred = false;
+        copied.remark = None;
+        assert!(store.touch_by_hash(&copied).unwrap());
+        let rows = store.query(None, None, false, false, 50, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].source_app_name.as_deref(), Some("浏览器"));
+        assert_eq!(rows[0].source_app_path.as_deref(), Some("C:\\browser.exe"));
+        assert_eq!(rows[0].source_app_icon, None);
+        assert!(rows[0].starred);
+        assert_eq!(rows[0].remark.as_deref(), Some("keep this note"));
+        assert!(store.query(Some("jishiben"), None, false, false, 50, 0).unwrap().is_empty());
+        assert_eq!(store.query(Some("liulanqi"), None, false, false, 50, 0).unwrap().len(), 1);
+        assert_eq!(store.set_source_icon_for_path("C:\\notepad.exe", "late-old.png").unwrap(), 0);
+        assert_eq!(store.set_source_icon(id, "C:\\notepad.exe", "late-startup.png").unwrap(), 0);
+        assert_eq!(store.set_source_icon_for_path("C:\\browser.exe", "new.png").unwrap(), 1);
+        assert_eq!(store.find_by_id(id).unwrap().unwrap().source_app_icon.as_deref(), Some("new.png"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn repeated_content_tracks_the_latest_local_or_remote_source() {
+        let dir = temp_dir("latest-source");
+        let store = HistoryStore::open(&dir).unwrap();
+        let mut local = item(TYPE_TEXT, Some("repeat"), "Desktop");
+        local.content_hash = Some(hash::hash_text("repeat", None));
+        local.source_app_name = Some("Browser".into());
+        local.source_app_path = Some("C:\\browser.exe".into());
+        let id = store.insert(&local).unwrap();
+        let mut remote = local.clone();
+        remote.origin = ORIGIN_REMOTE;
+        remote.device_id = "phone-id".into();
+        remote.device_name = Some("Phone".into());
+        remote.server_id = Some(100);
+        remote.created_at_ticks += 10;
+        remote.source_app_name = None;
+        remote.source_app_path = None;
+        assert!(store.touch_by_hash(&remote).unwrap());
+        let row = store.find_by_id(id).unwrap().unwrap();
+        assert_eq!(row.origin, ORIGIN_REMOTE);
+        assert_eq!(row.device_id, "phone-id");
+        assert_eq!(row.source_app_name, None);
+        assert_eq!(row.source_app_path, None);
+        local.created_at_ticks += 20;
+        assert!(store.touch_by_hash(&local).unwrap());
+        let row = store.find_by_id(id).unwrap().unwrap();
+        assert_eq!(row.origin, ORIGIN_LOCAL);
+        assert_eq!(row.device_name.as_deref(), Some("Desktop"));
+        assert_eq!(row.source_app_name.as_deref(), Some("Browser"));
+        assert!(store.touch_by_hash(&remote).unwrap());
+        assert_eq!(store.find_by_id(id).unwrap().unwrap(), row, "旧历史不能覆盖最新复制");
         std::fs::remove_dir_all(&dir).ok();
     }
 

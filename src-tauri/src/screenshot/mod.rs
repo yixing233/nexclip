@@ -189,6 +189,7 @@ pub fn begin_capture(app: &AppHandle) {
         log::warn!("检测到残留截图会话状态,已复位并重新启动");
     }
     IN_SESSION.store(true, Ordering::SeqCst);
+    let revision = REVISION.fetch_add(1, Ordering::SeqCst) + 1;
     // LL 键盘钩子:屏蔽 Win 键 + 全局 Esc 逃生(不依赖键盘焦点,系统级退路)
     let cb_app = app.clone();
     win_block::start_block(move || {
@@ -197,30 +198,36 @@ pub fn begin_capture(app: &AppHandle) {
     });
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Err(e) = run_capture(&app) {
+        if let Err(e) = run_capture(&app, revision) {
             log::error!("截图启动失败: {e}");
-            end_session_internal(&app);
+            if capture_is_current(revision) {
+                end_session_internal(&app);
+            }
         }
     });
 }
 
 /// 任一覆盖窗当前是否可见。
 fn overlay_visible(app: &AppHandle) -> bool {
-    (0..8u32).any(|id| {
-        app.get_webview_window(&format!("overlay-{id}"))
-            .and_then(|w| w.is_visible().ok())
-            .unwrap_or(false)
+    app.webview_windows().into_iter().any(|(label, w)| {
+        label.starts_with("overlay-") && w.is_visible().unwrap_or(false)
     })
 }
 
 /// 记录最后一次 emit 的载荷,供前端就绪后重取(首次创建窗口时 emit 会丢失)。
 static LAST_PAYLOADS: Mutex<Vec<(u32, CaptureStartPayload)>> = Mutex::new(Vec::new());
 
-fn run_capture(app: &AppHandle) -> Result<(), String> {
+fn capture_is_current(revision: u64) -> bool {
+    in_session() && REVISION.load(Ordering::SeqCst) == revision
+}
+
+fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let frames = capture_frames()?;
     log::info!("[截图计时] 截屏: {:?} ({} 显示器)", t0.elapsed(), frames.len());
-    let revision = REVISION.fetch_add(1, Ordering::SeqCst) + 1;
+    if !capture_is_current(revision) {
+        return Ok(());
+    }
     // 悬停命中改为前端实时查询 window_at_point(WindowFromPoint,O(1)),
     // 因此这里不再预枚举窗口/元素 —— 截图路径只剩「截屏 + PNG 编码」。
     ensure_overlays(app, &frames)?;
@@ -237,6 +244,9 @@ fn run_capture(app: &AppHandle) -> Result<(), String> {
         pending.push(f.monitor_id);
     }
     log::info!("[截图计时] PNG 编码: {:?}", t2.elapsed());
+    if !capture_is_current(revision) {
+        return Ok(());
+    }
 
     // 关键顺序:就绪集合与会话必须在 emit 之前建立。
     // 否则前端秒回 screenshot_overlay_ready 时会因集合尚未创建而丢信号,
@@ -253,6 +263,9 @@ fn run_capture(app: &AppHandle) -> Result<(), String> {
 
     // 逐显示器 emit 开始载荷
     for f in session_frames() {
+        if !capture_is_current(revision) {
+            return Ok(());
+        }
         let payload = CaptureStartPayload {
             revision,
             monitor_id: f.monitor_id,
@@ -266,23 +279,37 @@ fn run_capture(app: &AppHandle) -> Result<(), String> {
             scale_factor: f.scale_factor,
             windows: Vec::new(), // 悬停改用 window_at_point 实时查询,不再预枚举
         };
+        LAST_PAYLOADS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((f.monitor_id, payload.clone()));
         app.emit_to(
             &format!("overlay-{}", f.monitor_id),
             "screenshot:start",
             payload.clone(),
         )
         .map_err(|e| format!("emit screenshot:start 失败: {e}"))?;
-        LAST_PAYLOADS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((f.monitor_id, payload));
     }
 
-    // 等待各覆盖窗预加载完成。
-    // 超时兜底 2.5s(4K 帧解码 + 前端 canvas 像素缓存冷启动可能需 1-2s);
-    // 仍超时说明前端确实没起来,取消会话 —— 绝不让无交互层的全屏窗显示(会吞系统输入)。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    // 隐藏 WebView2 会被后台节流。先显示但保持鼠标穿透，唤醒前端后再接管输入。
+    for f in session_frames() {
+        if !capture_is_current(revision) {
+            return Ok(());
+        }
+        if let Some(w) = app.get_webview_window(&format!("overlay-{}", f.monitor_id)) {
+            w.set_position(PhysicalPosition::new(f.x, f.y)).map_err(|e| e.to_string())?;
+            w.set_size(PhysicalSize::new(f.width, f.height)).map_err(|e| e.to_string())?;
+            w.set_ignore_cursor_events(true).map_err(|e| e.to_string())?;
+            w.show().map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 冷启动留出 5s；超时仍隐藏覆盖窗并恢复输入，不留下无响应的置顶窗口。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
+        if !capture_is_current(revision) {
+            return Ok(());
+        }
         let done = PENDING_READY
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -293,7 +320,7 @@ fn run_capture(app: &AppHandle) -> Result<(), String> {
             break;
         }
         if std::time::Instant::now() >= deadline {
-            log::warn!("截图覆盖窗就绪超时(2.5s),取消本次会话(避免全屏窗口吞输入)");
+            log::warn!("截图覆盖窗就绪超时(5s),取消本次会话并恢复输入");
             end_session_internal(app);
             return Ok(());
         }
@@ -304,19 +331,23 @@ fn run_capture(app: &AppHandle) -> Result<(), String> {
     // 焦点拿不到时键盘 Esc/Enter 会失效,故重试至 500ms)
     for f in session_frames() {
         if let Some(w) = app.get_webview_window(&format!("overlay-{}", f.monitor_id)) {
-            let _ = w.set_position(PhysicalPosition::new(f.x, f.y));
-            let _ = w.set_size(PhysicalSize::new(f.width, f.height));
-            let _ = w.show();
+            w.set_ignore_cursor_events(false).map_err(|e| e.to_string())?;
         }
     }
     if let Some(w) = app.get_webview_window("overlay-0").or_else(|| {
-        (0..8u32).find_map(|id| app.get_webview_window(&format!("overlay-{id}")))
+        app.webview_windows().into_iter()
+            .find_map(|(label, w)| label.starts_with("overlay-").then_some(w))
     }) {
         for _ in 0..8 {
             if w.is_focused().unwrap_or(false) {
                 break;
             }
-            let _ = w.set_focus();
+            if !capture_is_current(revision) {
+                return Ok(());
+            }
+            if w.is_visible().unwrap_or(false) {
+                let _ = w.set_focus();
+            }
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
     }
@@ -429,8 +460,8 @@ pub fn end_session_internal(app: &AppHandle) {
     IN_SESSION.store(false, Ordering::SeqCst);
     win_block::stop_block();
     let rev = REVISION.load(Ordering::SeqCst);
-    for id in 0..8u32 {
-        if let Some(w) = app.get_webview_window(&format!("overlay-{id}")) {
+    for (label, w) in app.webview_windows() {
+        if label.starts_with("overlay-") {
             let _ = w.set_ignore_cursor_events(false);
             let _ = w.hide();
         }

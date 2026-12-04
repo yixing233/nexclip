@@ -111,21 +111,12 @@ fn main() {
     assert_eq!(found.len(), 1, "探针条目未入库");
     assert_eq!(found[0].id, id);
     probe.created_at_ticks += 10_000;
-    let probe_hash = nexclip_lib::clipboard::hash::hash_text(
+    probe.content_hash = Some(nexclip_lib::clipboard::hash::hash_text(
         probe.text.as_deref().unwrap(),
         None,
-    );
+    ));
     let ok = store
-        .touch_by_hash(
-            &probe_hash,
-            None,
-            "probe",
-            None,
-            probe.created_at_ticks,
-            None,
-            None,
-            None,
-        )
+        .touch_by_hash(&probe)
         .expect("TouchByHash 失败");
     assert!(ok, "TouchByHash 未命中");
     println!("✓ 插入 + 重复置顶(TouchByHash)在旧库上工作正常");

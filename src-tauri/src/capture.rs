@@ -5,6 +5,7 @@
 //! 重复内容 TouchByHash 置顶而非新增。
 
 use std::path::PathBuf;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter};
@@ -14,6 +15,8 @@ use crate::clipboard::hash;
 use crate::history::{now_ticks, HistoryItem, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
 use crate::platform::{monitor, writer};
 use crate::AppState;
+
+static SOURCE_ICON_JOBS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// 捕获入口(剪贴板捕获工作线程内调用)。
 pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
@@ -89,12 +92,10 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     // 被永久跳过,直到剪贴板再次变化才恢复(旧版 ClipboardMonitor 同款约束)。
 
     let now_ticks = now_ticks();
-    // 来源应用图标(旧版 AppIconCache 语义:提取一次缓存 PNG,复用文件名)
-    // 放在状态锁外:首次提取会访问 exe 所在磁盘和 Shell,慢盘上可达数十秒。
-    monitor::capture_stage(seq, "source-icon");
+    // 缓存命中立即使用;首次 Shell 图标提取不阻塞条目和来源信息刷新。
     let source_icon = owner_path
         .as_deref()
-        .and_then(crate::platform::app_icon::get_or_create);
+        .and_then(crate::platform::app_icon::cached);
     // 文本/文件条目共用的来源字段(两个分支都要用,提前算一次)
     let src_name = owner_process_name(&owner_path);
     // 构造文件条目(CF_HDROP 与「文本形式的路径列表」共用)
@@ -229,8 +230,7 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         let touched = !hash.is_empty()
             && guard
                 .history
-                .touch_by_hash(&hash, None, &item.device_id, item.device_name.as_deref(), now_ticks,
-                    item.source_app_name.as_deref(), item.source_app_path.as_deref(), item.source_app_icon.as_deref())
+                .touch_by_hash(&item)
                 .unwrap_or(false);
         if touched && item.entry_type == TYPE_IMAGE {
             if let Some(path) = item.image_path.as_deref() {
@@ -279,6 +279,32 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     // 广播给所有窗口(弹窗列表置顶刷新;完整 DTO,前端卡片可直接渲染)
     let payload = item_for_emit.map(crate::commands::to_dto);
     let _ = app.emit("clipboard-changed", payload);
+    if source_icon.is_none() {
+        if let Some(path) = owner_path {
+            schedule_source_icon(app, state, path);
+        }
+    }
+}
+
+fn schedule_source_icon(app: &AppHandle, state: &Arc<Mutex<AppState>>, path: String) {
+    if !SOURCE_ICON_JOBS.lock().unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(HashSet::new).insert(path.clone()) {
+        return;
+    }
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(icon) = crate::platform::app_icon::get_or_create(&path) {
+            let updated = state.lock().unwrap_or_else(|p| p.into_inner())
+                .history.set_source_icon_for_path(&path, &icon).unwrap_or(0);
+            if updated > 0 {
+                let _ = app.emit("clipboard-changed", ());
+            }
+        }
+        if let Some(jobs) = SOURCE_ICON_JOBS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            jobs.remove(&path);
+        }
+    });
 }
 
 /// 图片同步上限(与旧版 ImageCodec.MaxImageBytes 一致)。

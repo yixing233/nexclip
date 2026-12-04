@@ -14,7 +14,7 @@ function sha256(bytes) {
 }
 
 function validateRelease(release) {
-  if (!/^\d+\.\d+\.\d+$/.test(release.version)
+  if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(release.version)
     || release.tag_name !== `v${release.version}`
     || release.filename !== `NexClip_Tauri_${release.version}_x64-setup.exe`
     || release.url !== `${origin}/releases/${release.filename}`
@@ -72,7 +72,7 @@ async function publicManifest() {
 }
 
 async function publish(version, host = "root@47.116.39.247") {
-  if (!/^\d+\.\d+\.\d+$/.test(version) || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(host)) {
+  if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version) || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(host)) {
     throw new Error("Usage: node scripts/publish-direct.mjs --publish VERSION [SSH_HOST]");
   }
   const filename = `NexClip_Tauri_${version}_x64-setup.exe`;

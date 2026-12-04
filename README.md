@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版：**2.0.3**，Windows x64。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.3/NexClip_Tauri_2.0.3_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.3.md)
+当前正式版：**2.0.3.1**，Windows x64。
+[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.3.1/NexClip_Tauri_2.0.3.1_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.3.1.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -44,6 +44,12 @@ npm run tauri dev    # 开发模式（Vite 1420 端口 + Rust 增量编译）
 npm run tauri build  # 打包 NSIS 安装包
 npm run build        # 仅构建前端（tsc --noEmit + vite build）
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# 截图界面回归（先启动 Vite；NEXCLIP_PLAYWRIGHT 可指定 Playwright 模块路径）
+node scripts/verify-screenshot.mjs
+
+# 原生后台截图回归（先运行 npm run build；会短暂显示截图覆盖窗，不打开用户数据库）
+cargo run --manifest-path src-tauri/Cargo.toml --example verify_background_screenshot --features tauri/custom-protocol
 
 # 真实数据兼容性验证（拷贝 %LOCALAPPDATA%\NexClip 到临时目录校验，不碰原库）
 cargo run --example verify_compat --manifest-path src-tauri/Cargo.toml
@@ -92,13 +98,17 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.3
+node scripts/publish-direct.mjs --publish 2.0.3.1
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换
 `version.json` 的 `windowsTauri` 段，保留 WinUI、Android 和其他字段，最后通过公网重新下载验证。
 默认 SSH 入口为 `root@47.116.39.247`，可用最后一个参数指定其他 SSH 主机。
 服务器发布目录为 `/var/www/nexclip-server/releases`，由现有静态路由提供，无需重启服务。
+
+四段热修订版本在 Cargo、npm 和 Tauri 配置中使用 SemVer 数字构建元数据（例如 `2.0.3+1`）。
+Windows 数字文件版本、应用界面、设备上报和更新渠道使用 `2.0.3.1`；安装器的卸载注册项保留
+内部 SemVer 格式，以兼容 Tauri 安装器的版本比较。
 
 ---
 

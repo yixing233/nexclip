@@ -846,8 +846,9 @@ function platformIconName(platform: string | null): IconName {
 }
 
 function SourceIcon({ item }: { item: HistoryItem }) {
-  const [failed, setFailed] = useState(false);
-  if (item.sourceAppIcon && !failed) {
+  const [failedSource, setFailedSource] = useState<string | null>(null);
+  useEffect(() => { setFailedSource(null); }, [item.sourceAppIcon, item.sourceAppPath]);
+  if (item.sourceAppIcon && failedSource !== item.sourceAppIcon) {
     return (
       <img
         src={imageSrc(item.sourceAppIcon)}
@@ -855,7 +856,7 @@ function SourceIcon({ item }: { item: HistoryItem }) {
         width={12}
         height={12}
         style={{ borderRadius: 3, flexShrink: 0 }}
-        onError={() => setFailed(true)}
+        onError={() => setFailedSource(item.sourceAppIcon ?? null)}
       />
     );
   }

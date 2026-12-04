@@ -71,6 +71,9 @@ export default function ScreenOverlay() {
   const frameDataRef = useRef<ImageData | null>(null);
   const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const annHostRef = useRef<HTMLDivElement | null>(null);
+  const frameRevisionRef = useRef(0);
+  const frameLoadCleanupRef = useRef<(() => void) | null>(null);
+  const activeFrameRevisionRef = useRef<number | null>(null);
   const monitorId = monitorIdFromLabel(getCurrentWindow().label);
   const logicalSize = payload
     ? { w: payload.monitorWidth / payload.scaleFactor, h: payload.monitorHeight / payload.scaleFactor }
@@ -78,6 +81,14 @@ export default function ScreenOverlay() {
 
   /** 应用启动载荷(事件与 pending 拉取共用) */
   const startSession = useCallback((p: CaptureStartPayload) => {
+    if (p.revision <= frameRevisionRef.current) return;
+    frameRevisionRef.current = p.revision;
+    activeFrameRevisionRef.current = p.revision;
+    frameLoadCleanupRef.current?.();
+    frameImgRef.current = null;
+    frameCanvasRef.current = null;
+    frameDataRef.current = null;
+    setPayload(p);
     setPhase("crosshair");
     setSel(null);
     setTool(null);
@@ -88,12 +99,14 @@ export default function ScreenOverlay() {
     setAnnConfig({ ...DEFAULT_ANNOTATION_CONFIG });
     // 兜底:图片/像素缓存万一卡住,1.2s 后无条件回报就绪(否则后端静默取消 → 表现为快捷键失效)
     const readySent = { v: false };
+    const isCurrent = () => activeFrameRevisionRef.current === p.revision;
     const sendReady = () => {
-      if (readySent.v) return;
+      if (readySent.v || !isCurrent()) return;
       readySent.v = true;
       void screenshotOverlayReady(p.revision, p.monitorId);
     };
     const guard = window.setTimeout(() => {
+      if (!isCurrent()) return;
       if (!frameImgRef.current) setImgError("冻结帧加载较慢…");
       sendReady();
     }, 1200);
@@ -101,8 +114,9 @@ export default function ScreenOverlay() {
     const img = new Image();
     img.crossOrigin = "anonymous"; // CORS 模式加载,保证 canvas getImageData 不被污染
     img.onload = () => {
+      if (!isCurrent()) return;
       frameImgRef.current = img;
-      setPayload(p);
+      setImgError(null);
       window.clearTimeout(guard);
       // 关键:图片就绪立即回报 → 覆盖窗马上显示。
       // canvas 像素缓存(4K 约 300-800ms)改为懒加载,不阻塞首屏。
@@ -110,7 +124,7 @@ export default function ScreenOverlay() {
       // 空闲时后台准备像素缓存(放大镜/取色/标注底图用)
       const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void }).requestIdleCallback;
       const prepare = () => {
-        if (frameCanvasRef.current) return;
+        if (!isCurrent() || frameCanvasRef.current) return;
         const c = document.createElement("canvas");
         c.width = p.frameWidth;
         c.height = p.frameHeight;
@@ -129,10 +143,16 @@ export default function ScreenOverlay() {
       else window.setTimeout(prepare, 50);
     };
     img.onerror = () => {
+      if (!isCurrent()) return;
       // 加载失败也回报(避免后端死等),并显示错误提示而不是黑屏
       setImgError("冻结帧加载失败");
       window.clearTimeout(guard);
       sendReady();
+    };
+    frameLoadCleanupRef.current = () => {
+      window.clearTimeout(guard);
+      img.onload = null;
+      img.onerror = null;
     };
     img.src = p.frameUrl;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -140,15 +160,24 @@ export default function ScreenOverlay() {
 
   // 握手监听 + 首次创建窗口补偿拉取
   useEffect(() => {
-    const un = listen<CaptureStartPayload>("screenshot:start", ({ payload: p }) => startSession(p));
+    let disposed = false;
+    const un = listen<CaptureStartPayload>("screenshot:start", ({ payload: p }) => {
+      if (!disposed) startSession(p);
+    });
     // 窗口矩形/UI 元素后台探测完成,异步合并进 payload
     const unWin = listen<[number, DetectedWindow[]]>("screenshot:windows", ({ payload: [, wins] }) => {
       setPayload((prev) => (prev ? { ...prev, windows: wins } : prev));
     });
     if (monitorId !== null) {
-      void screenshotPendingStart(monitorId).then((p) => { if (p) startSession(p); });
+      void un.then(() => {
+        if (disposed) return;
+        return screenshotPendingStart(monitorId).then((p) => { if (p && !disposed) startSession(p); });
+      }).catch((e) => console.warn("截图会话恢复失败", e));
     }
     return () => {
+      disposed = true;
+      activeFrameRevisionRef.current = null;
+      frameLoadCleanupRef.current?.();
       void un.then((f) => f());
       void unWin.then((f) => f());
     };
@@ -157,7 +186,14 @@ export default function ScreenOverlay() {
 
   // 会话结束清理
   useEffect(() => {
-    const un = listen<number>("screenshot:end", () => {
+    const un = listen<number>("screenshot:end", ({ payload: revision }) => {
+      if (revision < frameRevisionRef.current) return;
+      frameRevisionRef.current = revision;
+      activeFrameRevisionRef.current = null;
+      frameLoadCleanupRef.current?.();
+      frameImgRef.current = null;
+      frameCanvasRef.current = null;
+      frameDataRef.current = null;
       setPayload(null);
       setPhase("idle");
       setSel(null);

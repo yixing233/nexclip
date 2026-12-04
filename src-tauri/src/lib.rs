@@ -9,6 +9,8 @@ pub mod smart;
 pub mod sync;
 pub mod update;
 
+pub const VERSION: &str = env!("NEXCLIP_VERSION");
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -484,7 +486,7 @@ fn setup_tray(app: &AppHandle) {
                         let state = state.lock().unwrap_or_else(|p| p.into_inner());
                         (state.settings.update_source.clone(), state.settings.server_url.clone())
                     };
-                    let result = update::check(&source, &server, env!("CARGO_PKG_VERSION")).await;
+                    let result = update::check(&source, &server, VERSION).await;
                     update::cache_result(&result);
                     let _ = app.emit("update-available", result);
                 });
@@ -675,7 +677,7 @@ pub fn run() {
         }
     }
 
-    log::info!("NexClip(Tauri)启动,版本 {}", env!("CARGO_PKG_VERSION"));
+    log::info!("NexClip(Tauri)启动,版本 {}", VERSION);
     let state = Arc::new(Mutex::new(AppState {
         settings,
         history,
@@ -814,7 +816,7 @@ pub fn run() {
                     let result = update::check(
                         &update_source,
                         &server_url,
-                        env!("CARGO_PKG_VERSION"),
+                        VERSION,
                     )
                     .await;
                     update::cache_result(&result);
@@ -851,14 +853,14 @@ pub fn run() {
                         .or_insert_with(|| crate::platform::app_icon::get_or_create(&exe_path))
                         .clone();
                     if let Some(icon) = icon {
-                        pending.push((id, icon));
+                        pending.push((id, exe_path, icon));
                     }
                 }
                 let mut count = 0usize;
-                for (id, icon) in pending {
+                for (id, path, icon) in pending {
                     let updated = {
                         let guard = back_state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.history.set_source_icon(id, &icon).unwrap_or(0)
+                        guard.history.set_source_icon(id, &path, &icon).unwrap_or(0)
                     };
                     count += updated;
                 }

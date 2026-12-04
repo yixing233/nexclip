@@ -382,6 +382,54 @@ try {
   await previews.close();
   results.push("Full-content tooltips appear only for horizontal or multiline truncation and update after resizing");
 
+  const sources = await openPage();
+  await sources.locator('.entry-card[data-id="159"]').waitFor();
+  await sources.waitForTimeout(150);
+  const sourceCard = sources.locator('.entry-card[data-id="159"]');
+  await sourceCard.click({ button: "right" });
+  await sources.getByRole("menuitem", { name: "复制", exact: true }).click();
+  await sourceCard.locator('.entry-text-value').dblclick();
+  await sources.waitForTimeout(150);
+  assert.equal(await sources.locator('.entry-card[data-id]').first().getAttribute('data-id'), "160");
+  assert.deepEqual(await sources.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "copy_item").map(({ args }) => args.id)), [159]);
+  results.push("Internal copy and double-click paste leave the current history order unchanged");
+
+  await sources.route("**/missing-source-icon.png", (route) => route.abort());
+  await sources.evaluate(() => {
+    const index = fixture.history.findIndex((row) => row.id === 159);
+    const [row] = fixture.history.splice(index, 1);
+    Object.assign(row, { sourceAppName: "Latest Browser", sourceAppPath: "C:/browser.exe",
+      sourceAppIcon: `${location.origin}/missing-source-icon.png`, createdAt: Date.now() });
+    fixture.history.unshift(row);
+    fixture.emit("clipboard-changed", row);
+  });
+  await sourceCard.getByText("Latest Browser", { exact: true }).waitFor();
+  assert.equal(await sources.locator('.entry-card[data-id]').first().getAttribute('data-id'), "159");
+  await sources.waitForFunction(() => !document.querySelector('.entry-card[data-id="159"] img'));
+  assert.equal(await sources.evaluate(() => fixture.history.length), 160);
+  results.push("External duplicate copy moves its existing row to the top and refreshes the source label");
+
+  await sources.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 2;
+    canvas.getContext("2d").fillRect(0, 0, 2, 2);
+    fixture.history[0].sourceAppIcon = canvas.toDataURL("image/png");
+    fixture.emit("clipboard-changed", null);
+  });
+  await sources.waitForFunction(() => document.querySelector('.entry-card[data-id="159"] img')?.naturalWidth === 2);
+  results.push("A failed old source icon does not block a newly supplied source icon");
+
+  await sources.evaluate(() => {
+    Object.assign(fixture.history[0], { origin: 1, deviceId: "phone", deviceName: "Peer Phone",
+      devicePlatform: "Android", sourceAppName: null, sourceAppPath: null, sourceAppIcon: null, createdAt: Date.now() });
+    fixture.emit("clipboard-changed", fixture.history[0]);
+  });
+  await sourceCard.getByText("Peer Phone", { exact: true }).waitFor();
+  assert.equal(await sourceCard.getByText("Latest Browser", { exact: true }).count(), 0);
+  assert.equal(await sourceCard.locator('img').count(), 0);
+  await sources.close();
+  results.push("Remote duplicate refresh clears the previous local application source");
+
   const toast = await openPage("toast", 360);
   await toast.waitForTimeout(250);
   assert.equal(await count(toast, "smart-action"), 1);

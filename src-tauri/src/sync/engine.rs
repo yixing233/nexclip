@@ -141,7 +141,7 @@ async fn run_engine(
                         s.is_paired, s.auth_token.clone(), s.server_url.clone(),
                         s.device_id.clone(), s.device_name.clone(),
                         "Windows".to_string(),
-                        env!("CARGO_PKG_VERSION").to_string(),
+                        crate::VERSION.to_string(),
                     )
                 };
                 if paired && !token.trim().is_empty() && !server_url.trim().is_empty() {
@@ -274,7 +274,7 @@ async fn upload_entry(
             (
                 s.server_url.clone(), s.auth_token.clone(), s.device_id.clone(),
                 s.device_name.clone(), "Windows".to_string(),
-                env!("CARGO_PKG_VERSION").to_string(),
+                crate::VERSION.to_string(),
                 s.rich_text_enabled,
             )
         };
@@ -462,7 +462,7 @@ async fn store_remote_entry(
         source_app_name: if is_manual { Some("即时互传".into()) } else { None },
         source_app_path: None,
         source_app_icon: None,
-        created_at_ticks: created_ticks,
+        created_at_ticks: if apply_side_effects && !is_manual { crate::history::now_ticks() } else { created_ticks },
         origin: ORIGIN_REMOTE,
         starred: entry.starred,
         remark: entry.remark.clone(),
@@ -471,7 +471,7 @@ async fn store_remote_entry(
 
     let hash = item.content_hash.clone().unwrap_or_default();
     let mut touched = false;
-    {
+    let inserted_new = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         // A user can delete/clear while an image download is in flight.
         if is_manual && guard.history.is_chat_deleted(entry.id).map_err(|e| e.to_string())? {
@@ -493,7 +493,7 @@ async fn store_remote_entry(
         if !is_manual && !hash.is_empty() {
             touched = guard
                 .history
-                .touch_by_hash(&hash, Some(entry.id), &item.device_id, item.device_name.as_deref(), created_ticks, None, None, None)
+                .touch_by_hash(&item)
                 .unwrap_or(false);
             if touched {
                 if let Some(path) = item.image_path.as_deref() {
@@ -512,11 +512,8 @@ async fn store_remote_entry(
             }
             inserted_new = true;
         }
-        if !inserted_new {
-            // 普通剪贴板内容命中已有 hash:只置顶,不算补齐新增。
-            return Ok(false);
-        }
-    }
+        inserted_new
+    };
 
     // 广播给弹窗列表(完整 DTO)
     if let Some(updated) = {
@@ -544,11 +541,13 @@ async fn store_remote_entry(
     }
 
     // Write recent pushes to the clipboard only; receiving content must not type into an app.
-    if should_write_remote(apply_side_effects, auto_paste, touched, created_ticks, crate::history::now_ticks()) {
-        let payload = payload_for_remote(&item, rich_text);
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            crate::platform::writer::submit(payload, 3000)
-        }).await;
+    if should_write_remote(apply_side_effects, auto_paste, created_ticks, crate::history::now_ticks()) {
+        if let Some(payload) = payload_for_remote(&item, rich_text) {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                // 接收侧已入库并置顶,这次系统剪贴板写入不能再被当成本机外部复制。
+                crate::platform::writer::submit_history(payload, 3000)
+            }).await;
+        }
     }
 
     // 智能直达 toast(远端文本)
@@ -557,7 +556,7 @@ async fn store_remote_entry(
             crate::show_smart_toast(app, state, t);
         }
     }
-    Ok(true)
+    Ok(inserted_new)
 }
 
 /// 连接建立后从服务端历史增量补齐本地缺失条目。
@@ -688,8 +687,8 @@ async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
 }
 
 /// 远端条目 → 写入载荷。
-fn should_write_remote(side_effects: bool, enabled: bool, touched: bool, created: i64, now: i64) -> bool {
-    side_effects && enabled && !touched && now.abs_diff(created) <= 5 * 60 * 10_000_000
+fn should_write_remote(side_effects: bool, enabled: bool, created: i64, now: i64) -> bool {
+    side_effects && enabled && now.abs_diff(created) <= 5 * 60 * 10_000_000
 }
 
 #[cfg(test)]
@@ -699,25 +698,39 @@ mod remote_write_tests {
     #[test]
     fn only_recent_enabled_pushes_write_the_clipboard() {
         let now = crate::history::now_ticks();
-        assert!(should_write_remote(true, true, false, now - 60 * 10_000_000, now));
-        assert!(!should_write_remote(true, true, false, now - 301 * 10_000_000, now));
-        assert!(!should_write_remote(true, false, false, now, now));
-        assert!(!should_write_remote(false, true, false, now, now));
-        assert!(!should_write_remote(true, true, true, now, now));
+        assert!(should_write_remote(true, true, now - 60 * 10_000_000, now));
+        assert!(!should_write_remote(true, true, now - 301 * 10_000_000, now));
+        assert!(!should_write_remote(true, false, now, now));
+        assert!(!should_write_remote(false, true, now, now));
+        assert!(should_write_remote(true, true, now, now));
+    }
+
+    #[test]
+    fn unsupported_remote_content_does_not_clear_the_clipboard() {
+        let mut item = HistoryItem {
+            id: 0, server_id: None, entry_type: "File".into(), text: None, html: None,
+            image_path: None, image_ref: None, file_paths_json: None, content_hash: None,
+            device_id: "phone".into(), device_name: None, source_app_name: None,
+            source_app_path: None, source_app_icon: None, created_at_ticks: 0,
+            origin: ORIGIN_REMOTE, starred: false, remark: None, oversized: false,
+        };
+        assert!(payload_for_remote(&item, true).is_none());
+        item.entry_type = "Image".into();
+        assert!(payload_for_remote(&item, true).is_none());
+        item.entry_type = "Text".into();
+        item.text = Some("remote text".into());
+        assert!(matches!(payload_for_remote(&item, true), Some(crate::platform::writer::WritePayload::Text { text, .. }) if text == "remote text"));
     }
 }
 
-fn payload_for_remote(item: &HistoryItem, rich_text: bool) -> crate::platform::writer::WritePayload {
-    if item.entry_type == "Image" {
-        if let Some(path) = item.image_path.as_deref() {
-            if let Ok(png) = std::fs::read(path) {
-                return crate::platform::writer::WritePayload::Image { png };
-            }
-        }
-    }
-    crate::platform::writer::WritePayload::Text {
-        text: item.text.clone().unwrap_or_default(),
-        html: item.html.clone().filter(|_| rich_text),
+fn payload_for_remote(item: &HistoryItem, rich_text: bool) -> Option<crate::platform::writer::WritePayload> {
+    match item.entry_type.as_str() {
+        "Image" => item.image_path.as_deref().and_then(|path| std::fs::read(path).ok())
+            .map(|png| crate::platform::writer::WritePayload::Image { png }),
+        "Text" => item.text.clone().map(|text| crate::platform::writer::WritePayload::Text {
+            text, html: item.html.clone().filter(|_| rich_text),
+        }),
+        _ => None,
     }
 }
 

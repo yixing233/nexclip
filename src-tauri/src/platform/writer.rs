@@ -102,6 +102,7 @@ pub fn submit(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
     enqueue(payload, timeout_ms, false)
 }
 
+/// 写回已有历史或已入库的远端内容,监听端不重复记录这次系统剪贴板写入。
 pub fn submit_history(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
     enqueue(payload, timeout_ms, true)
 }
@@ -204,7 +205,7 @@ unsafe fn write_locked(formats: &[(u32, Vec<u8>)], skip_capture: bool) -> Result
             Err(e) => last_error = e,
         }
     }
-    if skip_capture {
+    if skip_capture && written {
         // 必须在释放剪贴板之前记录,避免误标随后由其他应用写入的序列号。
         LAST_HISTORY_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
     }
@@ -303,6 +304,15 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_echo_does_not_suppress_the_next_external_sequence() {
+        LAST_HISTORY_WRITE_SEQ.store(41, Ordering::SeqCst);
+        assert!(is_history_write(41));
+        assert!(!is_history_write(42));
+        assert!(!is_history_write(0));
+        LAST_HISTORY_WRITE_SEQ.store(0, Ordering::SeqCst);
+    }
 
     #[test]
     fn dib_extended_header_bitfields_are_decoded_at_the_correct_offset() {

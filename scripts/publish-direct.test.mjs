@@ -62,3 +62,24 @@ test("rejects wrong channel filenames and staging paths before writing", (t) => 
     filename: "NexClip_Setup_v20261112.01_x64.exe" } }), /release metadata/);
   assert.deepEqual(JSON.parse(readFileSync(join(data.directory, "version.json"))), data.original);
 });
+
+test("publishes a four-segment hotfix version", (t) => {
+  const data = fixture(t);
+  const version = "2.0.3.1";
+  data.release = { ...data.release, version, tag_name: `v${version}`,
+    filename: `NexClip_Tauri_${version}_x64-setup.exe`,
+    url: `https://nexclip.157342.xyz/releases/NexClip_Tauri_${version}_x64-setup.exe` };
+  assert.equal(activateRelease(data).version, version);
+  assert.deepEqual(JSON.parse(readFileSync(join(data.directory, "version.json"))).windowsTauri, data.release);
+});
+
+test("rejects malformed public versions", (t) => {
+  const data = fixture(t);
+  for (const version of ["2.0", "2.0.3+1", "2.0.3.1.1", "2.0.3-beta", "../2.0.3"]) {
+    const filename = `NexClip_Tauri_${version}_x64-setup.exe`;
+    assert.throws(() => activateRelease({ ...data, release: { ...data.release,
+      version, tag_name: `v${version}`, filename,
+      url: `https://nexclip.157342.xyz/releases/${filename}` } }), /release metadata/);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(join(data.directory, "version.json"))), data.original);
+});
