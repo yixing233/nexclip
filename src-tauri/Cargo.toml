@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.2"
+version = "2.0.3"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 

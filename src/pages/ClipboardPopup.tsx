@@ -14,6 +14,7 @@ import { smartDetect, smartExec, type SmartAction } from "../ipc/chat";
 import { settingsGet } from "../ipc/settings";
 import { subscribeAsync, subscribeEvent } from "../ipc/events";
 import { captureBookmark, restoreBookmark, type ScrollBookmark } from "../utils/historyView";
+import { useTextOverflow } from "../utils/useTextOverflow";
 
 // 分类与旧版 SelectorBar 一致
 const CATEGORIES = [
@@ -612,9 +613,11 @@ function EntryCard({
       await smartExec(spec);
     } catch (e) {
       console.error("智能操作失败", e);
+      void message.error(`${spec.kind === "open_url" ? "打开链接" : "智能操作"}失败: ${String(e)}`);
     }
   }, []);
 
+  const isGitHub = smart?.kind === "github";
   const menu: MenuProps = {
     items: [
       { key: "copy", icon: <Icon name="copy" size={13} />, label: "复制" },
@@ -626,15 +629,19 @@ function EntryCard({
             {
               key: "smart-primary",
               icon: <Icon name="externalLink" size={13} />,
-              label: smart.primary.kind === "copy_text"
-                ? smart.primary.arg.slice(0, 20)
-                : smart.title,
+              label: isGitHub
+                ? "打开仓库"
+                : smart.primary.kind === "open_url"
+                  ? "在浏览器中打开"
+                  : smart.primary.kind === "copy_text"
+                    ? smart.primary.arg.slice(0, 20)
+                    : smart.title,
             },
             ...(smart.secondary
               ? [{
                   key: "smart-secondary",
                   icon: <Icon name="copy" size={13} />,
-                  label: "复制" + (smart.secondary.arg.slice(0, 16)),
+                  label: isGitHub ? "复制克隆命令" : "复制" + (smart.secondary.arg.slice(0, 16)),
                 }]
               : []),
           ] as NonNullable<MenuProps["items"]>)
@@ -988,28 +995,31 @@ function EntryBody({ item }: { item: HistoryItem }) {
       </Tooltip>
     );
   }
+  return <EntryText item={item} />;
+}
+
+function EntryText({ item }: { item: HistoryItem }) {
   const text = item.text ?? "";
   const remark = item.remark?.trim();
+  const { ref, truncated } = useTextOverflow<HTMLSpanElement>(text);
   return (
     <Tooltip
-      title={<span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</span>}
+      title={truncated ? <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</span> : null}
       placement="top"
       mouseEnterDelay={0.4}
       styles={{ body: { maxHeight: 240, overflow: "auto", userSelect: "none" } }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-        {item.isLink && <Icon name="link" size={13} style={{ flexShrink: 0 }} />}
-        <span
-          style={{
-            fontSize: 13,
-            lineHeight: 1.4,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
-        >
-          {remark || text}
-        </span>
+      <div className={`entry-text${remark ? " has-remark" : ""}`}>
+        <div className="entry-text-content">
+          {item.isLink && <Icon name="link" size={13} style={{ flexShrink: 0 }} />}
+          <span ref={ref} className="entry-text-value">{text || "\u00a0"}</span>
+        </div>
+        {remark && (
+          <div className="entry-remark-overlay">
+            <Icon name="pencil" size={12} style={{ flexShrink: 0 }} />
+            <span className="entry-remark-value">{remark}</span>
+          </div>
+        )}
       </div>
     </Tooltip>
   );

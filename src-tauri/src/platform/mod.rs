@@ -13,4 +13,5 @@ pub mod hotkey;
 pub mod monitor;
 pub mod paste;
 pub mod processes;
+pub mod shell;
 pub mod writer;

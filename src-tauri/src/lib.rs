@@ -399,7 +399,9 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
                         .and_then(crate::smart::parse_web_link)
                 };
                 if let Some(url) = url {
-                    let _ = std::process::Command::new("explorer").arg(url.as_str()).spawn();
+                    if let Err(error) = platform::shell::open_url(url.as_str()) {
+                        log::warn!("打开链接热键执行失败: {error}");
+                    }
                 }
             }
             platform::hotkey::HotkeyAction::Topmost => {

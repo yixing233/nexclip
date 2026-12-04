@@ -491,7 +491,6 @@ function SyncSection({
                     letterSpacing: 8,
                     fontFamily: "monospace",
                     color: "var(--ant-color-text, #333)",
-                    userSelect: "all",
                     cursor: "pointer",
                   }}
                   title="点击复制配对码"

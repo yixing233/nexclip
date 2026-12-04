@@ -301,17 +301,18 @@ pub fn compare_versions(v1: &str, v2: &str) -> i32 {
     0
 }
 
-/// 从 GitHub Release 正文中提取 Windows 段更新日志。
-/// 约定以二级标题 `## Windows` 分段,只显示对应段落,找不到时回落到全文。
+/// 按完整的二级标题 `## Windows` 提取更新日志，找不到时显示全文。
 fn read_platform_release_notes(body: &str) -> String {
-    let Some(pos) = body.find("## Windows") else {
+    let mut lines = body.lines().skip_while(|line| line.trim_end() != "## Windows");
+    if lines.next().is_none() {
         return body.trim().to_string();
-    };
-    let rest = &body[pos + "## Windows".len()..];
-    // 跳过本行剩余内容(标题行)
-    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or(rest);
-    let end = rest.find("\n## ").unwrap_or(rest.len());
-    rest[..end].trim().to_string()
+    }
+    lines
+        .take_while(|line| !line.starts_with("## "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -501,11 +502,13 @@ mod tests {
 
     #[test]
     fn platform_notes_extraction() {
-        let body = "## Windows\n- 修复粘贴\n- 新增设置页\n\n## Android\n- 其他改动";
+        let body = "## Windows\r\n### 剪贴板\r\n- 修复粘贴\r\n\r\n### 托盘\r\n- 优化图标\r\n\r\n## Android\r\n- 其他改动";
         assert_eq!(
             read_platform_release_notes(body),
-            "- 修复粘贴\n- 新增设置页"
+            "### 剪贴板\n- 修复粘贴\n\n### 托盘\n- 优化图标"
         );
+        let body = "## 剪贴板\n- 修复粘贴\n\n## Windows 托盘\n- 优化图标";
+        assert_eq!(read_platform_release_notes(body), body);
         assert_eq!(read_platform_release_notes("全文更新日志"), "全文更新日志");
         assert_eq!(read_platform_release_notes(""), "");
     }

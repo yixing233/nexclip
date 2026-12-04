@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum SmartKind {
     Url,
+    #[serde(rename = "github", alias = "git_hub")]
     GitHub,
     NetDisk,
     Color,
@@ -600,6 +601,10 @@ mod tests {
         let a = detect("https://github.com/yixing233/nexclip/issues", ALL, false).unwrap();
         assert!(matches!(a.kind, SmartKind::GitHub));
         assert_eq!(a.title, "GitHub 仓库 · yixing233/nexclip");
+        assert_eq!(serde_json::to_value(&a).unwrap()["kind"], "github");
+        assert_eq!(a.primary.arg, "https://github.com/yixing233/nexclip");
+        assert_eq!(a.secondary.unwrap().arg, "git clone https://github.com/yixing233/nexclip.git");
+        assert_eq!(serde_json::from_str::<SmartKind>("\"git_hub\"").unwrap(), SmartKind::GitHub);
         // .git 后缀剥离
         let a = detect("https://github.com/u/r.git", ALL, false).unwrap();
         assert_eq!(a.title, "GitHub 仓库 · u/r");

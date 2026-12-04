@@ -13,7 +13,8 @@ await mkdir(output, { recursive: true });
 async function openPage(label = "main", width = 420) {
   const page = await browser.newPage({ viewport: { width, height: 560 } });
   await page.addInitScript(({ label }) => {
-    const state = window.fixture = { calls: [], listeners: new Map(), callbacks: new Map(), next: 1, delay: {}, label };
+    const state = window.fixture = { calls: [], listeners: new Map(), callbacks: new Map(), next: 1, delay: {}, label,
+      smartActions: {}, smartExecError: null };
     const now = Date.now();
     state.history = Array.from({ length: 160 }, (_, index) => ({
       id: 160 - index, entryType: "Text", text: `history-${160 - index} sample`,
@@ -70,7 +71,8 @@ async function openPage(label = "main", width = 420) {
         if (cmd === "history_stats") return { total: 160, images: 0, files: 0, texts: 160, starred: 0, storageBytes: 0 };
         if (cmd === "app_info") return { version: "fixture", os: "Windows" };
         if (cmd === "update_check_state") return null;
-        if (cmd === "smart_detect") return null;
+        if (cmd === "smart_detect") return state.smartActions[args.text] ?? null;
+        if (cmd === "smart_exec" && state.smartExecError) throw state.smartExecError;
         if (cmd === "pick_images" || cmd === "pick_files") return [];
         if (cmd === "sync_send_text") {
           state.messages.push({ id: 99, text: args.text, entryType: "Text", isFromSelf: true, createdAt: Date.now() });
@@ -203,20 +205,62 @@ try {
   assert.deepEqual(await history.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "paste_item").map(({ args }) => args.id)), [159]);
   results.push("Double-click pastes the selected history row without selecting text");
 
+  await history.locator('.ant-segmented-item').nth(1).dblclick();
+  assert.equal(await history.evaluate(() => window.getSelection().toString()), "");
+  assert.equal(await history.locator('.ant-segmented-item-label').nth(1)
+    .evaluate((element) => getComputedStyle(element).userSelect), "none");
+  await allTab(history).click();
+  const historySearch = history.locator('input').first();
+  await historySearch.fill("history");
+  await historySearch.press("Control+A");
+  assert.deepEqual(await historySearch.evaluate((element) => [element.selectionStart, element.selectionEnd]), [0, 7]);
+  assert.equal(await historySearch.evaluate((element) => getComputedStyle(element).userSelect), "text");
+  await historySearch.fill("");
+  results.push("Interface labels prevent double-click selection while inputs retain text selection");
+
   await text.click({ button: "right" });
   await history.getByRole("menuitem", { name: "备注…" }).click();
   const remarkDialog = history.getByRole("dialog", { name: "备注" });
   await remarkDialog.getByRole("textbox").fill("  项目常用地址  ");
   await remarkDialog.getByRole("button", { name: /^保\s*存$/ }).click();
+  await history.mouse.move(2, 2);
   const remark = card.getByText("项目常用地址", { exact: true });
   await remark.waitFor();
-  assert.equal(await card.getByText("history-159 sample", { exact: true }).count(), 0);
-  await remark.hover();
-  await history.getByRole("tooltip").getByText("history-159 sample", { exact: true }).waitFor();
+  const original = card.locator('.entry-text-value');
+  assert.equal(await original.isVisible(), false);
+  const maskedHeight = (await card.boundingBox()).height;
+  await card.hover();
+  await original.waitFor();
+  assert.equal(await remark.isVisible(), false);
+  assert.equal((await card.boundingBox()).height, maskedHeight);
+  await history.waitForTimeout(600);
+  assert.equal(await history.getByRole("tooltip").count(), 0);
+  await history.screenshot({ path: new URL("remark-original.png", output).pathname.replace(/^\/(\w:)/, "$1") });
+  await history.mouse.move(2, 2);
+  await remark.waitFor();
+  await history.screenshot({ path: new URL("remark-overlay.png", output).pathname.replace(/^\/(\w:)/, "$1") });
+  await history.setViewportSize({ width: 320, height: 420 });
+  await history.evaluate(() => {
+    fixture.settings.themeMode = "dark";
+    fixture.emit("settings-changed", null);
+  });
+  await history.waitForFunction(() => document.documentElement.getAttribute("color-scheme") === "dark");
+  assert.equal(await card.locator('.entry-remark-overlay').evaluate((element) => {
+    const overlay = element.getBoundingClientRect();
+    const body = element.parentElement.getBoundingClientRect();
+    return overlay.left >= body.left && overlay.right <= body.right;
+  }), true);
+  await history.screenshot({ path: new URL("remark-dark-narrow.png", output).pathname.replace(/^\/(\w:)/, "$1") });
+  await history.setViewportSize({ width: 420, height: 560 });
+  await history.evaluate(() => {
+    fixture.settings.themeMode = "light";
+    fixture.emit("settings-changed", null);
+  });
   await history.locator('.ant-segmented-item').nth(6).click();
+  await history.mouse.move(2, 2);
   await remark.waitFor();
   assert.equal(await history.locator('.entry-card[data-id]').count(), 1);
-  results.push("Saving a remark displays it, previews the original on hover, and adds the item to favorites");
+  results.push("Remark overlays reveal the original on hover, preserve layout in both themes, and keep favorites");
 
   await history.evaluate(() => {
     const values = ["http://example.com", "https://example.com", "example.net", "192.0.2.1", "2001:db8::1"];
@@ -230,7 +274,113 @@ try {
   assert.equal(await history.locator('.entry-card[data-id="159"] .lucide-link').count(), 1);
   assert.equal(await history.locator('.entry-card[data-id="157"]').getByText("192.0.2.1").count(), 1);
   results.push("Links view shows recognized schemes, domains and IP addresses with link icons");
+
+  await history.evaluate(() => {
+    const urls = ["http://example.com/", "https://example.com/", "https://example.net/",
+      "http://192.0.2.1/", "http://[2001:db8::1]/"];
+    for (const [index, url] of urls.entries()) {
+      const text = fixture.history[index].text;
+      fixture.smartActions[text] = { kind: "url", title: `访问 ${text}`, subtitle: url,
+        primary: { kind: "open_url", arg: url }, secondary: null };
+    }
+  });
+  for (const id of [160, 159, 158, 157, 156]) {
+    await history.locator(`.entry-card[data-id="${id}"]`).click({ button: "right" });
+    const browserCommand = history.getByRole("menuitem", { name: "在浏览器中打开", exact: true });
+    await browserCommand.click();
+    await browserCommand.waitFor({ state: "hidden" });
+  }
+  assert.deepEqual(await history.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "smart_exec")
+    .map(({ args }) => args.action)), [
+    { kind: "open_url", arg: "http://example.com/" },
+    { kind: "open_url", arg: "https://example.com/" },
+    { kind: "open_url", arg: "https://example.net/" },
+    { kind: "open_url", arg: "http://192.0.2.1/" },
+    { kind: "open_url", arg: "http://[2001:db8::1]/" },
+  ]);
+  assert.deepEqual(await history.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "paste_item")
+    .map(({ args }) => args.id)), [159]);
+  results.push("Browser menu dispatches HTTP, HTTPS, domain and IP links, including a remarked entry");
+
+  await history.evaluate(() => { fixture.smartExecError = "默认浏览器打开失败"; });
+  await history.locator('.entry-card[data-id="160"]').click({ button: "right" });
+  await history.getByRole("menuitem", { name: "在浏览器中打开", exact: true }).click();
+  await history.getByText("打开链接失败: 默认浏览器打开失败", { exact: true }).waitFor();
+  results.push("Browser launch failures are visible in the clipboard popup");
   await history.close();
+
+  const github = await openPage("main", 320);
+  await github.locator('.entry-card').first().waitFor();
+  await github.evaluate(() => {
+    const url = "https://github.com/anywhere-labs/Agents-Anywhere";
+    Object.assign(fixture.history[0], { text: url, isLink: true });
+    fixture.smartActions[url] = {
+      kind: "github", title: "GitHub 仓库 · anywhere-labs/Agents-Anywhere", subtitle: url,
+      primary: { kind: "open_url", arg: url },
+      secondary: { kind: "copy_text", arg: `git clone ${url}.git` },
+    };
+    fixture.emit("history-refresh", null);
+  });
+  const githubCard = github.locator('.entry-card[data-id="160"]');
+  await githubCard.getByText("https://github.com/anywhere-labs/Agents-Anywhere", { exact: true }).waitFor();
+  await githubCard.click({ button: "right" });
+  const cloneCommand = github.getByRole("menuitem", { name: "复制克隆命令", exact: true });
+  await cloneCommand.waitFor();
+  const openRepository = github.getByRole("menuitem", { name: "打开仓库", exact: true });
+  await openRepository.waitFor();
+  await github.waitForTimeout(250);
+  for (const command of [openRepository, cloneCommand]) {
+    assert.equal(await command.locator('.ant-dropdown-menu-title-content').evaluate((element) =>
+      element.getBoundingClientRect().height <= parseFloat(getComputedStyle(element).lineHeight) + 1), true);
+  }
+  assert.equal(await cloneCommand.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+  await github.screenshot({ path: new URL("github-menu-narrow.png", output).pathname.replace(/^\/(\w:)/, "$1") });
+  await cloneCommand.click();
+  await cloneCommand.waitFor({ state: "hidden" });
+  await githubCard.click({ button: "right" });
+  await github.getByRole("menuitem", { name: "打开仓库", exact: true }).click();
+  assert.deepEqual(await github.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "smart_exec")
+    .map(({ args }) => args.action)), [
+    { kind: "copy_text", arg: "git clone https://github.com/anywhere-labs/Agents-Anywhere.git" },
+    { kind: "open_url", arg: "https://github.com/anywhere-labs/Agents-Anywhere" },
+  ]);
+  await github.close();
+  results.push("GitHub menu uses concise action labels and dispatches the full repository URL and clone command");
+
+  const previews = await openPage();
+  await previews.locator('.entry-card').first().waitFor();
+  await previews.evaluate(() => {
+    fixture.history[0].text = "Long clipboard content ".repeat(30);
+    fixture.history[1].text = "first line\nsecond line";
+    fixture.history[2].text = "Resizing content ".repeat(7);
+    fixture.emit("history-refresh", null);
+  });
+  const shortPreview = previews.locator('.entry-card[data-id="157"] .entry-text-value');
+  await shortPreview.hover();
+  await previews.waitForTimeout(600);
+  assert.equal(await previews.getByRole("tooltip").count(), 0);
+  const longPreview = previews.locator('.entry-card[data-id="160"] .entry-text-value');
+  await longPreview.hover();
+  await previews.getByRole("tooltip").getByText("Long clipboard content ".repeat(30), { exact: true }).waitFor();
+  await previews.mouse.move(2, 2);
+  await previews.getByRole("tooltip").waitFor({ state: "hidden" });
+  await previews.locator('.entry-card[data-id="159"] .entry-text-value').hover();
+  await previews.getByRole("tooltip").getByText("first line\nsecond line", { exact: true }).waitFor();
+  await previews.mouse.move(2, 2);
+  await previews.getByRole("tooltip").waitFor({ state: "hidden" });
+  const resizingPreview = previews.locator('.entry-card[data-id="158"] .entry-text-value');
+  await resizingPreview.hover();
+  await previews.getByRole("tooltip").waitFor();
+  await previews.mouse.move(2, 2);
+  await previews.setViewportSize({ width: 1200, height: 560 });
+  await resizingPreview.evaluate((element) => {
+    if (element.scrollWidth > element.clientWidth) throw new Error("Resized fixture is still truncated");
+  });
+  await resizingPreview.hover();
+  await previews.waitForTimeout(600);
+  assert.equal(await previews.getByRole("tooltip").count(), 0);
+  await previews.close();
+  results.push("Full-content tooltips appear only for horizontal or multiline truncation and update after resizing");
 
   const toast = await openPage("toast", 360);
   await toast.waitForTimeout(250);

@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 import { Icon } from "../icons";
 import { smartExec, hideToast, type SmartAction } from "../ipc/chat";
 import { subscribeEvent } from "../ipc/events";
+import { useTextOverflow } from "../utils/useTextOverflow";
+import { Tooltip } from "antd";
 
 /// 智能直达 toast:右下角非激活卡片,6s 倒计时后自动隐藏(后端兜底)
 export default function LinkToast() {
   const [action, setAction] = useState<SmartAction | null>(null);
   const [countdown, setCountdown] = useState(6);
+  const { ref: subtitleRef, truncated: subtitleTruncated } = useTextOverflow<HTMLDivElement>(action?.subtitle ?? "");
 
   useEffect(() => {
     return subscribeEvent<SmartAction>("smart-action", (e) => {
@@ -103,7 +106,9 @@ export default function LinkToast() {
         </button>
       </div>
 
+      <Tooltip title={subtitleTruncated ? action.subtitle : null} mouseEnterDelay={0.4}>
       <div
+        ref={subtitleRef}
         style={{
           fontSize: 11.5,
           color: "var(--ant-color-text-tertiary, #888)",
@@ -114,13 +119,11 @@ export default function LinkToast() {
           WebkitBoxOrient: "vertical",
           wordBreak: "break-all",
           lineHeight: 1.5,
-          userSelect: "text",
-          cursor: "text",
         }}
-        title={action.subtitle}
       >
         {action.subtitle}
       </div>
+      </Tooltip>
 
       {/* 颜色三格式 */}
       {isColor && (

@@ -608,14 +608,23 @@ pub fn history_stats(state: State<SharedState>) -> Result<HistoryStats, String> 
     })
 }
 
-/// 用资源管理器打开目录或链接(explorer 打开 URL 会走默认浏览器)。
+/// 打开目录或使用默认浏览器打开网页链接。
 #[tauri::command]
-pub fn open_in_explorer(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("打开失败: {e}"))?;
-    Ok(())
+pub async fn open_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if reqwest::Url::parse(path.trim())
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        {
+            return crate::platform::shell::open_url(&path);
+        }
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开失败: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("打开任务失败: {e}"))?
 }
 
 /// 系统文件夹选择对话框(模态到指定窗口;返回所选目录,取消返回 None)。
@@ -1241,18 +1250,10 @@ pub fn smart_detect(
     Ok(crate::smart::detect(&text, toggles, for_toast.unwrap_or(false)))
 }
 
-/// 执行智能动作(open_url/open_path/locate_path/open_terminal/open_file/copy_text)。
-#[tauri::command]
 /// 执行直达卡片动作(命令与「打开链接」热键共用)。
 pub fn exec_spec(action: crate::smart::SmartActionSpec) -> Result<(), String> {
     match action.kind.as_str() {
-        "open_url" => {
-            std::process::Command::new("explorer")
-                .arg(&action.arg)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        }
+        "open_url" => crate::platform::shell::open_url(&action.arg),
         "open_path" => {
             std::process::Command::new("explorer")
                 .arg(&action.arg)
@@ -1302,10 +1303,12 @@ pub fn exec_spec(action: crate::smart::SmartActionSpec) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn smart_exec(action: serde_json::Value) -> Result<(), String> {
+pub async fn smart_exec(action: serde_json::Value) -> Result<(), String> {
     let action: crate::smart::SmartActionSpec = serde_json::from_value(action)
         .map_err(|e| format!("动作参数无效: {e}"))?;
-    exec_spec(action)
+    tauri::async_runtime::spawn_blocking(move || exec_spec(action))
+        .await
+        .map_err(|e| format!("智能操作任务失败: {e}"))?
 }
 
 /// 互传聊天消息:本端发送(origin=2)与远端手动推送(origin=1)合并,新→旧。

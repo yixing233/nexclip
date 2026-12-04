@@ -1,5 +1,20 @@
 /* 全局样式:滚动条、选中色、基础布局 */
 
+* {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+[contenteditable="true"] *,
+[contenteditable="plaintext-only"],
+[contenteditable="plaintext-only"] * {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 html,
 body,
 #root {
@@ -132,6 +147,55 @@ html[color-scheme="dark"] .chat-composer {
 .entry-card {
   animation: entry-fade-up 0.22s ease-out both;
   user-select: none;
+}
+
+.entry-text {
+  position: relative;
+  min-width: 0;
+}
+.entry-text-content {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.entry-text-value {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  max-height: 1.4em;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.entry-remark-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--entry-remark-bg, #edf0f5);
+  pointer-events: none;
+}
+.entry-remark-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.entry-text.has-remark .entry-text-content {
+  visibility: hidden;
+}
+.entry-card:hover .entry-text.has-remark .entry-text-content {
+  visibility: visible;
+}
+.entry-card:hover .entry-remark-overlay {
+  visibility: hidden;
 }
 
 /* 更新日志 Markdown 样式(紧凑,跟随主题色) */
@@ -319,6 +383,7 @@ html[color-scheme="light"] {
   --entry-selected-bg: rgba(37, 99, 235, 0.08);
 }
 html[color-scheme="dark"] {
+  --entry-remark-bg: #353a42;
   --entry-bg: #2a2d31;            /* 浅灰 */
   --entry-hover-bg: #34383e;      /* 悬停亮一档 */
   --entry-selected-bg: #2b3d5c;   /* 选中 = 蓝灰实色 */
