@@ -20,6 +20,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -76,6 +79,7 @@ import clip.yixing.sync.ui.SearchPage
 import clip.yixing.sync.ui.BarBlurSurface
 import clip.yixing.sync.ui.PageShell
 import clip.yixing.sync.ui.nav.PredictiveNavigationBackHandler
+import clip.yixing.sync.ui.nav.LegacyOverlayBackHandler
 import clip.yixing.sync.ui.nav.PredictiveNavigationLayer
 import clip.yixing.sync.ui.nav.predictiveNavigationBackground
 import clip.yixing.sync.ui.nav.rememberPredictiveNavigationLayerState
@@ -100,6 +104,9 @@ import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarDisplayMode
 import top.yukonga.miuix.kmp.basic.NavigationBarItem
+import top.yukonga.miuix.kmp.basic.NavigationRail
+import top.yukonga.miuix.kmp.basic.NavigationRailItem
+import top.yukonga.miuix.kmp.basic.rememberNavigationRailState
 
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Snackbar
@@ -116,7 +123,6 @@ import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.menu.WindowIconDropdownMenu
 import top.yukonga.miuix.kmp.icon.basic.ArrowUpDown
@@ -177,6 +183,9 @@ class MainActivity : ComponentActivity() {
                         initialOpenFiles = launchIntentSignal.openFiles,
                         initialShareUris = launchIntentSignal.shareUris,
                     )
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        LegacyOverlayBackHandler(dispatcherOwner.navigationEventDispatcher)
+                    }
                 }
             }
         }
@@ -264,7 +273,7 @@ private class PagerNavigator(private val scope: CoroutineScope) {
 }
 
 @Composable
-private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List<android.net.Uri> = emptyList()) {
+internal fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List<android.net.Uri> = emptyList()) {
     val pagerState = rememberPagerState(pageCount = { 3 })
     val scope = rememberCoroutineScope()
     val pagerNavigator = remember { PagerNavigator(scope) }
@@ -332,9 +341,9 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
                         @Suppress("DEPRECATION")
                         appContext.packageManager.getPackageInfo(appContext.packageName, 0)
                     }
-                    pInfo.versionName ?: "20261005.01"
+                    pInfo.versionName ?: "20261204.01"
                 } catch (_: Exception) {
-                    "20261005.01"
+                    "20261204.01"
                 }
                 clip.yixing.sync.util.UpdateChecker.check(
                     currentVersion = curVer,
@@ -356,7 +365,11 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
     }
 
     val isGlobalOverlayActive = isScanOpen || isManualPushOpen || isFilesOpen || searchOpen
-    val isAnyOverlayActive = isOverlayActiveHome || isOverlayActiveRecords || isOverlayActiveSettings || isGlobalOverlayActive
+    val isAnyOverlayActive = isGlobalOverlayActive || when (pagerState.currentPage) {
+        0 -> isOverlayActiveHome
+        1 -> isOverlayActiveRecords
+        else -> isOverlayActiveSettings
+    }
 
     // onNewIntent(通知点按/分享热路径) → compose 状态:
     // Activity 侧通过 pendingIntentSignal 回调转发;冷启动路径走 MainScreen 初始参数,无需补发。
@@ -434,12 +447,39 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
     )
     val currentPage = pagerState.currentPage
 
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val useNavigationRail = maxWidth >= 600.dp
+    val railState = rememberNavigationRailState()
+    Row(Modifier.fillMaxSize()) {
+        if (useNavigationRail) {
+            NavigationRail(
+                modifier = Modifier.testTag("navigation_rail"),
+                state = railState,
+                expandedWidth = 200.dp,
+                expandContentDescription = "展开导航",
+                collapseContentDescription = "收起导航",
+            ) {
+                listOf("首页", "剪贴板", "设置").forEachIndexed { index, label ->
+                    NavigationRailItem(
+                        selected = tabIndex == index,
+                        onClick = { tabIndex = index; pagerNavigator.animateTo(pagerState, index) },
+                        icon = BottomBarIcons.forTab(index, tabIndex == index),
+                        label = label,
+                        enabled = !isGlobalOverlayActive,
+                    )
+                }
+            }
+        }
+    Box(Modifier.weight(1f).fillMaxSize()) {
         // 内容全屏铺到屏幕底部(不预留底栏槽位),底栏以 overlay 悬浮其上:
         // 这样 backdrop 录制的内容覆盖底栏区域,液态玻璃才能折射/模糊到底栏下方的页面。
         Scaffold {
         padding ->
-        val bottomInnerPadding = padding.calculateBottomPadding() + if (floatingBar) 88.dp else 64.dp
+        val bottomInnerPadding = padding.calculateBottomPadding() + when {
+            useNavigationRail -> 16.dp
+            floatingBar -> 88.dp
+            else -> 64.dp
+        }
         // 整页(含大标题顶栏)在 Pager 内滑动切换,与 KernelSU 一致。
         // 覆盖层打开时整页下沉(缩到 96.5% + 左移 2.5%),由 PredictiveNavigation 驱动。
         Box(
@@ -454,11 +494,12 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
                     .fillMaxSize()
                     .overScrollHorizontal(),
                 beyondViewportPageCount = 3,
-                userScrollEnabled = !isAnyOverlayActive
+                userScrollEnabled = !useNavigationRail && !isAnyOverlayActive
             ) { page ->
                 when (page) {
                     0 -> PageShell(
                         title = "NexClip",
+                        maxContentWidth = 1100.dp,
                         bottomInnerPadding = bottomInnerPadding,
                         actions = {
                             IconButton(onClick = { openManualPush() }) {
@@ -510,7 +551,7 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
                             searchOpen = true
                         },
                         onOverlayActiveChanged = { isOverlayActiveRecords = it },
-                        isGlobalOverlayActive = isGlobalOverlayActive
+                        isGlobalOverlayActive = isGlobalOverlayActive || currentPage != 1
                     )
                     else -> SettingsPage(
                         bottomInnerPadding = bottomInnerPadding,
@@ -522,7 +563,7 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
                         },
                         onOverlayActiveChanged = { isOverlayActiveSettings = it },
                         onOpenQrScanner = { openScanner() },
-                        isGlobalOverlayActive = isGlobalOverlayActive
+                        isGlobalOverlayActive = isGlobalOverlayActive || currentPage != 2
                     )
                 }
             }
@@ -589,9 +630,12 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
         state = snackbarHostState,
         modifier = Modifier
             .align(Alignment.BottomCenter)
+            .widthIn(max = 600.dp)
             // 避开底栏:悬浮条(108dp)或普通贴底条(80dp + 手势区)
             .padding(
-                bottom = if (floatingBar) {
+                bottom = if (useNavigationRail) {
+                    24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                } else if (floatingBar) {
                     108.dp
                 } else {
                     80.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -629,11 +673,11 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
 
     // 底栏:悬浮(液态玻璃)或普通贴底,由设置开关控制,默认开启
     // 当全屏搜索或任一弹层/对话框/多选操作/扫码激活时平滑隐藏,防止遮挡弹层内容与操作按钮
-    AnimatedVisibility(
-        visible = !searchOpen && !isAnyOverlayActive && !isScanOpen && !isManualPushOpen && !isFilesOpen,
+    androidx.compose.animation.AnimatedVisibility(
+        visible = !useNavigationRail && !isAnyOverlayActive,
         enter = fadeIn(tween(180)) + slideInVertically(initialOffsetY = { it }, animationSpec = tween(180)),
         exit = fadeOut(tween(180)) + slideOutVertically(targetOffsetY = { it }, animationSpec = tween(180)),
-        modifier = Modifier.align(Alignment.BottomCenter)
+        modifier = Modifier.align(Alignment.BottomCenter).testTag("bottom_navigation")
     ) {
         if (floatingBar) {
             // 液态玻璃悬浮底栏:overlay 悬浮于内容之上(backdrop 覆盖全屏,底栏后方折射/模糊到页面内容)
@@ -717,7 +761,7 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
 
     // 全屏搜索页(覆盖顶栏/底栏):进入淡入;退出时整体淡出并向上收起
     // (与进入时顶栏下滑方向相反,呈"折叠回搜索框"效果)
-    AnimatedVisibility(
+    androidx.compose.animation.AnimatedVisibility(
         visible = searchOpen,
         enter = fadeIn(tween(220)),
         exit = fadeOut(tween(200)) + slideOutVertically(
@@ -735,6 +779,8 @@ private fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List
     }
 }
 }
+    }
+    }
 
 /** 状态行:左标签右值(模块状态卡片用) */
 @Composable

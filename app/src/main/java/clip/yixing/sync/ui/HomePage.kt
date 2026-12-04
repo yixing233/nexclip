@@ -28,7 +28,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldState
@@ -158,7 +160,8 @@ internal fun HomePage(
         }
     }
 
-    LazyColumn(
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(380.dp),
         modifier = Modifier
             .fillMaxSize()
             .overScrollVertical()
@@ -169,7 +172,8 @@ internal fun HomePage(
             top = topPadding + 8.dp,
             bottom = 8.dp
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // 1. 统一状态与服务控制看板
         item {
@@ -413,7 +417,7 @@ internal fun HomePage(
             )
         }
 
-        item {
+        item(span = { GridItemSpan(maxLineSpan) }) {
             Spacer(Modifier.height(bottomInnerPadding))
         }
     }

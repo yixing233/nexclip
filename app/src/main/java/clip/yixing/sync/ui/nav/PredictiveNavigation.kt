@@ -36,7 +36,7 @@ import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.textureBlur
+import clip.yixing.sync.ui.liquid.textureBlurCompat
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -56,7 +56,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  *     而不是 HyperIsland 的 50% 固定默认值。
  *  2. 背景 backdrop 走显式传参而非 CompositionLocal —— NexClip 全项目只用显式传参
  *     (唯一的 CompositionLocal 是 FloatingBottomBar 的 tab scale)。传 null 时
- *     暗化退化为纯色遮罩,与 miuix 的 textureBlur 在无 RuntimeShader 时的行为一致。
+ *     暗化退化为纯色遮罩;有 backdrop 时 API 31/32 使用普通模糊,API 33+ 使用着色器。
  *     注意:backdrop 的录制链不能包含读取同一 backdrop 的模糊表面,
  *     否则会触发 hwui GraphicsLayer 自引用崩溃(见 MainActivity 已有注释)。
  *  3. 栈宿主泛化为任意深度。HyperIsland 只有固定 2~3 层,
@@ -420,8 +420,7 @@ fun PredictiveNavigationLayer(
 /**
  * 盖在被覆盖页面上的暗化(可选叠加模糊)。
  *
- * [backdrop] 为空(或设备不支持运行时着色器)时退化为纯色暗化 ——
- * 与 miuix 的 textureBlur 在无 shader 时的降级行为一致。
+ * [backdrop] 为空时使用纯色暗化;有背景时通过兼容层保留 API 31/32 的普通模糊。
  */
 @Composable
 fun PredictiveBackBackdrop(
@@ -435,7 +434,7 @@ fun PredictiveBackBackdrop(
         alpha = PREDICTIVE_BACK_DIM_ALPHA * intensity,
     )
     val effectModifier = if (backdrop != null) {
-        modifier.textureBlur(
+        modifier.textureBlurCompat(
             backdrop = backdrop,
             shape = RectangleShape,
             blurRadius = PREDICTIVE_BACK_BLUR_RADIUS * intensity,

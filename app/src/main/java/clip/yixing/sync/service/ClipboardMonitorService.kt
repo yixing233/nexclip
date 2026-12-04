@@ -30,6 +30,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -83,6 +84,7 @@ class ClipboardMonitorService : Service() {
         instance = this
         clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         startForeground(SyncNotificationManager.NOTIFICATION_ID_FOREGROUND, buildNotification())
+        loadCaptured(this)
         clipboard.addPrimaryClipChangedListener(listener)
         isRunning.value = true
         connectPush()
@@ -584,7 +586,10 @@ class ClipboardMonitorService : Service() {
         val serverConnectionState = MutableStateFlow(ServerConnectionState.DISCONNECTED)
 
         /** 捕获/接收的剪贴板记录(最新在前) */
-        val captured = MutableStateFlow<List<CapturedClip>>(emptyList())
+        private val historyState = MutableStateFlow<List<CapturedClip>>(emptyList())
+        val captured = historyState.asStateFlow()
+        private val historyInitLock = Any()
+        private var historyStore: CapturedHistoryStore? = null
 
         /**
          * 文件互传列表(最新在前)。
@@ -740,211 +745,152 @@ class ClipboardMonitorService : Service() {
             sourceApp: String? = null,
             isManual: Boolean = false
         ) {
-            // 查找是否已经存在相同内容的条目 (图片匹配 imageRef，文本匹配 text)
-            val existingIndex = captured.value.indexOfFirst {
-                if (!imageRef.isNullOrBlank()) {
-                    it.imageRef == imageRef
-                } else {
-                    it.imageRef.isNullOrBlank() && it.text == text
+            val isRemote = !sourceDevice.isNullOrBlank() && sourceDevice != "本机"
+            val resolvedApp = if (isRemote) sourceApp
+                else sourceApp ?: AppSourceHelper.resolveAppName(context, sourcePackage)
+            withHistory(context, Unit) { store ->
+                store.update { current ->
+                    val existing = current.firstOrNull {
+                        if (!imageRef.isNullOrBlank()) it.imageRef == imageRef
+                        else it.imageRef.isNullOrBlank() && it.text == text
+                    }
+                    val finalSourceDevice = sourceDevice ?: existing?.sourceDevice
+                    val isFinalRemote = !finalSourceDevice.isNullOrBlank() && finalSourceDevice != "本机"
+                    // Remote entries must never inherit a local package or its app icon.
+                    val finalSourcePackage = if (isFinalRemote) null
+                        else sourcePackage ?: existing?.sourcePackage
+                    val entry = if (existing != null) {
+                        existing.copy(
+                            time = System.currentTimeMillis(),
+                            sourceDevice = finalSourceDevice,
+                            sourcePackage = finalSourcePackage,
+                            sourceApp = if (isFinalRemote) {
+                                sourceApp ?: existing.sourceApp?.takeIf { existing.sourceDevice != "本机" }
+                            } else resolvedApp ?: existing.sourceApp,
+                            isManual = isManual || existing.isManual,
+                        )
+                    } else {
+                        CapturedClip(
+                            text = text,
+                            time = System.currentTimeMillis(),
+                            imageRef = imageRef,
+                            sourceDevice = finalSourceDevice,
+                            sourcePackage = finalSourcePackage,
+                            sourceApp = if (isFinalRemote) sourceApp else resolvedApp,
+                            isManual = isManual,
+                        )
+                    }
+                    listOf(entry) + current.filterNot { existing != null && it.id == existing.id }
                 }
             }
-
-            // 如果已经提供了 sourceApp 或者来自其他远程设备，则不通过本地包名反查覆盖
-            val isRemote = !sourceDevice.isNullOrBlank() && sourceDevice != "本机"
-            val resolvedApp = if (isRemote) {
-                sourceApp
-            } else {
-                sourceApp ?: AppSourceHelper.resolveAppName(context, sourcePackage)
-            }
-
-            // 如果是远程设备来源，严禁保留/继承本地包名，避免被当作本机 App 显示图标与来源
-            val finalSourceDevice = sourceDevice ?: (if (existingIndex != -1) captured.value[existingIndex].sourceDevice else null)
-            val isFinalRemote = !finalSourceDevice.isNullOrBlank() && finalSourceDevice != "本机"
-
-            val finalSourcePackage = if (isFinalRemote) {
-                null
-            } else {
-                sourcePackage ?: (if (existingIndex != -1) captured.value[existingIndex].sourcePackage else null)
-            }
-
-            val list = if (existingIndex != -1) {
-                // 如果是软件外复制的现有条目 -> 将原有条目的时间更新为最新，并移到首位，保留收藏/标签等原有属性
-                val existing = captured.value[existingIndex]
-                val updated = existing.copy(
-                    time = System.currentTimeMillis(),
-                    sourceDevice = finalSourceDevice,
-                    sourcePackage = finalSourcePackage,
-                    sourceApp = if (isFinalRemote) (sourceApp ?: existing.sourceApp?.takeIf { existing.sourceDevice != "本机" }) else (resolvedApp ?: existing.sourceApp),
-                    isManual = isManual || existing.isManual
-                )
-                listOf(updated) + captured.value.filterIndexed { index, _ -> index != existingIndex }
-            } else {
-                // 新条目 -> 插入首位
-                listOf(
-                    CapturedClip(
-                        text = text,
-                        time = System.currentTimeMillis(),
-                        imageRef = imageRef,
-                        sourceDevice = finalSourceDevice,
-                        sourcePackage = finalSourcePackage,
-                        sourceApp = if (isFinalRemote) sourceApp else resolvedApp,
-                        isManual = isManual
-                    )
-                ) + captured.value
-            }
-
-            captured.value = persist(context, list)
         }
 
         fun toggleFavorite(context: Context, clip: CapturedClip) {
-            val list = captured.value.map {
-                if (it == clip || it.id == clip.id) it.copy(isFavorite = !it.isFavorite) else it
+            withHistory(context, Unit) { store ->
+                store.update { current -> current.map {
+                    if (it.id == clip.id) it.copy(isFavorite = !it.isFavorite) else it
+                } }
             }
-            captured.value = persist(context, list)
         }
 
         fun updateClip(context: Context, oldClip: CapturedClip, newText: String) {
-            val list = captured.value.map {
-                if (it == oldClip || it.id == oldClip.id) it.copy(text = newText) else it
+            withHistory(context, Unit) { store ->
+                store.update { current -> current.map {
+                    if (it.id == oldClip.id) it.copy(text = newText) else it
+                } }
             }
-            captured.value = persist(context, list)
         }
 
-        fun deleteAt(context: Context, index: Int) {
-            val list = captured.value.toMutableList()
-            if (index !in list.indices) return
-            list.removeAt(index)
-            captured.value = persist(context, list)
-        }
+        fun deleteClip(context: Context, clip: CapturedClip): List<CapturedClip> =
+            deleteClips(context, listOf(clip))
 
-        fun deleteClip(context: Context, clip: CapturedClip) {
-            val list = captured.value.filterNot { it == clip || it.id == clip.id }
-            captured.value = persist(context, list)
-        }
-
-        fun deleteClips(context: Context, targetClips: Collection<CapturedClip>) {
+        fun deleteClips(context: Context, targetClips: Collection<CapturedClip>): List<CapturedClip> {
             val ids = targetClips.map { it.id }.toSet()
-            val list = captured.value.filterNot { it.id in ids }
-            captured.value = persist(context, list)
+            return withHistory(context, emptyList()) { it.remove(ids) }
         }
 
         /** 清空记录(支持保留收藏项) */
-        fun clearAll(context: Context, keepFavorites: Boolean = true) {
-            val list = if (keepFavorites) captured.value.filter { it.isFavorite } else emptyList()
-            captured.value = persist(context, list)
-        }
+        fun clearAll(context: Context, keepFavorites: Boolean = true): List<CapturedClip> =
+            withHistory(context, emptyList()) { it.clear(keepFavorites) }
 
         fun clear(context: Context) = clearAll(context, true)
 
-        /** 恢复整份记录(撤销清空) */
+        /** Explicit replacement; undo should use restoreClips to retain new arrivals. */
         fun replaceAll(context: Context, list: List<CapturedClip>) {
-            captured.value = persist(context, list)
+            withHistory(context, Unit) { it.update { list } }
         }
 
-        /** 写回本机剪贴板并移到最新 */
-        fun restoreAt(context: Context, index: Int, clip: CapturedClip) {
-            runCatching {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("NexClip", clip.text))
-            }
-            val list = captured.value.toMutableList()
-            val safeIndex = index.coerceIn(0, list.size)
-            list.add(safeIndex, clip)
-            captured.value = persist(context, list)
+        /** Merge only the removed records; undo does not modify the system clipboard. */
+        fun restoreClips(context: Context, clips: List<CapturedClip>) {
+            withHistory(context, Unit) { it.restore(clips) }
         }
 
         /** 导出为备份 JSON 字符串 */
         fun exportBackup(context: Context): String {
+            history(context).load()
             val clips = captured.value
             val root = JSONObject().apply {
-                put("version", 1)
+                put("version", 2)
                 put("exportedAt", System.currentTimeMillis())
                 put("count", clips.size)
-                val arr = JSONArray()
-                clips.forEach { c ->
-                    arr.put(
-                        JSONObject().apply {
-                            put("t", c.text)
-                            put("m", c.time)
-                            put("fav", c.isFavorite)
-                            if (c.imageRef != null) put("img", c.imageRef)
-                            if (c.sourceDevice != null) put("src", c.sourceDevice)
-                            if (c.sourcePackage != null) put("pkg", c.sourcePackage)
-                            if (c.sourceApp != null) put("app", c.sourceApp)
-                            put("man", c.isManual)
-                        }
-                    )
-                }
-                put("clips", arr)
+                put("clips", CapturedClipJson.encode(clips))
             }
             return root.toString(2)
         }
 
         /** 从 JSON 备份导入并合并记录，返回导入的记录条数 */
         fun importBackup(context: Context, jsonString: String): Int {
-            val importedList = mutableListOf<CapturedClip>()
-            val root = JSONObject(jsonString)
-            val arr = if (root.has("clips")) root.getJSONArray("clips") else JSONArray(jsonString)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val text = o.optString("t", "")
-                if (text.isNotBlank()) {
-                    importedList.add(
-                        CapturedClip(
-                            text = text,
-                            time = o.optLong("m", System.currentTimeMillis()),
-                            isFavorite = o.optBoolean("fav", false),
-                            imageRef = if (o.isNull("img")) null else o.optString("img"),
-                            sourceDevice = if (o.isNull("src")) null else o.optString("src"),
-                            sourcePackage = if (o.isNull("pkg")) null else o.optString("pkg"),
-                            sourceApp = if (o.isNull("app")) null else o.optString("app"),
-                            isManual = o.optBoolean("man", false)
-                        )
-                    )
-                }
-            }
+            val arr = if (jsonString.trimStart().startsWith("[")) JSONArray(jsonString)
+                else JSONObject(jsonString).getJSONArray("clips")
+            val importedList = CapturedClipJson.decode(arr)
             if (importedList.isEmpty()) return 0
-
-            val current = captured.value
-            val combined = (importedList + current).distinctBy { it.id }.sortedByDescending { it.time }
-            captured.value = persist(context, combined)
-            return importedList.size
+            return withHistory(context, 0) { store ->
+                store.restore(importedList)
+                importedList.size
+            }
         }
 
         /** 启动时恢复本地记录 */
         fun loadCaptured(context: Context) {
-            // 落盘已改到后台线程, 读取前必须先把队列排空: 否则可能读到尚未写入的旧快照,
-            // 再用它覆盖内存里更新的记录(原同步落盘不存在这个窗口)。
-            flushPendingPersist()
-            val raw = context.getSharedPreferences(PREFS_CAPTURED, Context.MODE_PRIVATE)
-                .getString("clips", null) ?: return
-            val list = mutableListOf<CapturedClip>()
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    list.add(
-                        CapturedClip(
-                            text = o.optString("t"),
-                            time = o.optLong("m"),
-                            isFavorite = o.optBoolean("fav", false),
-                            imageRef = if (o.isNull("img")) null else o.optString("img"),
-                            sourceDevice = if (o.isNull("src")) null else o.optString("src"),
-                            sourcePackage = if (o.isNull("pkg")) null else o.optString("pkg"),
-                            sourceApp = if (o.isNull("app")) null else o.optString("app"),
-                            isManual = o.optBoolean("man", false)
-                        )
-                    )
-                }
-            } catch (_: Exception) {
+            withHistory(context, Unit) { it.load() }
+        }
+
+        private fun history(context: Context): CapturedHistoryStore = synchronized(historyInitLock) {
+            historyStore ?: run {
+                val appContext = context.applicationContext
+                val storage = CapturedHistoryStorage(appContext.getSharedPreferences(PREFS_CAPTURED, Context.MODE_PRIVATE))
+                CapturedHistoryStore(historyState, storage::read, { snapshot ->
+                    persistExecutor.execute {
+                        try {
+                            storage.write(snapshot)
+                        } catch (error: Exception) {
+                            reportHistoryError(appContext, error)
+                        }
+                    }
+                }, { SyncSettings.maxHistory(appContext) }).also { historyStore = it }
             }
-            captured.value = list
+        }
+
+        private fun <T> withHistory(context: Context, fallback: T, block: (CapturedHistoryStore) -> T): T =
+            try {
+                block(history(context))
+            } catch (error: Exception) {
+                reportHistoryError(context, error)
+                fallback
+            }
+
+        private fun reportHistoryError(context: Context, error: Exception) {
+            android.util.Log.e("NexClip-History", "Clipboard history operation failed", error)
+            val appContext = context.applicationContext
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                Toast.makeText(appContext, "记录存储异常，请检查存储空间并导出备份", Toast.LENGTH_LONG).show()
+            }
         }
 
         /**
          * 落盘用的单线程执行器。
          *
-         * 必须串行: [persist] 每次都整体覆盖写同一条 key, 若并发执行, 后入队的旧快照可能
+         * 必须串行:每次都整体覆盖写同一条 key, 若并发执行, 后入队的旧快照可能
          * 覆盖先入队的新快照, 导致磁盘内容回退。单线程天然保证 FIFO。
          */
         private val persistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -952,61 +898,17 @@ class ClipboardMonitorService : Service() {
         }
 
         /**
-         * 等待已排队的落盘任务全部完成。
+         * 等待已排队的落盘任务提交到磁盘。
          *
          * 仅在进程即将结束的路径上调用(服务销毁)。加超时是因为: 若落盘线程卡在磁盘 IO,
          * onDestroy 绝不能一起卡住 —— 那样会触发 ANR, 比丢一条记录严重得多。
          */
-        fun flushPendingPersist() {
+        fun flushPendingPersist(): Boolean =
             runCatching {
                 val latch = java.util.concurrent.CountDownLatch(1)
                 persistExecutor.execute { latch.countDown() }
                 latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-            }
-        }
-
-        /**
-         * 落盘并返回真正被保存下来的列表(已按「记录上限」裁剪、去重、按时间倒序)。
-         *
-         * 调用方必须用返回值回写 [captured],否则内存里的列表会比磁盘上的长
-         * (例如上限 100 时内存停在 101),重启后又突然变短,并导致记录页触底分页
-         * 永远差最后一条而一直显示"正在加载更多"。
-         *
-         * 裁剪与返回值同步完成(内存态必须立即可见, 否则界面会闪回旧列表); 而 JSON
-         * 序列化与写入挪到后台线程 —— 本方法在剪贴板捕获路径上由主线程调用, 每次都要
-         * 序列化最多 200 条记录, 是主线程上最大的一笔同步开销。
-         */
-        private fun persist(context: Context, list: List<CapturedClip>): List<CapturedClip> {
-            val maxHistory = SyncSettings.maxHistory(context)
-            val favorites = list.filter { it.isFavorite }
-            val nonFavorites = list.filterNot { it.isFavorite }.take(maxHistory)
-            val toSave = (favorites + nonFavorites).distinctBy { it.id }.sortedByDescending { it.time }
-
-            val appContext = context.applicationContext
-            persistExecutor.execute {
-                runCatching {
-                    val arr = JSONArray()
-                    toSave.forEach { c ->
-                        arr.put(
-                            JSONObject().apply {
-                                put("t", c.text)
-                                put("m", c.time)
-                                put("fav", c.isFavorite)
-                                if (c.imageRef != null) put("img", c.imageRef)
-                                if (c.sourceDevice != null) put("src", c.sourceDevice)
-                                if (c.sourcePackage != null) put("pkg", c.sourcePackage)
-                                if (c.sourceApp != null) put("app", c.sourceApp)
-                                put("man", c.isManual)
-                            }
-                        )
-                    }
-                    val json = arr.toString()
-                    appContext.getSharedPreferences(PREFS_CAPTURED, Context.MODE_PRIVATE)
-                        .edit().putString("clips", json).apply()
-                }
-            }
-            return toSave
-        }
+            }.getOrDefault(false)
 
         fun updateMonitoringState(context: Context) {
             val intent = Intent(context, ClipboardMonitorService::class.java).apply {

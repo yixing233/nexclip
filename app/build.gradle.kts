@@ -11,10 +11,11 @@ android {
 
     defaultConfig {
         applicationId = "clip.yixing.sync"
-        minSdk = 33
+        minSdk = 31
         targetSdk = 36
-        versionCode = 12
-        versionName = "20261005.01"
+        versionCode = 13
+        versionName = "20261204.01"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -80,6 +81,10 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     implementation("com.xzakota.hyper.notification:focus-api:1.4")
 
     // Miuix

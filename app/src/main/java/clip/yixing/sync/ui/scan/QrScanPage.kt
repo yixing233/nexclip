@@ -36,6 +36,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -353,6 +354,7 @@ fun QrScanPage(
                 ) {
                     Card(
                         modifier = Modifier
+                            .widthIn(max = 560.dp)
                             .fillMaxWidth()
                             .padding(16.dp)
                             .padding(WindowInsets.navigationBars.asPaddingValues())

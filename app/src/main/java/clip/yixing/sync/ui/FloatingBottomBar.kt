@@ -62,7 +62,7 @@ import clip.yixing.sync.ui.miuix.anim.InteractiveHighlight
 
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.blur
-import top.yukonga.miuix.kmp.blur.drawBackdrop
+import clip.yixing.sync.ui.liquid.drawBackdropCompat
 import top.yukonga.miuix.kmp.blur.highlight.BloomStroke
 import top.yukonga.miuix.kmp.blur.highlight.Highlight
 import top.yukonga.miuix.kmp.blur.highlight.LightPosition
@@ -219,7 +219,8 @@ fun FloatingBottomBar(
         }
     }
 
-    var currentIndex by remember(selectedIndex) { mutableIntStateOf(selectedIndex()) }
+    val latestSelectedIndex by androidx.compose.runtime.rememberUpdatedState(selectedIndex)
+    var currentIndex by remember { mutableIntStateOf(selectedIndex()) }
 
     class DampedDragAnimationHolder {
         var instance: DampedDragAnimation? = null
@@ -273,10 +274,12 @@ fun FloatingBottomBar(
         ).also { holder.instance = it }
     }
 
-    LaunchedEffect(selectedIndex) {
-        snapshotFlow { selectedIndex() }.collectLatest { index ->
+    LaunchedEffect(dampedDragAnimation) {
+        snapshotFlow { latestSelectedIndex() }.collectLatest { index ->
             currentIndex = index
-            dampedDragAnimation.animateToValue(index.toFloat())
+            if (dampedDragAnimation.targetValue != index.toFloat()) {
+                dampedDragAnimation.animateToValue(index.toFloat())
+            }
         }
     }
 
@@ -324,9 +327,10 @@ fun FloatingBottomBar(
                 )
                 .then(
                     if (isBlurEnabled) {
-                        Modifier.drawBackdrop(
+                        Modifier.drawBackdropCompat(
                             backdrop = backdrop,
                             shape = { pillShape },
+                            fallbackBlurRadius = 4.dp,
                             effects = {
                                 vibrancy()
                                 blur(4.dp.toPx(), 4.dp.toPx())
@@ -371,9 +375,10 @@ fun FloatingBottomBar(
                         .alpha(0f)
                         .layerBackdrop(tabsBackdrop)
                         .graphicsLayer { translationX = panelOffset }
-                        .drawBackdrop(
+                        .drawBackdropCompat(
                             backdrop = backdrop,
                             shape = { pillShape },
+                            fallbackBlurRadius = 4.dp,
                             effects = {
                                 vibrancy()
                                 blur(4.dp.toPx(), 4.dp.toPx())
@@ -405,7 +410,7 @@ fun FloatingBottomBar(
                         }
                         .then(interactiveHighlight.gestureModifier)
                         .then(dampedDragAnimation.modifier)
-                        .drawBackdrop(
+                        .drawBackdropCompat(
                             backdrop = combinedBackdrop,
                             shape = { pillShape },
                             effects = {

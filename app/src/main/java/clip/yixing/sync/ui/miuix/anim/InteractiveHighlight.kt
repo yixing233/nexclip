@@ -1,7 +1,8 @@
 package clip.yixing.sync.ui.miuix.anim
 
-import android.annotation.SuppressLint
 import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.VisibilityThreshold
@@ -11,6 +12,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.toArgb
@@ -20,7 +22,6 @@ import kotlinx.coroutines.launch
 import clip.yixing.sync.ui.miuix.modifier.inspectDragGestures
 import org.intellij.lang.annotations.Language
 
-@SuppressLint("NewApi")
 class InteractiveHighlight(
     val animationScope: CoroutineScope,
     val position: (size: Size, offset: Offset) -> Offset = { _, offset -> offset }
@@ -39,21 +40,11 @@ class InteractiveHighlight(
     private var startPosition = Offset.Zero
     val offset: Offset get() = positionAnimation.value - startPosition
 
-    @Language("AGSL")
-    private val shader =
-        RuntimeShader(
-            """
-    uniform float2 size;
-    layout(color) uniform half4 color;
-    uniform float radius;
-    uniform float2 position;
-    
-    half4 main(float2 coord) {
-        float dist = distance(coord, position);
-        float intensity = smoothstep(radius, radius * 0.5, dist);
-        return color * intensity;
-    }"""
-        )
+    private val highlight: PressHighlight = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ShaderPressHighlight()
+    } else {
+        GradientPressHighlight
+    }
 
     val modifier: Modifier =
         Modifier.drawWithContent {
@@ -63,19 +54,10 @@ class InteractiveHighlight(
                     Color.White.copy(0.06f * progress),
                     blendMode = BlendMode.Plus
                 )
-                shader.apply {
-                    val position = position(size, positionAnimation.value)
-                    setFloatUniform("size", size.width, size.height)
-                    setColorUniform("color", Color.White.copy(0.12f * progress).toArgb())
-                    setFloatUniform("radius", size.minDimension * 1.2f)
-                    setFloatUniform(
-                        "position",
-                        position.x.coerceIn(0f, size.width),
-                        position.y.coerceIn(0f, size.height)
-                    )
-                }
+                val position = position(size, positionAnimation.value)
+                val center = Offset(position.x.coerceIn(0f, size.width), position.y.coerceIn(0f, size.height))
                 drawRect(
-                    ShaderBrush(shader),
+                    highlight.brush(size, center, progress),
                     blendMode = BlendMode.Plus
                 )
             }
@@ -109,4 +91,47 @@ class InteractiveHighlight(
                 animationScope.launch { positionAnimation.snapTo(change.position) }
             }
         }
+}
+
+private interface PressHighlight {
+    fun brush(size: Size, center: Offset, progress: Float): Brush
+}
+
+/** The same animated press position/intensity, rendered without AGSL on Android 12. */
+private object GradientPressHighlight : PressHighlight {
+    override fun brush(size: Size, center: Offset, progress: Float): Brush = Brush.radialGradient(
+        0f to Color.White.copy(alpha = 0.12f * progress),
+        0.5f to Color.White.copy(alpha = 0.12f * progress),
+        1f to Color.Transparent,
+        center = center,
+        radius = (size.minDimension * 1.2f).coerceAtLeast(1f),
+    )
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class ShaderPressHighlight : PressHighlight {
+    @Language("AGSL")
+    private val shader = RuntimeShader(
+        """
+        uniform float2 size;
+        layout(color) uniform half4 color;
+        uniform float radius;
+        uniform float2 position;
+
+        half4 main(float2 coord) {
+            float dist = distance(coord, position);
+            float intensity = smoothstep(radius, radius * 0.5, dist);
+            return color * intensity;
+        }
+        """
+    )
+    private val shaderBrush = ShaderBrush(shader)
+
+    override fun brush(size: Size, center: Offset, progress: Float): Brush {
+        shader.setFloatUniform("size", size.width, size.height)
+        shader.setColorUniform("color", Color.White.copy(alpha = 0.12f * progress).toArgb())
+        shader.setFloatUniform("radius", size.minDimension * 1.2f)
+        shader.setFloatUniform("position", center.x, center.y)
+        return shaderBrush
+    }
 }

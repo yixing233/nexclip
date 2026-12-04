@@ -81,6 +81,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -176,6 +179,7 @@ internal fun SettingsPage(
     onOpenQrScanner: () -> Unit = {},
     isGlobalOverlayActive: Boolean = false,
 ) {
+    AdaptiveWidth { twoPane ->
     val context = LocalContext.current
     val prefs = remember { SyncSettings.prefs(context) }
     val scope = rememberCoroutineScope()
@@ -187,7 +191,10 @@ internal fun SettingsPage(
     //
     // 用栈而非单个 parentSubPage:设置页实际是多层的,
     // 设置主页 → 通知与隐私 → 短信验证码 → 短信记录,必须支持任意深度回退。
-    val subPageStack = remember { mutableStateListOf<SettingsSubPage>() }
+    val subPageStack = rememberSaveable(saver = listSaver(
+        save = { pages -> pages.map { it.name } },
+        restore = { names -> names.map { SettingsSubPage.valueOf(it) }.toMutableStateList() },
+    )) { mutableStateListOf<SettingsSubPage>() }
     val currentSubPage = subPageStack.lastOrNull()
 
     /** 进入下一级(压栈)。栈内页面全部保留组合。 */
@@ -195,6 +202,11 @@ internal fun SettingsPage(
         if (subPageStack.lastOrNull() != page) {
             subPageStack += page
         }
+    }
+
+    fun openCategory(page: SettingsSubPage) {
+        if (twoPane) subPageStack.clear()
+        openSubPage(page)
     }
 
     /** 返回上一级(出栈)。栈底时清空,回到一级设置主页。 */
@@ -561,8 +573,8 @@ internal fun SettingsPage(
     }
 
     // 二级子页面全屏滑入时通知底栏收起避让（对话框和气泡卡片不隐藏底栏，由系统 Window 遮罩自然覆盖）
-    LaunchedEffect(currentSubPage) {
-        onOverlayActiveChanged(currentSubPage != null)
+    LaunchedEffect(currentSubPage, twoPane) {
+        onOverlayActiveChanged(!twoPane && currentSubPage != null)
         if (currentSubPage == SettingsSubPage.Permissions) {
             // 进入权限页时主动刷新，避免页面停留期间授权被撤销后仍显示旧状态。
             ShizukuClipboardManager.init(context)
@@ -578,7 +590,8 @@ internal fun SettingsPage(
     //
     // PredictiveNavigationStack 负责层级顺序(base → 各层 backdrop → 各层页面),
     // 设置主页作为 base 传进去,子页由 content 渲染。
-    PredictiveNavigationStack(
+    AdaptiveSettingsStack(
+        twoPane = twoPane,
         stack = subPageStack,
         maxTranslationPercent = predictiveBackMaxProgressPercent.toLong(),
         predictiveBackEnabled = predictiveBackEnabled,
@@ -605,12 +618,13 @@ internal fun SettingsPage(
                 ) {
                     item {
                         SectionBlock(title = "设置分类", insideMargin = PaddingValues()) {
-                            ArrowPreference(title = "基础与界面", onClick = { openSubPage(SettingsSubPage.Basic) })
-                            ArrowPreference(title = "同步服务", onClick = { openSubPage(SettingsSubPage.Sync) })
-                            ArrowPreference(title = "通知与隐私", onClick = { openSubPage(SettingsSubPage.Notifications) })
-                            ArrowPreference(title = "数据与存储", onClick = { openSubPage(SettingsSubPage.Storage) })
-                            ArrowPreference(title = "权限与保活", onClick = { openSubPage(SettingsSubPage.Permissions) })
-                            ArrowPreference(title = "关于", onClick = { openSubPage(SettingsSubPage.About) })
+                            listOf(SettingsSubPage.Basic, SettingsSubPage.Sync, SettingsSubPage.Notifications,
+                                SettingsSubPage.Storage, SettingsSubPage.Permissions, SettingsSubPage.About).forEach { category ->
+                                Box(Modifier.background(if (twoPane && subPageStack.firstOrNull() == category)
+                                    MiuixTheme.colorScheme.primary.copy(alpha = 0.08f) else Color.Transparent)) {
+                                    ArrowPreference(title = category.title, onClick = { openCategory(category) })
+                                }
+                            }
                         }
                     }
 
@@ -1074,7 +1088,8 @@ internal fun SettingsPage(
                                         .apply()
                                 },
                                 onExpandedChange = { isDropdownExpanded = it },
-                                title = "记录上限"
+                                title = "记录上限",
+                                summary = "超出上限时移除最早的未收藏记录（含互传消息）；收藏记录保留"
                             )
                             BasicComponent(
                                 title = "导出记录备份",
@@ -2452,6 +2467,7 @@ internal fun SettingsPage(
         onDismissRequest = { showAppPickerDialog = false }
     )
 }
+}
 
 @Composable
 private fun DurationInputPreference(
@@ -2748,10 +2764,7 @@ private fun appIconBitmap(context: android.content.Context): androidx.compose.ui
 
 private fun appVersion(context: android.content.Context): String {
     return runCatching {
-        val info = context.packageManager.getPackageInfo(
-            context.packageName,
-            android.content.pm.PackageManager.PackageInfoFlags.of(0L)
-        )
+        val info = ownPackageInfo(context)
         buildString {
             append(info.versionName ?: "?")
             append(" (")
@@ -2764,12 +2777,20 @@ private fun appVersion(context: android.content.Context): String {
 /** 纯 versionName(不含 versionCode 后缀),用于版本号比较与检查更新请求 */
 private fun appVersionName(context: android.content.Context): String {
     return runCatching {
+        ownPackageInfo(context).versionName ?: "?"
+    }.getOrDefault("?")
+}
+
+private fun ownPackageInfo(context: android.content.Context): android.content.pm.PackageInfo =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         context.packageManager.getPackageInfo(
             context.packageName,
             android.content.pm.PackageManager.PackageInfoFlags.of(0L)
-        ).versionName ?: "?"
-    }.getOrDefault("?")
-}
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0)
+    }
 
 private fun getFolderSize(file: File?): Long {
     if (file == null || !file.exists()) return 0L

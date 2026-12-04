@@ -74,6 +74,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -266,6 +271,7 @@ internal fun RecordsPage(
     onOverlayActiveChanged: (Boolean) -> Unit = {},
     isGlobalOverlayActive: Boolean = false,
 ) {
+    AdaptiveWidth { twoPane ->
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -295,15 +301,17 @@ internal fun RecordsPage(
     // prefs 是内存里的同一份实例,getBoolean 开销可忽略。
     val predictiveBackOn = SyncSettings.predictiveBackEnabled(context)
     val predictiveBackMaxPercent = SyncSettings.predictiveBackMaxProgressPercent(context)
-    var activeDetailClip by remember { mutableStateOf<CapturedClip?>(null) }
-    var displayedDetailClip by remember { mutableStateOf<CapturedClip?>(null) }
+    val selectedClipSaver = Saver<CapturedClip?, String>(save = { it?.id ?: "" }, restore = { id -> captured.firstOrNull { it.id == id } })
+    var activeDetailClip by rememberSaveable(stateSaver = selectedClipSaver) { mutableStateOf<CapturedClip?>(null) }
+    var displayedDetailClip by rememberSaveable(stateSaver = selectedClipSaver) { mutableStateOf<CapturedClip?>(null) }
     var previewImageClip by remember { mutableStateOf<CapturedClip?>(null) }
-    var isEditingInDetail by remember { mutableStateOf(false) }
-    val editFieldState = remember { TextFieldState("") }
+    var isEditingInDetail by rememberSaveable { mutableStateOf(false) }
+    val editFieldState = rememberSaveable(saver = TextFieldState.Saver) { TextFieldState("") }
     val editFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
 
     val openDetailPage: (CapturedClip) -> Unit = { clip ->
+        keyboardController?.hide()
         activeDetailClip = clip
         displayedDetailClip = clip
         editFieldState.edit { replace(0, length, clip.text) }
@@ -311,9 +319,22 @@ internal fun RecordsPage(
     }
 
     val closeDetailPage: () -> Unit = {
+        keyboardController?.hide()
         isEditingInDetail = false
         activeDetailClip = null
         displayedDetailClip = null
+    }
+
+    // The list remains interactive beside the detail. Keep favorite/edit/delete changes in sync.
+    LaunchedEffect(captured) {
+        activeDetailClip?.let { selected ->
+            val updated = captured.firstOrNull { it.id == selected.id }
+            if (updated == null) closeDetailPage()
+            else {
+                activeDetailClip = updated
+                displayedDetailClip = updated
+            }
+        }
     }
 
     LaunchedEffect(isEditingInDetail) {
@@ -353,8 +374,8 @@ internal fun RecordsPage(
     }
 
     // 全屏图片预览、多选模式或二级详情页时隐藏主导航底栏并禁止外层 Pager 滑动
-    LaunchedEffect(previewImageClip, isMultiSelectMode, displayedDetailClip) {
-        onOverlayActiveChanged(previewImageClip != null || isMultiSelectMode || displayedDetailClip != null)
+    LaunchedEffect(previewImageClip, isMultiSelectMode, displayedDetailClip, twoPane) {
+        onOverlayActiveChanged(previewImageClip != null || isMultiSelectMode || (!twoPane && displayedDetailClip != null))
     }
 
     // 统计日期时间基准
@@ -511,13 +532,14 @@ internal fun RecordsPage(
     // 退出记录详情二级页面的预测返回(仅在非编辑模式且无气泡菜单时生效)
     // 跟手进度与结算曲线由 PredictiveNavigationBackHandler 统一处理。
     val detailBackEnabled = activeDetailClip != null &&
+        !isMultiSelectMode && !isRecordsMenuExpanded && !isFilterMenuExpanded &&
         !isEditingInDetail &&
         !showClearDialog &&
         !showDatePickerDialog &&
         previewImageClip == null &&
         !isDetailMenuExpanded &&
         !isGlobalOverlayActive
-    if (predictiveBackOn) {
+    if (predictiveBackOn && !twoPane) {
         PredictiveNavigationBackHandler(
             enabled = detailBackEnabled,
             state = detailNavState,
@@ -532,13 +554,14 @@ internal fun RecordsPage(
         BackHandler(enabled = detailBackEnabled) { closeDetailPage() }
     }
 
+    AdaptivePanes(twoPane = twoPane, list = {
     Box(modifier = Modifier.fillMaxSize()) {
         // ---- 1. 底层：一级记录主页（包含 PageShell） ----
         // 有详情层时整页下沉(缩到 96.5% + 左移 2.5%),由 PredictiveNavigation 统一驱动。
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .predictiveNavigationBackground(detailNavState)
+                .then(if (twoPane) Modifier else Modifier.predictiveNavigationBackground(detailNavState))
         ) {
             PageShell(
                 title = if (isMultiSelectMode) "已选择 ${selectedClips.size} 项" else "剪贴板",
@@ -907,6 +930,7 @@ internal fun RecordsPage(
                         ) {
                             RecordCard(
                                 clip = clip,
+                                isActive = twoPane && activeDetailClip?.id == clip.id,
                                 isMultiSelectMode = isMultiSelectMode,
                                 isSelected = isSelected,
                                 onToggleSelect = {
@@ -924,6 +948,7 @@ internal fun RecordsPage(
                                 onLongClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     if (!isMultiSelectMode) {
+                                        closeDetailPage()
                                         isMultiSelectMode = true
                                         selectedClips = setOf(clip)
                                     }
@@ -957,14 +982,13 @@ internal fun RecordsPage(
                                     }
                                 },
                                 onDelete = {
-                                    val index = captured.indexOf(clip)
-                                    ClipboardMonitorService.deleteAt(context, index)
+                                    val removed = ClipboardMonitorService.deleteClip(context, clip)
                                     scope.launch {
                                         val result = snackbarHostState.showAppSnack(
                                             "已删除该记录", SnackType.Success, actionLabel = "撤销"
                                         )
                                         if (result == SnackbarResult.ActionPerformed) {
-                                            ClipboardMonitorService.restoreAt(context, index, clip)
+                                            ClipboardMonitorService.restoreClips(context, removed)
                                         }
                                     }
                                 }
@@ -1142,14 +1166,13 @@ internal fun RecordsPage(
                             if (selectedClips.isEmpty()) return@MultiSelectActionButton
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             val count = selectedClips.size
-                            val snapshot = captured
-                            ClipboardMonitorService.deleteClips(context, selectedClips)
+                            val removed = ClipboardMonitorService.deleteClips(context, selectedClips)
                             isMultiSelectMode = false
                             selectedClips = emptySet()
                             scope.launch {
                                 val result = snackbarHostState.showAppSnack("已批量删除 $count 条记录", SnackType.Success, actionLabel = "撤销")
                                 if (result == SnackbarResult.ActionPerformed) {
-                                    ClipboardMonitorService.replaceAll(context, snapshot)
+                                    ClipboardMonitorService.restoreClips(context, removed)
                                 }
                             }
                         }
@@ -1159,16 +1182,19 @@ internal fun RecordsPage(
         }
 
         // 暗化/模糊覆盖层(手势期间随进度增强,统一由 PredictiveNavigation 驱动)
-        PredictiveBackBackdrop(
+        if (!twoPane) PredictiveBackBackdrop(
             state = detailNavState,
             modifier = Modifier.fillMaxSize(),
             backdrop = recordsBackdrop,
         )
     }
+    }
+    }, detail = {
 
     // ---- 2. 顶层：记录详情二级页面 ----
     // 进入整屏右滑入,返回手势跟手/按速度结算,均由 PredictiveNavigationLayer 负责。
-    PredictiveNavigationLayer(
+    AdaptiveRecordDetail(
+        twoPane = twoPane,
         visible = displayedDetailClip != null,
         state = detailNavState,
         maxTranslationPercent = predictiveBackMaxPercent.toLong(),
@@ -1181,6 +1207,7 @@ internal fun RecordsPage(
             ) {
                 RecordDetailPage(
                     clip = detailClip,
+                    isInPane = twoPane,
                     isEditing = isEditingInDetail,
                     onToggleEditing = { isEditingInDetail = it },
                     editFieldState = editFieldState,
@@ -1216,14 +1243,13 @@ internal fun RecordsPage(
                     },
                     onDelete = {
                         closeDetailPage()
-                        val index = captured.indexOf(detailClip)
-                        ClipboardMonitorService.deleteAt(context, index)
+                        val removed = ClipboardMonitorService.deleteClip(context, detailClip)
                         scope.launch {
                             val result = snackbarHostState.showAppSnack(
                                 "已删除该记录", SnackType.Success, actionLabel = "撤销"
                             )
                             if (result == SnackbarResult.ActionPerformed) {
-                                ClipboardMonitorService.restoreAt(context, index, detailClip)
+                                ClipboardMonitorService.restoreClips(context, removed)
                             }
                         }
                     },
@@ -1300,7 +1326,7 @@ internal fun RecordsPage(
             }
         }
     }
-}
+    })
 
     // 清空全部记录的二次确认弹窗
     val favoriteCount = captured.count { it.isFavorite }
@@ -1342,7 +1368,7 @@ internal fun RecordsPage(
                 Button(
                     onClick = {
                         val snapshot = captured
-                        ClipboardMonitorService.clearAll(context, keepFavorites = keepFavoritesOnClear)
+                        val removed = ClipboardMonitorService.clearAll(context, keepFavorites = keepFavoritesOnClear)
                         showClearDialog = false
                         scope.launch {
                             val result = snackbarHostState.showAppSnack(
@@ -1351,7 +1377,7 @@ internal fun RecordsPage(
                                 actionLabel = "撤销"
                             )
                             if (result == SnackbarResult.ActionPerformed) {
-                                ClipboardMonitorService.replaceAll(context, snapshot)
+                                ClipboardMonitorService.restoreClips(context, removed)
                             }
                         }
                     },
@@ -1452,12 +1478,14 @@ internal fun RecordsPage(
         onDismissRequest = { previewImageClip = null }
     )
 }
+}
 
 /** 记录详情与编辑二级子页面 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecordDetailPage(
     clip: CapturedClip,
+    isInPane: Boolean = false,
     isEditing: Boolean,
     onToggleEditing: (Boolean) -> Unit,
     editFieldState: TextFieldState,
@@ -1517,8 +1545,8 @@ private fun RecordDetailPage(
             } else {
                 IconButton(onClick = onBack) {
                     Icon(
-                        imageVector = MiuixIcons.Normal.Back,
-                        contentDescription = "返回"
+                        imageVector = if (isInPane) MiuixIcons.Basic.Close else MiuixIcons.Normal.Back,
+                        contentDescription = if (isInPane) "关闭详情" else "返回"
                     )
                 }
             }
@@ -1710,7 +1738,7 @@ private fun RecordDetailPage(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(androidx.compose.runtime.key(clip.id) { rememberScrollState() })
                         .padding(horizontal = 20.dp, vertical = 10.dp)
                 ) {
                     // 正文改用原生 EditText / TextView 承载:只有 ActionMode.Callback
@@ -1807,6 +1835,7 @@ private fun AnimatedRecordCardItem(
 @Composable
 private fun RecordCard(
     clip: CapturedClip,
+    isActive: Boolean = false,
     isMultiSelectMode: Boolean,
     isSelected: Boolean,
     onToggleSelect: () -> Unit,
@@ -1827,6 +1856,9 @@ private fun RecordCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
+            .testTag("record_${clip.id}")
+            .semantics { selected = isActive || isSelected }
+            .then(if (isActive) Modifier.border(1.5.dp, MiuixTheme.colorScheme.primary, RoundedCornerShape(14.dp)) else Modifier)
             .combinedClickable(
                 onClick = onCardClick,
                 onLongClick = onLongClick
@@ -2177,6 +2209,7 @@ internal fun SearchPage(
         }
     }
 
+    ReadingPane(Modifier.fillMaxSize()) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2187,6 +2220,7 @@ internal fun SearchPage(
             modifier = Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
         ) {
             var barVisible by remember { mutableStateOf(false) }
             val searchAnimatedClipIds = remember { mutableSetOf<String>() }
@@ -2382,14 +2416,13 @@ internal fun SearchPage(
                                             }
                                         },
                                         onDelete = {
-                                            val index = captured.indexOf(clip)
-                                            ClipboardMonitorService.deleteAt(context, index)
+                                            val removed = ClipboardMonitorService.deleteClip(context, clip)
                                             scope.launch {
                                                 val result = snackbarHostState.showAppSnack(
                                                     "已删除该记录", SnackType.Success, actionLabel = "撤销"
                                                 )
                                                 if (result == SnackbarResult.ActionPerformed) {
-                                                    ClipboardMonitorService.restoreAt(context, index, clip)
+                                                    ClipboardMonitorService.restoreClips(context, removed)
                                                 }
                                             }
                                         }
@@ -2413,6 +2446,8 @@ internal fun SearchPage(
             onDismissRequest = { searchPreviewImageClip = null }
         )
     }
+}
+
 }
 
 /** 搜索历史标签(白色圆角胶囊,点击直接搜索)。 */

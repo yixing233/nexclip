@@ -9,6 +9,8 @@ import io.github.libxposed.service.XposedServiceHelper
 class SyncApp : Application(), XposedServiceHelper.OnServiceListener {
     override fun onCreate() {
         super.onCreate()
+        // Receivers and restarted services may run before MainActivity exists.
+        clip.yixing.sync.service.ClipboardMonitorService.loadCaptured(this)
         ModuleStatusStore.attach(this)
         ShizukuClipboardManager.init(this)
         XposedServiceHelper.registerListener(this)

@@ -374,8 +374,9 @@ fun ManualPushPage(
         }
     }
 
+    ReadingPane(modifier.fillMaxSize()) {
     Box(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(MiuixTheme.colorScheme.background)
             // 消费空白区点击:覆盖层不做触摸穿透(与 FilesPage 同款修复)
@@ -632,7 +633,7 @@ fun ManualPushPage(
                 Button(
                     onClick = {
                         val snapshot = chatMessages
-                        ClipboardMonitorService.deleteClips(context, snapshot)
+                        val removed = ClipboardMonitorService.deleteClips(context, snapshot)
                         showClearConfirmDialog = false
                         scope.launch {
                             val result = snackbarHostState?.showAppSnack(
@@ -641,8 +642,7 @@ fun ManualPushPage(
                                 actionLabel = "撤销"
                             )
                             if (result == SnackbarResult.ActionPerformed) {
-                                val current = ClipboardMonitorService.captured.value
-                                ClipboardMonitorService.replaceAll(context, snapshot + current)
+                                ClipboardMonitorService.restoreClips(context, removed)
                             }
                         }
                     },
@@ -657,6 +657,8 @@ fun ManualPushPage(
             }
         }
     }
+}
+
 }
 
 /**

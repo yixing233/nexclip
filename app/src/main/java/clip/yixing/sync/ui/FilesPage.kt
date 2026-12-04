@@ -19,6 +19,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -297,6 +301,7 @@ fun FilesPage(
         }
     }
 
+    ReadingPane(Modifier.fillMaxSize()) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -316,8 +321,8 @@ fun FilesPage(
                 .padding(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 124.dp,
-                    bottom = 110.dp,
+                    top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 72.dp,
+                    bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 96.dp,
                 ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -639,6 +644,8 @@ fun FilesPage(
             }
         }
     }
+}
+
 }
 
 /** 目标设备选择行(首页式卡片语言:浅蓝图标底 + 选中描边 + 在线绿点) */

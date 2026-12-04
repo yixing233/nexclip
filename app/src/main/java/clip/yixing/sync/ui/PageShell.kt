@@ -33,7 +33,7 @@ import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.blur.textureBlur
+import clip.yixing.sync.ui.liquid.textureBlurCompat
 import androidx.activity.BackEventCompat
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,7 +66,7 @@ fun BarBlurSurface(
                 val t = tick
                 alpha = if (t % 2 == 0) 1f else 1f
             }
-            .textureBlur(
+            .textureBlurCompat(
                 backdrop = backdrop,
                 shape = shape,
                 blurRadius = BlurDefaults.BlurRadius,
@@ -94,6 +94,7 @@ fun PageShell(
     modifier: Modifier = Modifier,
     backdrop: LayerBackdrop? = null,
     bottomInnerPadding: Dp = Dp.Unspecified,
+    maxContentWidth: Dp = ReadingPaneMaxWidth,
     navigationIcon: @Composable () -> Unit = {},
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable (ScrollBehavior, Dp) -> Unit
@@ -107,8 +108,8 @@ fun PageShell(
         }
     )
     val pageBackdrop = backdrop ?: internalBackdrop
+    ReadingPane(modifier = modifier.fillMaxSize(), maxWidth = maxContentWidth) {
     Scaffold(
-        modifier = modifier,
         topBar = {
             BarBlurSurface(backdrop = pageBackdrop) {
                 TopAppBar(
@@ -134,4 +135,5 @@ fun PageShell(
             content(scrollBehavior, padding.calculateTopPadding())
         }
     }
+}
 }
