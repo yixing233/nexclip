@@ -1,13 +1,17 @@
 pub mod capture;
 pub mod clipboard;
+pub mod clipboard_tools;
 pub mod commands;
 pub mod history;
+pub mod ocr_engines;
 pub mod platform;
+pub mod privacy;
 pub mod screenshot;
 pub mod settings;
 pub mod smart;
 pub mod sync;
 pub mod update;
+pub mod ui_lifecycle;
 
 pub const VERSION: &str = env!("NEXCLIP_VERSION");
 
@@ -32,7 +36,16 @@ pub static PASTE_TARGET: Mutex<Option<platform::paste::PasteTarget>> = Mutex::ne
 
 /// 当前显示中的直达卡片主操作(卡片隐藏时清空)。
 /// 供「打开复制的链接」热键优先执行卡片动作(与旧版 OpenCopiedUrl 语义一致)。
-pub static LAST_SMART_ACTION: Mutex<Option<smart::SmartActionSpec>> = Mutex::new(None);
+static LAST_SMART_ACTION: Mutex<Option<(u64, smart::SmartActionSpec)>> = Mutex::new(None);
+static TOAST_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToastPayload {
+    toast_revision: u64,
+    #[serde(flatten)]
+    action: smart::SmartAction,
+}
 
 fn pinned() -> bool {
     PINNED.load(Ordering::SeqCst)
@@ -47,6 +60,14 @@ pub fn set_pinned(pinned: bool, app: &AppHandle) {
 }
 
 /// 把主窗口移动到光标所在显示器的工作区内(多显示器 + 边缘钳制)。
+fn size_on_cursor_monitor(window: &tauri::WebviewWindow, x: i32, y: i32) -> tauri::PhysicalSize<u32> {
+    let size = window.outer_size().unwrap_or_default();
+    if let (Ok(scale), Ok(Some(monitor))) = (window.scale_factor(), window.monitor_from_point(x.into(), y.into())) {
+        return size.to_logical::<f64>(scale).to_physical(monitor.scale_factor());
+    }
+    size
+}
+
 fn position_main_at_cursor(app: &AppHandle) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
@@ -67,7 +88,7 @@ fn position_main_at_cursor(app: &AppHandle) {
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             if let Some(w) = app.get_webview_window("main") {
-                let size = w.outer_size().unwrap_or_default();
+                let size = size_on_cursor_monitor(&w, pt.x, pt.y);
                 let wa = &info.rcWork;
                 // cursor:以光标为中心;center:以光标所在显示器工作区中心为中心。
                 let (cx, cy) = if mode == "center" {
@@ -86,23 +107,11 @@ fn position_main_at_cursor(app: &AppHandle) {
 }
 
 fn show_main_at_cursor(app: &AppHandle) {
-    position_main_at_cursor(app);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    // 通知前端重新拉取列表:弹窗隐藏期间捕获的条目要靠这次刷新补齐
-    // (隐藏时收到的 clipboard-changed 虽会插入,但滚动/分页状态可能已过期)
-    let _ = app.emit("history-refresh", ());
+    ui_lifecycle::show(app);
 }
 
 pub fn hide_main(app: &AppHandle) {
-    save_main_size(app);
-    if let Some(w) = app.get_webview_window("main") {
-        // 记住窗口尺寸(设置项 windowWidth/Height 真正生效的落点)。
-        // 只在隐藏时写一次,避免拖动缩放过程中每个像素都落盘。
-        let _ = w.hide();
-    }
+    ui_lifecycle::hide(app);
 }
 
 fn save_main_size(app: &AppHandle) {
@@ -124,7 +133,7 @@ fn save_main_size(app: &AppHandle) {
     }
 }
 
-/// 智能直达 toast:检测 → 推送内容到 toast 窗口 → 右下角显示(不抢焦点),6s 后自动隐藏。
+/// 智能直达 toast:检测 → 推送内容到 toast 窗口 → 右下角显示(不抢焦点)。
 pub fn show_smart_toast(app: &AppHandle, state: &Arc<Mutex<AppState>>, text: &str) {
     let (copy_direct, toggles) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -144,53 +153,53 @@ pub fn show_smart_toast(app: &AppHandle, state: &Arc<Mutex<AppState>>, text: &st
     let Some(action) = crate::smart::detect(text, toggles, true) else {
         return;
     };
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_toast_window(&handle, action));
+}
+
+fn show_toast_window(app: &AppHandle, action: smart::SmartAction) {
     let Some(w) = app.get_webview_window("toast") else {
         return;
     };
-    // 主显示器工作区右下角(与旧版 LinkToastWindow 一致)
+    // 光标所在显示器工作区右下角(多显示器跟随光标)
     unsafe {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            MONITOR_DEFAULTTOPRIMARY,
         };
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut cursor = POINT { x: 0, y: 0 };
+        let hmon = if GetCursorPos(&mut cursor).is_ok() {
+            MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let size = w.outer_size().unwrap_or_default();
+            let size = size_on_cursor_monitor(&w, cursor.x, cursor.y);
             let wa = &info.rcWork;
             let x = wa.right - size.width as i32 - 12;
             let y = wa.bottom - size.height as i32 - 12;
             let _ = w.set_position(PhysicalPosition::new(x, y));
         }
     }
-    let _ = app.emit_to("toast", "smart-action", &action);
-    *LAST_SMART_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = Some(action.primary.clone());
+    let revision = TOAST_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    *LAST_SMART_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = Some((revision, action.primary.clone()));
+    let _ = app.emit_to("toast", "smart-action", ToastPayload { toast_revision: revision, action });
     let _ = w.show();
-    // 6s 自动隐藏(倒计时由前端渲染,后端兜底);隐藏时清空卡片动作记录
-    let hide_app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(6));
-        if let Some(w) = hide_app.get_webview_window("toast") {
-            let _ = w.hide();
-        }
-        *LAST_SMART_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    });
 }
 
 pub fn toggle_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let visible = w.is_visible().unwrap_or(false);
-        if visible {
-            hide_main(app);
-        } else {
-            // 记录粘贴目标:此刻的前台就是用户正在使用的应用
-            let target = platform::paste::capture_target();
-            *PASTE_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = target;
-            show_main_at_cursor(app);
-        }
+    if ui_lifecycle::main_ui_state(app.clone()).visible {
+        hide_main(app);
+    } else {
+        let target = platform::paste::capture_target();
+        *PASTE_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = target;
+        show_main_at_cursor(app);
     }
 }
 
@@ -270,31 +279,33 @@ fn sys_dark_mode() -> bool {
     }
 }
 
-/// 从设置构建热键集合(解析失败回退旧版默认键)。
-pub(crate) fn build_hotkey_specs(s: &settings::Settings) -> Vec<platform::hotkey::HotkeySpec> {    use platform::hotkey::{parse_hotkey, HotkeyAction, HotkeySpec};
-    let defaults = [
-        (HotkeyAction::Main, s.hotkey.clone(), "Alt+V"),
-        (HotkeyAction::Settings, s.hotkey_settings.clone(), "Alt+X"),
-        (HotkeyAction::OpenUrl, s.hotkey_open_url.clone(), "Ctrl+Alt+O"),
-        (HotkeyAction::Topmost, s.hotkey_topmost.clone(), "Ctrl+Alt+T"),
-        (HotkeyAction::Screenshot, s.hotkey_screenshot.clone(), "F1"),
-        (HotkeyAction::ScreenshotScreen, s.hotkey_screenshot_screen.clone(), "Ctrl+Shift+F"),
-        (HotkeyAction::ScreenshotWindow, s.hotkey_screenshot_window.clone(), "Ctrl+Shift+W"),
-        (HotkeyAction::PinFromClipboard, s.hotkey_pin.clone(), "F3"),
-    ];
-    defaults
-        .into_iter()
-        .map(|(action, value, fallback)| {
-            let parsed = parse_hotkey(&value).or_else(|| {
-                log::warn!("热键 {value:?} 解析失败,回退默认 {fallback}");
-                parse_hotkey(fallback)
-            });
-            match parsed {
-                Some((modifiers, vk)) => HotkeySpec { action, modifiers, vk },
-                None => HotkeySpec { action, modifiers: 0, vk: 0 },
-            }
-        })
-        .collect()
+/// 从设置构建热键集合；无法解析的条目跳过并记录错误。
+pub(crate) fn build_hotkey_specs(s: &settings::Settings) -> Vec<platform::hotkey::HotkeySpec> {
+    use platform::hotkey::{parse_hotkey, HotkeyAction, HotkeySpec};
+
+    [
+        (HotkeyAction::Main, s.hotkey.as_str()),
+        (HotkeyAction::Settings, s.hotkey_settings.as_str()),
+        (HotkeyAction::OpenUrl, s.hotkey_open_url.as_str()),
+        (HotkeyAction::Topmost, s.hotkey_topmost.as_str()),
+        (HotkeyAction::Screenshot, s.hotkey_screenshot.as_str()),
+        (HotkeyAction::ScreenshotScreen, s.hotkey_screenshot_screen.as_str()),
+        (HotkeyAction::ScreenshotWindow, s.hotkey_screenshot_window.as_str()),
+        (HotkeyAction::PinFromClipboard, s.hotkey_pin.as_str()),
+    ]
+    .into_iter()
+    .filter_map(|(action, value)| match parse_hotkey(value) {
+        Some((modifiers, vk)) => Some(HotkeySpec {
+            action,
+            modifiers,
+            vk,
+        }),
+        None => {
+            log::error!("热键设置不受支持({action:?}): {value:?}");
+            None
+        }
+    })
+    .collect()
 }
 
 fn show_target_before_main(app: &AppHandle) {
@@ -324,8 +335,8 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
             use platform::monitor::ClipboardAlert;
             match alert {
                 ClipboardAlert::Blocked { holder } => {
-                    let who = holder.unwrap_or_else(|| "未知进程".into());
-                    let msg = format!("剪贴板被 {who} 占用，已暂停监听");
+                    let reason = platform::monitor::busy_message(holder.as_deref());
+                    let msg = format!("{reason}，释放后将自动恢复监听。可双击历史记录直接输入单行纯文本。");
                     let _ = alert_app.emit("clipboard-blocked", msg.clone());
                     notify(&alert_app, &alert_state, "剪贴板被占用", &msg);
                     if let Some(tray) = alert_app.tray_by_id("nexclip-tray") {
@@ -377,14 +388,11 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
                 } else {
                     None
                 };
-                if let Some(spec) = card_action {
+                if let Some((revision, spec)) = card_action {
                     if let Err(e) = crate::commands::exec_spec(spec) {
                         log::warn!("直达卡片热键执行失败: {e}");
                     }
-                    if let Some(w) = hot_app.get_webview_window("toast") {
-                        let _ = w.hide();
-                    }
-                    *LAST_SMART_ACTION.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let _ = commands::hide_toast(hot_app.clone(), revision);
                     return;
                 }
                 // 打开最近一条链接
@@ -465,15 +473,14 @@ fn setup_tray(app: &AppHandle) {
             "screenshot" => screenshot::begin_capture(app),
             "toggle_monitor" => {
                 // 剪贴板监听启停:切换设置并持久化(capture 入口按此开关过滤)
-                let (hotkey, enabled) = {
+                {
                     let guard = app.state::<Arc<Mutex<AppState>>>();
                     let mut guard = guard.lock().unwrap_or_else(|p| p.into_inner());
                     guard.settings.monitor_enabled = !guard.settings.monitor_enabled;
                     settings::save_settings(&guard.settings);
-                    (guard.settings.hotkey_screenshot.clone(), guard.settings.monitor_enabled)
-                };
+                }
                 let _ = app.emit("settings-changed", ());
-                update_tray_menu(app, &hotkey, enabled);
+                update_tray_menu(app);
             }
             "restart" => { save_main_size(app); app.restart(); },
             "check_update" => {
@@ -559,9 +566,10 @@ mod tray_icon_tests {
 fn build_tray_menu(app: &AppHandle) -> Result<tauri::menu::Menu<tauri::Wry>, tauri::Error> {
     use tauri::menu::{CheckMenuItem, Menu, MenuItem};
     let (screenshot_hotkey, monitor_enabled) = {
-        let guard = app.state::<Arc<Mutex<AppState>>>();
-        let guard = guard.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.settings.hotkey_screenshot.clone(), guard.settings.monitor_enabled)
+        let state = app.state::<Arc<Mutex<AppState>>>();
+        let state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let settings = &state.settings;
+        (settings.hotkey_screenshot.clone(), settings.monitor_enabled)
     };
     let show = MenuItem::with_id(app, "show", "显示剪贴板", true, None::<&str>)?;
     let shot = MenuItem::with_id(app, "screenshot", format!("截图 ({screenshot_hotkey})"), true, None::<&str>)?;
@@ -572,22 +580,14 @@ fn build_tray_menu(app: &AppHandle) -> Result<tauri::menu::Menu<tauri::Wry>, tau
     let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let check_update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    Menu::with_items(app, &[&show, &shot, &monitor, &restart, &check_update, &settings_item, &quit])
+    let menu = Menu::with_items(app, &[&show, &shot, &monitor])?;
+    menu.append_items(&[&restart, &check_update, &settings_item, &quit])?;
+    Ok(menu)
 }
 
-/// 重建托盘菜单(截图热键/监听开关状态变化时同步文字与勾选)。
-pub(crate) fn update_tray_menu(app: &AppHandle, screenshot_hotkey: &str, monitor_enabled: bool) {
-    use tauri::menu::{CheckMenuItem, Menu, MenuItem};
-    let Ok(show) = MenuItem::with_id(app, "show", "显示剪贴板", true, None::<&str>) else { return };
-    let Ok(shot) = MenuItem::with_id(app, "screenshot", format!("截图 ({screenshot_hotkey})"), true, None::<&str>) else { return };
-    let Ok(monitor) = CheckMenuItem::with_id(
-        app, "toggle_monitor", "剪贴板监听", true, monitor_enabled, None::<&str>,
-    ) else { return };
-    let Ok(restart) = MenuItem::with_id(app, "restart", "重启 NexClip", true, None::<&str>) else { return };
-    let Ok(settings_item) = MenuItem::with_id(app, "settings", "设置", true, None::<&str>) else { return };
-    let Ok(check_update) = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>) else { return };
-    let Ok(quit) = MenuItem::with_id(app, "quit", "退出", true, None::<&str>) else { return };
-    let Ok(menu) = Menu::with_items(app, &[&show, &shot, &monitor, &restart, &check_update, &settings_item, &quit]) else { return };
+/// 重建托盘菜单。调用前应释放 AppState 锁。
+pub(crate) fn update_tray_menu(app: &AppHandle) {
+    let Ok(menu) = build_tray_menu(app) else { return };
     if let Some(tray) = app.tray_by_id("nexclip-tray") {
         let _ = tray.set_menu(Some(menu));
     }
@@ -692,6 +692,10 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_notification::init())
         .manage(state)
+        .manage(ui_lifecycle::UiLifecycle::default())
+        .on_menu_event(|app, event| {
+            commands::handle_pin_context_menu_event(app, event.id().as_ref());
+        })
         // 贴图窗口移动/缩放时同步工具条位置;贴上销毁时连带关闭工具条
         .on_window_event(|window, event| {
             let label = window.label();
@@ -745,10 +749,15 @@ pub fn run() {
             let pin_id = rest.to_string();
             let app = window.app_handle().clone();
             match event {
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    commands::mark_pin_close_requested(&pin_id);
+                }
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                     commands::sync_pin_tools(&app, &pin_id);
                 }
                 tauri::WindowEvent::Destroyed => {
+                    commands::clear_pin_close_requested(&pin_id);
+                    commands::forget_pin_tools(&pin_id);
                     if let Some(t) = app.get_webview_window(&format!("pin-tools-{pin_id}")) {
                         let _ = t.close();
                     }
@@ -777,6 +786,7 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            commands::start_pin_visibility_guard(handle.clone());
             start_platform(&handle, setup_state.clone());
             // 恢复上次窗口尺寸
             {
@@ -833,36 +843,26 @@ pub fn run() {
             }
             // 预创建截图覆盖窗(消除首次触发冷启动)
             screenshot::preload_overlays(&handle);
-            // 后台回填:为缺图标的存量条目提取来源应用图标(完成后通知前端刷新)
+            // 启动时按应用检查缓存版本。程序已经移除或提取失败时保留原图标。
             let back_app = handle.clone();
             let back_state = setup_state;
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn_blocking(move || {
                 // 图标提取会访问磁盘/Shell,不能放在全局状态锁内:否则启动扫描期间
                 // 所有历史查询和远端入库都会排队,表现为弹窗卡死几十秒。
                 let rows = {
                     let guard = back_state.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.history.entries_missing_source_icon().unwrap_or_default()
+                    guard.history.source_icons_by_path().unwrap_or_default()
                 };
-                // 同一应用只提取一次:历史可能有几千条,逐条 Shell 提取会拖慢启动。
-                let mut icons: std::collections::HashMap<String, Option<String>> =
-                    std::collections::HashMap::new();
-                let mut pending = Vec::new();
-                for (id, exe_path) in rows {
-                    let icon = icons
-                        .entry(exe_path.clone())
-                        .or_insert_with(|| crate::platform::app_icon::get_or_create(&exe_path))
-                        .clone();
-                    if let Some(icon) = icon {
-                        pending.push((id, exe_path, icon));
-                    }
-                }
                 let mut count = 0usize;
-                for (id, path, icon) in pending {
-                    let updated = {
-                        let guard = back_state.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.history.set_source_icon(id, &path, &icon).unwrap_or(0)
+                for (path, previous) in rows {
+                    let Some(icon) = crate::platform::app_icon::get_or_create(&path) else {
+                        continue;
                     };
-                    count += updated;
+                    if previous.as_ref() == Some(&icon) {
+                        continue;
+                    }
+                    let guard = back_state.lock().unwrap_or_else(|p| p.into_inner());
+                    count += guard.history.set_source_icon_for_path(&path, &icon).unwrap_or(0);
                 }
                 if count > 0 {
                     log::info!("已为 {count} 条存量历史回填来源图标");
@@ -873,6 +873,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::history_query,
+            commands::history_detail,
+            commands::history_thumbnail,
+            ui_lifecycle::main_ui_state,
+            ui_lifecycle::main_ui_save,
+            ui_lifecycle::main_ui_ready,
             commands::history_count,
             commands::history_delete,
             commands::history_toggle_star,
@@ -880,13 +885,26 @@ pub fn run() {
             commands::history_update_text,
             commands::history_clear,
             commands::history_stats,
+            commands::history_cleanup_count,
+            commands::history_known_tags,
+            commands::history_entry_tags,
+            commands::history_set_tags,
+            commands::history_delete_batch,
+            commands::history_undo_delete,
             commands::settings_get,
             commands::settings_set,
+            commands::ocr_engines_list,
+            commands::ocr_engine_download,
+            commands::ocr_engine_cancel_download,
+            commands::ocr_engine_download_state,
+            commands::ocr_engine_remove,
             commands::open_in_explorer,
             commands::pick_folder,
             commands::pick_images,
             commands::pick_files,
             commands::list_user_processes,
+            platform::remote_clipboard::remote_clipboard_status,
+            platform::remote_clipboard::launch_remote_client,
             commands::app_info,
             commands::devices_cached,
             commands::check_update,
@@ -898,6 +916,12 @@ pub fn run() {
             commands::open_settings,
             commands::copy_item,
             commands::paste_item,
+            clipboard_tools::history_ocr,
+            clipboard_tools::history_drag_out,
+            privacy::privacy_status,
+            privacy::privacy_pause_monitor,
+            privacy::privacy_resume_monitor,
+            privacy::privacy_set_sensitive_clear,
             commands::set_pinned,
             commands::hide_main,
             commands::toggle_main,
@@ -908,12 +932,16 @@ pub fn run() {
             commands::sync_test_connection,
             commands::sync_send_text,
             commands::sync_send_file,
+            commands::sync_pending_file_offers,
+            commands::sync_respond_file_offer,
+            commands::sync_cancel_file_transfer,
             commands::transfer_files_query,
             commands::download_transfer_file,
             commands::sync_remove_device,
             commands::sync_rename_device,
             commands::sync_devices_refresh,
             commands::smart_detect,
+            commands::get_netdisk_clients,
             commands::smart_exec,
             commands::chat_query,
         commands::chat_clear,
@@ -922,9 +950,11 @@ pub fn run() {
             commands::screenshot_overlay_ready,
             commands::screenshot_cancel,
             commands::screenshot_copy,
+            commands::screenshot_ocr,
             commands::screenshot_save,
             commands::screenshot_pin,
             commands::pin_from_clipboard,
+            commands::pin_history_item,
             commands::screenshot_pending_start,
             commands::window_at_point,
             commands::screenshot_quick_screen,
@@ -936,13 +966,20 @@ pub fn run() {
             commands::pin_edit_state,
             commands::pin_apply_adjustments,
             commands::pin_tools_show,
+            commands::pin_tools_state,
+            commands::pin_tools_present,
+            commands::pin_tools_scale_menu,
+            commands::pin_set_shadow,
+            commands::pin_show_context_menu,
+            commands::pin_replace_from_clipboard,
+            commands::pin_replace_from_file,
+            commands::pin_open_folder,
             commands::pin_set_scale,
             commands::pin_set_scale_abs,
             commands::pin_image_path,
+            commands::pin_text_get,
             commands::pin_copy,
             commands::pin_save,
-            commands::screenshot_pending_start,
-            commands::window_at_point,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

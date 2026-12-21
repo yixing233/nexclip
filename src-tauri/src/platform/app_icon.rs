@@ -1,164 +1,216 @@
-//! 应用图标提取与缓存。
-//!
-//! 移植自 C# AppIconCache:从来源可执行文件提取图标 → PNG 存
-//! %LOCALAPPDATA%/NexClip/app_icons/{processName}_{hash}.png
-//! (哈希用 FNV-1a 32 位,文件名模式与旧版一致;旧缓存文件可直接复用)。
+//! Windows Shell 来源图标。仅在后台线程中查询 Shell 和生成 PNG。
 
+use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, DIB_RGB_COLORS,
 };
-use windows::Win32::UI::Shell::SHDefExtractIconW;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows::Win32::UI::Shell::{
+    SHDefExtractIconW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
-/// 获取或提取应用图标,返回本地 PNG 路径(失败返回 None)。
-pub fn get_or_create(executable_path: &str) -> Option<String> {
-    if let Some(icon) = cached(executable_path) {
-        return Some(icon);
-    }
-    let path = PathBuf::from(executable_path);
-    if !path.is_file() {
+// 16 CSS px 在 200% 缩放下仍有足够像素。
+const SIZE: i32 = 32;
+const FRAME_BYTES: usize = (SIZE * SIZE * 4) as usize;
+
+fn icon_path(executable_path: &str) -> Option<PathBuf> {
+    let meta = fs::metadata(executable_path).ok()?;
+    if !meta.is_file() {
         return None;
     }
-    let target = icon_path(executable_path);
-    let _ = std::fs::create_dir_all(icon_dir());
-    let png = extract_icon_png(executable_path)?;
-    std::fs::write(&target, &png).ok()?;
+    // 提取算法版本、路径和程序版本共同决定 URL，WebView 可直接缓存每一版。
+    let key = format!(
+        "{}:{}:{}",
+        executable_path.to_lowercase(),
+        meta.last_write_time(),
+        meta.file_size()
+    );
+    let hash = crate::clipboard::hash::hash_bytes(key.as_bytes());
+    let base = std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into());
+    Some(
+        PathBuf::from(base)
+            .join("NexClip")
+            .join("app_icons")
+            .join(format!("v2_{hash}.png")),
+    )
+}
+
+/// 捕获线程只检查缓存，解码与 Shell 调用留给后台。
+pub fn cached(executable_path: &str) -> Option<String> {
+    let target = icon_path(executable_path)?;
+    target
+        .is_file()
+        .then(|| target.to_string_lossy().into_owned())
+}
+
+pub fn get_or_create(executable_path: &str) -> Option<String> {
+    let target = icon_path(executable_path)?;
+    if !valid_icon(&target) {
+        let png = extract_icon_png(executable_path)?;
+        fs::create_dir_all(target.parent()?).ok()?;
+        // 启动回填与新捕获可能同时提取，读者只能看到完整 PNG。
+        let temp = target.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        if fs::write(&temp, png)
+            .and_then(|_| fs::rename(&temp, &target))
+            .is_err()
+        {
+            let _ = fs::remove_file(&temp);
+            if !valid_icon(&target) {
+                return None;
+            }
+        }
+    }
     Some(target.to_string_lossy().into_owned())
 }
 
-pub fn cached(executable_path: &str) -> Option<String> {
-    let target = icon_path(executable_path);
-    target.is_file().then(|| target.to_string_lossy().into_owned())
+fn valid_icon(path: &std::path::Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).is_ok_and(|img| {
+        img.width() == SIZE as u32
+            && img.height() == SIZE as u32
+            && img.to_rgba8().pixels().any(|px| px[3] != 0)
+    })
 }
 
-fn icon_path(executable_path: &str) -> PathBuf {
-    let process_name = PathBuf::from(executable_path)
-        .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "app".into());
-
-    // FNV-1a 32 位(确定性哈希,跨进程稳定,与旧版随机哈希不同但仅影响文件名)
-    let mut hash: u32 = 0x811C9DC5;
-    for b in executable_path.to_lowercase().as_bytes() {
-        hash ^= *b as u32;
-        hash = hash.wrapping_mul(0x01000193);
-    }
-    let key = format!("{process_name}_{hash:08X}");
-
-    icon_dir().join(format!("{key}.png"))
-}
-
-fn icon_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()),
-    )
-    .join("NexClip")
-    .join("app_icons")
-}
-
-/// 从 exe 提取 32px 图标并转 PNG 字节。
 fn extract_icon_png(executable_path: &str) -> Option<Vec<u8>> {
-    let wide: Vec<u16> = executable_path
-        .encode_utf16()
-        .chain([0])
-        .collect();
+    let wide: Vec<u16> = executable_path.encode_utf16().chain([0]).collect();
+    let path = PCWSTR(wide.as_ptr());
     unsafe {
-        let mut hicon_large: HICON = Default::default();
-        if SHDefExtractIconW(
-            PCWSTR(wide.as_ptr()),
-            0,
-            0,
-            Some(&mut hicon_large),
-            None,
-            32,
-        )
-        .is_err()
-        {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let mut info = SHFILEINFOW::default();
+        let shell_icon = (initialized.is_ok() || initialized == RPC_E_CHANGED_MODE)
+            && SHGetFileInfoW(
+                path,
+                Default::default(),
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            ) != 0;
+        let icon = Owned::new(info.hIcon);
+        if initialized.is_ok() {
+            CoUninitialize();
+        }
+        if shell_icon && !icon.is_invalid() {
+            if let Some(png) = hicon_to_png(*icon) {
+                return Some(png);
+            }
+        }
+
+        // Shell 查询或绘制失败时，尝试程序内嵌的图标资源。
+        let mut fallback = HICON::default();
+        let status = SHDefExtractIconW(path, 0, 0, Some(&mut fallback), None, SIZE as u32);
+        let fallback = Owned::new(fallback);
+        if status.is_err() || fallback.is_invalid() {
             return None;
         }
-        let hicon = hicon_large;
-
-        let png = hicon_to_png(hicon);
-        let _ = DestroyIcon(hicon);
-        png
+        hicon_to_png(*fallback)
     }
 }
 
-/// HICON → PNG(HICON 关联的 32bpp 位图 → BGRA → RGBA)。
-unsafe fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
-    let mut info = Default::default();
-    GetIconInfo(hicon, &mut info).ok()?;
-    let has_color = !info.hbmColor.is_invalid();
+/// 让 Windows 合成 Alpha 或 AND/XOR 遮罩。上下两块分别使用黑、白背景。
+unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = SIZE;
+    info.bmiHeader.biHeight = -2 * SIZE;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
 
-    if !has_color {
-        let _ = DeleteObject(info.hbmMask);
+    let mut bits = std::ptr::null_mut();
+    let bitmap =
+        Owned::new(CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?);
+    if bits.is_null() {
+        return None;
+    }
+    let pixels = bits.cast::<u8>();
+    pixels.write_bytes(0, FRAME_BYTES);
+    pixels.add(FRAME_BYTES).write_bytes(255, FRAME_BYTES);
+
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let previous = SelectObject(dc, *bitmap);
+    let rendered = !previous.is_invalid()
+        && DrawIconEx(dc, 0, 0, icon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok()
+        && DrawIconEx(dc, 0, SIZE, icon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok();
+    let flushed = GdiFlush().as_bool();
+    if !previous.is_invalid() {
+        let _ = SelectObject(dc, previous);
+    }
+    let _ = DeleteDC(dc);
+    if !rendered || !flushed {
         return None;
     }
 
-    // 读取位图尺寸
-    let mut bm = BITMAP::default();
-    if GetObjectW(
-        info.hbmColor,
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bm as *mut BITMAP as *mut core::ffi::c_void),
-    ) == 0
+    // DIB 为 32bpp、行宽四字节对齐，bitmap 持有内存直到 PNG 编码完成。
+    let frames = std::slice::from_raw_parts(pixels, 2 * FRAME_BYTES);
+    let (black, white) = frames.split_at(FRAME_BYTES);
+    let mut img = image::RgbaImage::new(SIZE as u32, SIZE as u32);
+    for ((out, dark), light) in img
+        .pixels_mut()
+        .zip(black.chunks_exact(4))
+        .zip(white.chunks_exact(4))
     {
-        let _ = DeleteObject(info.hbmColor);
-        let _ = DeleteObject(info.hbmMask);
-        return None;
+        *out = straight_rgba(dark, light);
     }
-    let (w, h) = (bm.bmWidth as i32, bm.bmHeight as i32);
-    if w <= 0 || h <= 0 {
-        let _ = DeleteObject(info.hbmColor);
-        let _ = DeleteObject(info.hbmMask);
+    if img.pixels().all(|px| px[3] == 0) {
         return None;
-    }
-
-    // GetDIBits → 32bpp 自顶向下 BGRA
-    let hdc = CreateCompatibleDC(None);
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // 负值 = 自顶向下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = 0; // BI_RGB
-    bmi.bmiHeader.biSizeImage = (w * h * 4) as u32;
-
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
-    let lines = GetDIBits(
-        hdc,
-        info.hbmColor,
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-    let _ = DeleteDC(hdc);
-    let _ = DeleteObject(info.hbmColor);
-    let _ = DeleteObject(info.hbmMask);
-    if lines == 0 {
-        return None;
-    }
-
-    // BGRA → RGBA → PNG
-    let mut img = image::RgbaImage::new(w as u32, h as u32);
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let idx = (y * w as usize + x) * 4;
-            let b = pixels[idx];
-            let g = pixels[idx + 1];
-            let r = pixels[idx + 2];
-            let a = pixels[idx + 3];
-            img.put_pixel(x as u32, y as u32, image::Rgba([r, g, b, a]));
-        }
     }
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
     Some(buf.into_inner())
+}
+
+fn straight_rgba(black: &[u8], white: &[u8]) -> image::Rgba<u8> {
+    // 白底与黑底的同一通道之差等于 255 - Alpha。黑底像素为预乘 BGRA。
+    let alpha = 255 - white[1].saturating_sub(black[1]);
+    if alpha == 0 {
+        return image::Rgba([0; 4]);
+    }
+    let unpremultiply = |c: u8| {
+        let a = u16::from(alpha);
+        ((u16::from(c) * 255 + a / 2) / a).min(255) as u8
+    };
+    image::Rgba([
+        unpremultiply(black[2]),
+        unpremultiply(black[1]),
+        unpremultiply(black[0]),
+        alpha,
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_and_translucent_edges_produce_straight_rgba() {
+        assert_eq!(straight_rgba(&[0; 4], &[255; 4]).0, [0; 4]);
+        assert_eq!(straight_rgba(&[0; 4], &[0; 4]).0, [0, 0, 0, 255]);
+        assert_eq!(
+            straight_rgba(&[0, 64, 128, 0], &[127, 191, 255, 0]).0,
+            [255, 128, 0, 128]
+        );
+    }
+
+    #[test]
+    fn windows_executable_yields_visible_png() {
+        let exe = std::env::current_exe().unwrap();
+        let png = extract_icon_png(exe.to_str().unwrap()).unwrap();
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (32, 32));
+        assert!(image.pixels().any(|pixel| pixel[3] != 0));
+    }
 }

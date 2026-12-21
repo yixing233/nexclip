@@ -6,4 +6,8 @@
 pub mod pinyin;
 mod store;
 
-pub use store::{millis_to_ticks, now_ticks, ticks_to_millis, HistoryItem, HistoryStore, ORIGIN_LOCAL, ORIGIN_MANUAL, ORIGIN_REMOTE, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
+pub use store::{
+    millis_to_ticks, now_ticks, ticks_to_millis, HistoryItem, HistoryStore, HistoryUndoError,
+    ORIGIN_LOCAL, ORIGIN_MANUAL,
+    ORIGIN_REMOTE, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT,
+};

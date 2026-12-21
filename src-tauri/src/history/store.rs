@@ -3,6 +3,7 @@
 //! 移植自 C# `Services/HistoryStore.cs`(1020 行)。所有方法线程安全
 //! (Mutex 串行);单条数据量小,同步执行。
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -32,6 +33,82 @@ const VARIANT_SEPARATOR: char = '\u{0001}';
 /// 参与拼音检索串计算的最大源文本长度(字符)。
 /// 超出部分不进入拼音索引,但字面检索(LIKE text)仍然覆盖全文。
 const MAX_PINYIN_SOURCE_CHARS: usize = 2000;
+
+const UNDO_TTL_MILLIS: i64 = 30_000;
+
+#[derive(Debug)]
+pub enum HistoryUndoError {
+    Database(rusqlite::Error),
+    InvalidToken,
+    Expired,
+    Conflict(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for HistoryUndoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "数据库操作失败：{error}"),
+            Self::InvalidToken => write!(f, "撤销令牌无效或已使用"),
+            Self::Expired => write!(f, "撤销已过期"),
+            Self::Conflict(message) => write!(f, "撤销失败：{message}"),
+            Self::Io(error) => write!(f, "图片缓存恢复失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HistoryUndoError {}
+
+impl From<rusqlite::Error> for HistoryUndoError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<std::io::Error> for HistoryUndoError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OutboxSnapshot {
+    entry_id: i64,
+    revision: i64,
+    available_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct TagSnapshot {
+    entry_id: i64,
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct UndoBatch {
+    expires_at_millis: i64,
+    entries: Vec<HistoryItem>,
+    tags: Vec<TagSnapshot>,
+    outbox: Vec<OutboxSnapshot>,
+    added_tombstones: Vec<i64>,
+    images: BTreeMap<PathBuf, String>,
+}
+
+impl UndoBatch {
+    fn unchanged_image_paths(self) -> Vec<String> {
+        self.images.into_iter().filter_map(|(path, original)| {
+            (image_digest(&path).as_ref() == Some(&original)).then(|| path.to_string_lossy().into_owned())
+        }).collect()
+    }
+}
+
+fn image_digest(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).ok()?;
+    Some(format!("{:x}", digest.finalize()))
+}
 
 /// 本地历史条目。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -113,10 +190,18 @@ pub fn now_ticks() -> i64 {
     millis_to_ticks(now.as_millis() as i64)
 }
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 struct Inner {
     conn: Connection,
     max_entries: i64,
     db_path: PathBuf,
+    undo_batches: HashMap<String, UndoBatch>,
 }
 
 pub struct HistoryStore {
@@ -128,15 +213,15 @@ impl HistoryStore {
         map_io(storage_dir_creation(storage_dir))?;
         let db_path = storage_dir.join("history.db");
         let conn = open_connection(&db_path)?;
-        let store = HistoryStore {
+        ensure_schema(&conn)?;
+        Ok(HistoryStore {
             inner: Mutex::new(Inner {
                 conn,
                 max_entries: 200,
                 db_path,
+                undo_batches: HashMap::new(),
             }),
-        };
-        store.with_inner(|inner| ensure_schema(&inner.conn))?;
-        Ok(store)
+        })
     }
 
     /// 切换数据储存目录(设置页"修改"储存位置):关闭旧库,在新目录重建连接。
@@ -144,12 +229,18 @@ impl HistoryStore {
         map_io(storage_dir_creation(storage_dir))?;
         let db_path = storage_dir.join("history.db");
         let conn = open_connection(&db_path)?;
-        self.with_inner(|inner| {
-            ensure_schema(&conn)?;
-            inner.db_path = db_path;
-            inner.conn = conn;
-            Ok(())
-        })
+        ensure_schema(&conn)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let old_batches = std::mem::take(&mut guard.undo_batches);
+        let old_cache_dir = image_cache_dir(&guard.db_path);
+        let old_image_paths = old_batches
+            .into_values()
+            .flat_map(UndoBatch::unchanged_image_paths)
+            .collect();
+        cleanup_image_cache_paths(&guard, &old_cache_dir, old_image_paths);
+        guard.db_path = db_path;
+        guard.conn = conn;
+        Ok(())
     }
 
     /// 数据库文件路径(数据管理页展示)。
@@ -168,7 +259,14 @@ impl HistoryStore {
         }
         let _ = self.with_inner(|inner| {
             inner.max_entries = value;
-            trim_to_limit(&inner.conn, value)?;
+            let tx = inner.conn.transaction()?;
+            let cleanup = trim_to_limit_tx(&tx, value)?;
+            tx.commit()?;
+            cleanup_image_cache_paths(
+                inner,
+                &image_cache_dir(&inner.db_path),
+                cleanup.image_paths,
+            );
             Ok(())
         });
     }
@@ -187,6 +285,35 @@ impl HistoryStore {
                 .query_row("SELECT COUNT(1) FROM entries WHERE starred = 1", [], |r| r.get(0))
         })
         .unwrap_or(0)
+    }
+
+    /// 返回本次设置变化预计会清理的未收藏条目数量。
+    pub fn cleanup_count(
+        &self,
+        max_entries: Option<i64>,
+        retention_days: Option<i64>,
+    ) -> Result<i64, rusqlite::Error> {
+        self.with_inner(|inner| {
+            let conn = &inner.conn;
+            let mut total = 0i64;
+            if let Some(max) = max_entries.filter(|value| *value > 0) {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM entries WHERE starred = 0",
+                    [],
+                    |row| row.get(0),
+                )?;
+                total += (count - max).max(0);
+            }
+            if let Some(days) = retention_days.filter(|value| *value > 0) {
+                let cutoff = now_ticks() - days.saturating_mul(86_400 * 10_000_000);
+                total = total.max(conn.query_row(
+                    "SELECT COUNT(*) FROM entries WHERE starred = 0 AND created_at < ?1",
+                    params![cutoff],
+                    |row| row.get(0),
+                )?);
+            }
+            Ok(total)
+        })
     }
 
     /// 把 WAL 中的内容强制并回主库文件。
@@ -230,6 +357,38 @@ impl HistoryStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<HistoryItem>, rusqlite::Error> {
+        self.query_projected(
+            search,
+            entry_type,
+            starred_only,
+            url_only,
+            limit,
+            offset,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_summaries(
+        &self, search: Option<&str>, entry_type: Option<&str>, starred_only: bool,
+        url_only: bool, limit: i64, offset: i64,
+    ) -> Result<Vec<HistoryItem>, rusqlite::Error> {
+        self.query_projected(
+            search,
+            entry_type,
+            starred_only,
+            url_only,
+            limit,
+            offset,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_projected(
+        &self, search: Option<&str>, entry_type: Option<&str>, starred_only: bool,
+        url_only: bool, limit: i64, offset: i64, summary: bool,
+    ) -> Result<Vec<HistoryItem>, rusqlite::Error> {
         self.with_inner(|inner| {
             let conn = &inner.conn;
             let search = search.filter(|s| !s.trim().is_empty());
@@ -239,6 +398,10 @@ impl HistoryStore {
                  created_at, origin, starred, content_hash, source_app_name, source_app_path, \
                  source_app_icon, remark, html, file_paths, oversized FROM entries",
             );
+            if summary {
+                sql = sql.replacen("type, text,", "type, substr(text, 1, 513),", 1)
+                    .replacen("remark, html,", "remark, NULL,", 1);
+            }
             let mut conds: Vec<String> = Vec::new();
             // 绑定参数统一收集后按索引绑定,占位符索引动态分配,避免错位
             let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
@@ -303,8 +466,180 @@ impl HistoryStore {
         })
     }
 
+    pub fn known_tags(&self) -> Result<Vec<String>, rusqlite::Error> {
+        self.with_inner(|inner| {
+            let mut stmt = inner.conn.prepare("SELECT DISTINCT tag FROM entry_tags WHERE TRIM(tag) <> '' ORDER BY tag COLLATE NOCASE, tag")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+    }
+
+    pub fn entry_tags(&self, id: i64) -> Result<Vec<String>, rusqlite::Error> {
+        self.with_inner(|inner| load_entry_tags(&inner.conn, id))
+    }
+
+    pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<(), rusqlite::Error> {
+        let tags = normalize_tags(tags);
+        self.with_inner(|inner| {
+            let tx = inner.conn.transaction()?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(());
+            }
+            tx.execute("DELETE FROM entry_tags WHERE entry_id = ?1", params![id])?;
+            for (position, tag) in tags.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO entry_tags (entry_id, tag, position) VALUES (?1, ?2, ?3)",
+                    params![id, tag, position as i64],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// 批量删除并返回可用于撤销的令牌。记录、标签、上传队列与聊天墓碑在同一事务中处理。
+    pub fn delete_batch(&self, ids: &[i64]) -> Result<String, HistoryUndoError> {
+        let ids: Vec<i64> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        purge_expired_undo(&mut guard);
+
+        let (entries, tags, outbox, added_tombstones, unique_images) = {
+            let tx = guard.conn.transaction()?;
+            let entries = load_items_by_ids(&tx, &ids)?;
+            if entries.is_empty() {
+                return Ok(String::new());
+            }
+            let mut tags = Vec::new();
+            let mut outbox = Vec::new();
+            for item in &entries {
+                let item_tags = load_entry_tags(&tx, item.id)?;
+                if !item_tags.is_empty() {
+                    tags.push(TagSnapshot {
+                        entry_id: item.id,
+                        tags: item_tags,
+                    });
+                }
+                if let Some((revision, available_at)) = tx
+                    .query_row(
+                        "SELECT revision, available_at FROM upload_outbox WHERE entry_id = ?1",
+                        params![item.id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                {
+                    outbox.push(OutboxSnapshot {
+                        entry_id: item.id,
+                        revision,
+                        available_at,
+                    });
+                }
+            }
+
+            let mut added_tombstones = Vec::new();
+            for item in &entries {
+                if !is_chat_tombstone_entry(item) {
+                    continue;
+                }
+                let Some(server_id) = item.server_id else {
+                    continue;
+                };
+                let existed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM chat_deleted_entries WHERE server_id = ?1)",
+                    params![server_id],
+                    |row| row.get(0),
+                )?;
+                if !existed {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO chat_deleted_entries (server_id) VALUES (?1)",
+                        params![server_id],
+                    )?;
+                    if tx.changes() > 0 {
+                        added_tombstones.push(server_id);
+                    }
+                }
+            }
+
+            delete_entries_by_ids(&tx, &ids)?;
+
+            let unique_images: BTreeSet<_> = entries.iter()
+                .filter_map(|item| item.image_path.clone())
+                .collect();
+
+            tx.commit()?;
+            (entries, tags, outbox, added_tombstones, unique_images)
+        };
+
+        let root = std::fs::canonicalize(image_cache_dir(&guard.db_path)).ok();
+        let images = unique_images.into_iter().filter_map(|raw| {
+            let path = std::fs::canonicalize(raw).ok()?;
+            if path.parent() != root.as_deref() || !is_cache_png(&path) { return None; }
+            let digest = image_digest(&path)?;
+            Some((path, digest))
+        }).collect();
+        let expires_at_millis = now_millis().saturating_add(UNDO_TTL_MILLIS);
+        guard.undo_batches.insert(
+            token.clone(),
+            UndoBatch {
+                expires_at_millis,
+                entries,
+                tags,
+                outbox,
+                added_tombstones,
+                images,
+            },
+        );
+        Ok(token)
+    }
+
+    pub fn undo_delete(&self, token: &str) -> Result<(), HistoryUndoError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(HistoryUndoError::InvalidToken);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(batch) = guard.undo_batches.remove(token) else {
+            purge_expired_undo(&mut guard);
+            return Err(HistoryUndoError::InvalidToken);
+        };
+        if now_millis() >= batch.expires_at_millis {
+            let cache_dir = image_cache_dir(&guard.db_path);
+            cleanup_image_cache_paths(&guard, &cache_dir, batch.unchanged_image_paths());
+            return Err(HistoryUndoError::Expired);
+        }
+        match restore_undo_batch(&mut guard.conn, &batch) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                guard.undo_batches.insert(token.to_string(), batch);
+                Err(error)
+            }
+        }
+    }
+
     /// 插入条目(server_id 去重:已存在则跳过)。返回新条目 id;跳过/重复返回 0。
     pub fn insert(&self, item: &HistoryItem) -> Result<i64, rusqlite::Error> {
+        self.insert_impl(item, false)
+    }
+
+    /// Capture and its upload intent commit atomically; the queue contains IDs only.
+    pub fn insert_local(&self, item: &HistoryItem) -> Result<i64, rusqlite::Error> {
+        self.insert_impl(item, true)
+    }
+
+    fn insert_impl(&self, item: &HistoryItem, enqueue: bool) -> Result<i64, rusqlite::Error> {
         self.with_inner(|inner| {
             let inner = &mut *inner;
             let Inner { conn, max_entries, .. } = inner;
@@ -349,10 +684,22 @@ impl HistoryStore {
                 ],
             )?;
             let id = if tx.changes() > 0 { tx.last_insert_rowid() } else { 0 };
-            if id > 0 {
-                trim_to_limit_tx(&tx, *max_entries)?;
-            }
+            let cleanup = if id > 0 {
+                if enqueue && !item.is_file() && !item.oversized && item.origin == ORIGIN_LOCAL {
+                    tx.execute("INSERT INTO upload_outbox (entry_id, revision, available_at) VALUES (?1, 1, 0)", params![id])?;
+                }
+                Some(trim_to_limit_tx(&tx, *max_entries)?)
+            } else {
+                None
+            };
             tx.commit()?;
+            if let Some(cleanup) = cleanup {
+                cleanup_image_cache_paths(
+                    inner,
+                    &image_cache_dir(&inner.db_path),
+                    cleanup.image_paths,
+                );
+            }
             Ok(id)
         })
     }
@@ -370,16 +717,35 @@ impl HistoryStore {
             let conn = &mut inner.conn;
             let tx = conn.transaction()?;
 
-            let row: Option<(i64, i64)> = tx
+            let row: Option<(i64, i64, Option<String>)> = tx
                 .query_row(
-                    "SELECT id, created_at FROM entries WHERE content_hash = ?1
+                    "SELECT id, created_at, html FROM entries WHERE content_hash = ?1
                      AND origin != 2 AND COALESCE(source_app_name, '') NOT IN ('即时互传', '手动推送')
                      ORDER BY created_at DESC LIMIT 1",
                     params![content_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (id, old_created_at) = match row {
+            // 旧版文本哈希包含 HTML;新身份只含文本,按同文本回退匹配旧行。
+            let row = match row {
+                Some(v) => Some(v),
+                None if item.entry_type == TYPE_TEXT => {
+                    let Some(text) = item.text.as_deref() else {
+                        return Ok(false);
+                    };
+                    tx.query_row(
+                        "SELECT id, created_at, html FROM entries WHERE type = 'Text'
+                         AND text = ?1
+                         AND origin != 2 AND COALESCE(source_app_name, '') NOT IN ('即时互传', '手动推送')
+                         ORDER BY created_at DESC LIMIT 1",
+                        params![text],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?
+                }
+                None => None,
+            };
+            let (id, old_created_at, existing_html) = match row {
                 Some(v) => v,
                 None => return Ok(false),
             };
@@ -388,11 +754,15 @@ impl HistoryStore {
                 return Ok(true);
             }
 
+            let incoming_html = item.html.as_deref().filter(|html| !html.is_empty());
+            let merged_html = incoming_html
+                .or_else(|| existing_html.as_deref().filter(|html| !html.is_empty()))
+                .or(existing_html.as_deref());
             tx.execute(
                 "UPDATE entries SET
                     created_at = ?1, device_id = ?2, device_name = ?3,
                     source_app_name = ?4, source_app_path = ?5, source_app_icon = ?6,
-                    origin = ?8
+                    origin = ?8, content_hash = ?9, html = ?10
                  WHERE id = ?7",
                 params![
                     item.created_at_ticks,
@@ -403,6 +773,8 @@ impl HistoryStore {
                     item.source_app_icon,
                     id,
                     item.origin,
+                    content_hash,
+                    merged_html,
                 ],
             )?;
 
@@ -446,6 +818,38 @@ impl HistoryStore {
                  source_app_icon, remark, html, file_paths, oversized FROM entries WHERE id = ?1",
                 params![id], read_item,
             ).optional()
+        })
+    }
+
+    pub fn pending_uploads(&self, limit: i64) -> Result<Vec<(i64, i64)>, rusqlite::Error> {
+        self.with_inner(|inner| {
+            inner.conn.execute("DELETE FROM upload_outbox WHERE entry_id NOT IN (SELECT id FROM entries)", [])?;
+            let mut stmt = inner.conn.prepare("SELECT entry_id, revision FROM upload_outbox
+                WHERE available_at <= ?1 ORDER BY entry_id LIMIT ?2")?;
+            let rows = stmt.query_map(params![now_ticks(), limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub fn complete_upload(&self, id: i64, revision: i64) -> Result<(), rusqlite::Error> {
+        self.with_inner(|inner| {
+            inner.conn.execute("DELETE FROM upload_outbox WHERE entry_id = ?1 AND revision = ?2", params![id, revision])?;
+            Ok(())
+        })
+    }
+
+    pub fn defer_upload(&self, id: i64, revision: i64) -> Result<(), rusqlite::Error> {
+        self.with_inner(|inner| {
+            inner.conn.execute("UPDATE upload_outbox SET available_at = ?3 WHERE entry_id = ?1 AND revision = ?2",
+                params![id, revision, now_ticks() + 60 * 10_000_000])?;
+            Ok(())
+        })
+    }
+
+    pub fn resume_uploads(&self) -> Result<(), rusqlite::Error> {
+        self.with_inner(|inner| {
+            inner.conn.execute("UPDATE upload_outbox SET available_at = 0", [])?;
+            Ok(())
         })
     }
 
@@ -527,8 +931,15 @@ impl HistoryStore {
             return Ok(0);
         }
         self.with_inner(|inner| {
-            let conn = &inner.conn;
-            prune_limit_impl(conn, max)
+            let tx = inner.conn.transaction()?;
+            let cleanup = trim_to_limit_tx(&tx, max)?;
+            tx.commit()?;
+            cleanup_image_cache_paths(
+                inner,
+                &image_cache_dir(&inner.db_path),
+                cleanup.image_paths,
+            );
+            Ok(cleanup.removed)
         })
     }
 
@@ -538,7 +949,7 @@ impl HistoryStore {
             return Ok(0);
         }
         self.with_inner(|inner| {
-            let conn = &inner.conn;
+            let tx = inner.conn.transaction()?;
             let cutoff = {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -546,50 +957,48 @@ impl HistoryStore {
                 let millis = now.as_secs_f64() * 1000.0 - (days as f64) * 86_400_000.0;
                 millis_to_ticks(millis as i64)
             };
-            let doomed: Vec<(i64, Option<String>)> = {
-                let mut stmt =
-                    conn.prepare("SELECT id, image_path FROM entries WHERE starred = 0 AND created_at < ?1")?;
-                let rows = stmt.query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let doomed_paths: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT image_path FROM entries
+                     WHERE starred = 0 AND created_at < ?1 AND image_path IS NOT NULL",
+                )?;
+                let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
-            if doomed.is_empty() {
-                return Ok(0);
-            }
-            for (_, p) in &doomed {
-                if let Some(p) = p {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-            Ok(conn.execute("DELETE FROM entries WHERE starred = 0 AND created_at < ?1", params![cutoff])?)
+            let removed = tx.execute(
+                "DELETE FROM entries WHERE starred = 0 AND created_at < ?1",
+                params![cutoff],
+            )?;
+            tx.commit()?;
+            cleanup_image_cache_paths(
+                inner,
+                &image_cache_dir(&inner.db_path),
+                doomed_paths,
+            );
+            Ok(removed)
         })
     }
 
-    /// 缺来源图标的存量条目(短锁读取,图标提取由调用方在锁外完成)。
-    pub fn entries_missing_source_icon(&self) -> Result<Vec<(i64, String)>, rusqlite::Error> {
+    /// 同一程序的历史共用一个图标。缺图标或存在多个版本时，返回 NULL 以便统一回填。
+    pub fn source_icons_by_path(&self) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
         self.with_inner(|inner| {
             let mut stmt = inner.conn.prepare(
-                "SELECT id, source_app_path FROM entries
-                 WHERE source_app_icon IS NULL AND source_app_path IS NOT NULL",
+                "SELECT source_app_path,
+                        CASE WHEN COUNT(source_app_icon) = COUNT(*)
+                              AND MIN(source_app_icon) = MAX(source_app_icon)
+                             THEN MIN(source_app_icon) END
+                 FROM entries WHERE source_app_path IS NOT NULL
+                 GROUP BY source_app_path ORDER BY MAX(created_at) DESC",
             )?;
             let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             mapped.collect::<Result<Vec<_>, _>>()
         })
     }
 
-    /// 回填单条来源图标(短锁写入)。
-    pub fn set_source_icon(&self, id: i64, path: &str, icon: &str) -> Result<usize, rusqlite::Error> {
-        self.with_inner(|inner| {
-            inner.conn.execute(
-                "UPDATE entries SET source_app_icon = ?1 WHERE id = ?2 AND source_app_path = ?3",
-                params![icon, id, path],
-            )
-        })
-    }
-
     /// 图标提取完成时只更新仍来自该应用的条目,避免旧任务覆盖新来源。
     pub fn set_source_icon_for_path(&self, path: &str, icon: &str) -> Result<usize, rusqlite::Error> {
         self.with_inner(|inner| inner.conn.execute(
-            "UPDATE entries SET source_app_icon = ?1 WHERE source_app_path = ?2 AND source_app_icon IS NULL",
+            "UPDATE entries SET source_app_icon = ?1 WHERE source_app_path = ?2 AND source_app_icon IS NOT ?1",
             params![icon, path],
         ))
     }
@@ -609,11 +1018,27 @@ impl HistoryStore {
     pub fn delete(&self, id: i64) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
             let tx = inner.conn.transaction()?;
+            let image_path = tx
+                .query_row(
+                    "SELECT image_path FROM entries WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
             tx.execute("INSERT OR IGNORE INTO chat_deleted_entries (server_id)
                 SELECT server_id FROM entries WHERE id = ?1 AND server_id IS NOT NULL
                 AND type IN ('Text', 'Image') AND (origin = 2 OR source_app_name IN ('即时互传', '手动推送'))", params![id])?;
             tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
-            tx.commit()
+            tx.commit()?;
+            if let Some(path) = image_path {
+                cleanup_image_cache_paths(
+                    inner,
+                    &image_cache_dir(&inner.db_path),
+                    vec![path],
+                );
+            }
+            Ok(())
         })
     }
 
@@ -700,21 +1125,12 @@ impl HistoryStore {
             };
 
             let removed = tx.execute(&format!("DELETE FROM entries WHERE {CHAT_WHERE}"), [])?;
-
-            // 共享同一图片文件的其它条目仍存在时不要误删文件。
-            let remaining: std::collections::HashSet<String> = {
-                let mut stmt =
-                    tx.prepare("SELECT image_path FROM entries WHERE image_path IS NOT NULL")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?.into_iter().collect()
-            };
-            for p in doomed_paths {
-                if !remaining.contains(&p) {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-
             tx.commit()?;
+            cleanup_image_cache_paths(
+                inner,
+                &image_cache_dir(&inner.db_path),
+                doomed_paths,
+            );
             Ok(removed)
         })
     }
@@ -747,11 +1163,14 @@ impl HistoryStore {
     /// 编辑条目文本(仅更新本地记录)。
     pub fn update_text(&self, id: i64, text: &str) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            let conn = &inner.conn;
-            conn.execute("UPDATE entries SET text = ?1 WHERE id = ?2", params![text, id])?;
+            let tx = inner.conn.transaction()?;
+            let html: Option<String> = tx.query_row("SELECT html FROM entries WHERE id = ?1", params![id], |row| row.get(0)).optional()?.flatten();
+            tx.execute("UPDATE entries SET text = ?1, content_hash = ?3 WHERE id = ?2", params![text, id, hash::hash_text(text, html.as_deref())])?;
+            // An edit during an in-flight upload invalidates that upload's acknowledgement.
+            tx.execute("UPDATE upload_outbox SET revision = revision + 1, available_at = 0 WHERE entry_id = ?1", params![id])?;
             // 文本是拼音检索的主要来源,改完必须重算检索串,否则新内容用拼音搜不到
-            refresh_search_blobs(conn, id)?;
-            Ok(())
+            refresh_search_blobs(&tx, id)?;
+            tx.commit()
         })
     }
 
@@ -772,35 +1191,302 @@ impl HistoryStore {
     /// 清空历史(含图片缓存,不可恢复;始终保留收藏项,除非 keep_starred=false)。
     pub fn clear(&self, keep_starred: bool) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            let conn = &inner.conn;
-            // 先收集图片文件再删记录
+            let tx = inner.conn.transaction()?;
             let sql = if keep_starred {
                 "SELECT image_path FROM entries WHERE image_path IS NOT NULL AND starred = 0"
             } else {
                 "SELECT image_path FROM entries WHERE image_path IS NOT NULL"
             };
             let paths: Vec<String> = {
-                let mut stmt = conn.prepare(sql)?;
+                let mut stmt = tx.prepare(sql)?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 rows.collect::<Result<Vec<_>, _>>()?
             };
-            for p in paths {
-                let _ = std::fs::remove_file(p);
-            }
             let del = if keep_starred {
                 "DELETE FROM entries WHERE starred = 0"
             } else {
                 "DELETE FROM entries"
             };
-            conn.execute(del, [])?;
+            tx.execute(del, [])?;
+            tx.commit()?;
+            cleanup_image_cache_paths(
+                inner,
+                &image_cache_dir(&inner.db_path),
+                paths,
+            );
             Ok(())
         })
     }
 
     fn with_inner<T>(&self, f: impl FnOnce(&mut Inner) -> Result<T, rusqlite::Error>) -> Result<T, rusqlite::Error> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        purge_expired_undo(&mut guard);
         f(&mut guard)
     }
+}
+
+fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && seen.insert(tag.to_string()) {
+            normalized.push(tag.to_string());
+        }
+    }
+    normalized
+}
+
+fn load_entry_tags(conn: &Connection, id: i64) -> Result<Vec<String>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT tag FROM entry_tags WHERE entry_id = ?1 ORDER BY position ASC, tag ASC",
+    )?;
+    let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
+fn load_items_by_ids(conn: &Connection, ids: &[i64]) -> Result<Vec<HistoryItem>, rusqlite::Error> {
+    let mut items = Vec::new();
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, server_id, type, text, image_path, image_ref, device_id, device_name, \
+             created_at, origin, starred, content_hash, source_app_name, source_app_path, \
+             source_app_icon, remark, html, file_paths, oversized \
+             FROM entries WHERE id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), read_item)?;
+        items.extend(rows.collect::<Result<Vec<_>, _>>()?);
+    }
+    items.sort_by_key(|item| item.id);
+    Ok(items)
+}
+
+fn delete_entries_by_ids(conn: &Connection, ids: &[i64]) -> Result<usize, rusqlite::Error> {
+    let mut removed = 0;
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        removed += conn.execute(
+            &format!("DELETE FROM entries WHERE id IN ({placeholders})"),
+            rusqlite::params_from_iter(chunk.iter()),
+        )?;
+    }
+    Ok(removed)
+}
+
+fn is_chat_tombstone_entry(item: &HistoryItem) -> bool {
+    matches!(item.entry_type.as_str(), TYPE_TEXT | TYPE_IMAGE) && item.is_manual()
+}
+
+fn purge_expired_undo(inner: &mut Inner) {
+    let now = now_millis();
+    let expired: Vec<String> = inner
+        .undo_batches
+        .iter()
+        .filter(|(_, batch)| now >= batch.expires_at_millis)
+        .map(|(token, _)| token.clone())
+        .collect();
+    let mut image_paths = Vec::new();
+    for token in expired {
+        if let Some(batch) = inner.undo_batches.remove(&token) {
+            image_paths.extend(batch.unchanged_image_paths());
+        }
+    }
+    if !image_paths.is_empty() {
+        let cache_dir = image_cache_dir(&inner.db_path);
+        cleanup_image_cache_paths(inner, &cache_dir, image_paths);
+    }
+}
+
+fn image_cache_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("images")
+}
+
+fn is_cache_png(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+}
+
+
+fn referenced_image_paths(conn: &Connection) -> Result<HashSet<PathBuf>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT image_path FROM entries WHERE image_path IS NOT NULL AND image_path <> ''",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut referenced = HashSet::new();
+    for raw in rows {
+        let raw = raw?;
+        if let Ok(canonical) = std::fs::canonicalize(raw) {
+            referenced.insert(canonical);
+        }
+    }
+    Ok(referenced)
+}
+
+/// 提交后再物理清理候选图片。只处理缓存 images 目录内、仍存在且无引用的普通 PNG。
+fn cleanup_image_cache_paths(
+    inner: &Inner,
+    cache_dir: &Path,
+    candidates: Vec<String>,
+) {
+    let candidates: HashSet<String> = candidates
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(cache_root) = std::fs::canonicalize(cache_dir) else {
+        return;
+    };
+    if !cache_root.is_dir() {
+        return;
+    }
+    let referenced = match referenced_image_paths(&inner.conn) {
+        Ok(referenced) => referenced,
+        Err(error) => {
+            log::warn!("读取图片引用失败，跳过缓存清理: {error}");
+            return;
+        }
+    };
+    for path in candidates {
+        let path = Path::new(&path);
+        if !is_cache_png(path) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        if canonical.parent() != Some(cache_root.as_path()) || referenced.contains(&canonical)
+            || inner.undo_batches.values().any(|batch| batch.images.contains_key(&canonical)) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(&canonical) {
+            log::warn!("清理图片缓存失败({}): {error}", canonical.display());
+        }
+    }
+}
+
+
+fn insert_restored_entry(
+    tx: &rusqlite::Transaction<'_>,
+    item: &HistoryItem,
+) -> Result<(), rusqlite::Error> {
+    let (pinyin_blob, initials_blob) = build_search_blobs(&build_pinyin_source(item));
+    tx.execute(
+        "INSERT INTO entries
+            (id, server_id, type, text, image_path, image_ref, device_id, device_name, created_at,
+             origin, starred, content_hash, source_app_name, source_app_path, source_app_icon,
+             remark, html, file_paths, pinyin_blob, initials_blob, oversized)
+         VALUES
+            (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        params![
+            item.id,
+            item.server_id,
+            item.entry_type,
+            item.text,
+            item.image_path,
+            item.image_ref,
+            item.device_id,
+            item.device_name,
+            item.created_at_ticks,
+            item.origin,
+            item.starred as i64,
+            item.content_hash,
+            item.source_app_name,
+            item.source_app_path,
+            item.source_app_icon,
+            item.remark,
+            item.html,
+            item.file_paths_json,
+            pinyin_blob,
+            initials_blob,
+            item.oversized as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+fn restore_undo_batch(
+    conn: &mut Connection,
+    batch: &UndoBatch,
+) -> Result<(), HistoryUndoError> {
+    let tx = conn.transaction()?;
+    for item in &batch.entries {
+        let same_id: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)",
+            params![item.id],
+            |row| row.get(0),
+        )?;
+        if same_id {
+            return Err(HistoryUndoError::Conflict(format!(
+                "记录 #{} 已重新出现",
+                item.id
+            )));
+        }
+        if let Some(server_id) = item.server_id {
+            let same_server_id: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE server_id = ?1)",
+                params![server_id],
+                |row| row.get(0),
+            )?;
+            if same_server_id {
+                return Err(HistoryUndoError::Conflict(format!(
+                    "记录 #{} 已被远端同步更新",
+                    item.id
+                )));
+            }
+        }
+    }
+
+    for (path, original) in &batch.images {
+        if image_digest(path).as_ref() != Some(original) {
+            return Err(HistoryUndoError::Conflict("图片缓存已变化".into()));
+        }
+    }
+    {
+        for item in &batch.entries {
+            insert_restored_entry(&tx, item)?;
+        }
+        for snapshot in &batch.tags {
+            for (position, tag) in snapshot.tags.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO entry_tags (entry_id, tag, position) VALUES (?1, ?2, ?3)",
+                    params![snapshot.entry_id, tag, position as i64],
+                )?;
+            }
+        }
+        for snapshot in &batch.outbox {
+            tx.execute(
+                "INSERT OR REPLACE INTO upload_outbox (entry_id, revision, available_at)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    snapshot.entry_id,
+                    snapshot.revision,
+                    snapshot.available_at
+                ],
+            )?;
+        }
+        for server_id in &batch.added_tombstones {
+            tx.execute(
+                "DELETE FROM chat_deleted_entries WHERE server_id = ?1",
+                params![server_id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 建储存目录,io 错误统一映射为 SQLITE_CANTOPEN(目录在只读盘/权限不足等)。
@@ -847,7 +1533,20 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS transfer_files (
         file_id TEXT PRIMARY KEY, payload TEXT NOT NULL, received_at INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS chat_deleted_entries (server_id INTEGER PRIMARY KEY);")?;
+    CREATE TABLE IF NOT EXISTS chat_deleted_entries (server_id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS upload_outbox (
+        entry_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, available_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS entry_tags (
+        entry_id INTEGER NOT NULL,
+        tag TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (entry_id, tag)
+    );")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_entry_tags_entry ON entry_tags(entry_id);
+         CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag);",
+    )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -865,6 +1564,10 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         CREATE INDEX IF NOT EXISTS idx_entries_created ON entries(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_entries_type ON entries(type);",
     )?;
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS entries_delete_upload AFTER DELETE ON entries
+        BEGIN DELETE FROM upload_outbox WHERE entry_id = OLD.id; END;")?;
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS entries_delete_tags AFTER DELETE ON entries
+        BEGIN DELETE FROM entry_tags WHERE entry_id = OLD.id; END;")?;
     ensure_column(conn, "content_hash", "TEXT")?;
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_entries_hash ON entries(content_hash);")?;
     ensure_column(conn, "source_app_name", "TEXT")?;
@@ -1150,96 +1853,20 @@ fn resolve_content_hash(item: &HistoryItem) -> Option<String> {
     }
 }
 
-/// 超限清理:只淘汰最旧的未收藏条目并清理其图片文件。独立连接版本。
-fn trim_to_limit(conn: &Connection, limit: i64) -> Result<(), rusqlite::Error> {
-    let doomed: Vec<i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    if doomed.is_empty() {
-        return Ok(());
-    }
-    for id in &doomed {
-        delete_image_for(conn, *id)?;
-    }
-    conn.execute(
-        "DELETE FROM entries WHERE starred = 0 AND id IN \
-         (SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1)",
-        params![limit],
-    )?;
-    Ok(())
+struct TrimResult {
+    removed: usize,
+    image_paths: Vec<String>,
 }
 
-/// 事务内版本:使"插入 + 裁剪"对外原子。
-fn trim_to_limit_tx(tx: &rusqlite::Transaction, limit: i64) -> Result<(), rusqlite::Error> {
-    let doomed: Vec<i64> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |r| r.get(0))?;
+fn trim_to_limit_tx(tx: &rusqlite::Transaction, limit: i64) -> Result<TrimResult, rusqlite::Error> {
+    let oldest = "SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?1";
+    let image_paths = {
+        let mut stmt = tx.prepare(&format!("SELECT image_path FROM entries WHERE image_path IS NOT NULL AND id IN ({oldest})"))?;
+        let rows = stmt.query_map([limit], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    if doomed.is_empty() {
-        return Ok(());
-    }
-    for id in &doomed {
-        let path: Option<String> = tx
-            .query_row(
-                "SELECT image_path FROM entries WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-    tx.execute(
-        "DELETE FROM entries WHERE starred = 0 AND id IN \
-         (SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1)",
-        params![limit],
-    )?;
-    Ok(())
-}
-
-fn prune_limit_impl(conn: &Connection, max: i64) -> Result<usize, rusqlite::Error> {
-    let doomed: Vec<i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1",
-        )?;
-        let rows = stmt.query_map(params![max], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    if doomed.is_empty() {
-        return Ok(0);
-    }
-    for id in &doomed {
-        delete_image_for(conn, *id)?;
-    }
-    Ok(conn.execute(
-        "DELETE FROM entries WHERE starred = 0 AND id IN \
-         (SELECT id FROM entries WHERE starred = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?1)",
-        params![max],
-    )?)
-}
-
-fn delete_image_for(conn: &Connection, id: i64) -> Result<(), rusqlite::Error> {
-    let path: Option<String> = conn
-        .query_row(
-            "SELECT image_path FROM entries WHERE id = ?1",
-            params![id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    if let Some(p) = path {
-        let _ = std::fs::remove_file(p);
-    }
-    Ok(())
+    let removed = tx.execute(&format!("DELETE FROM entries WHERE id IN ({oldest})"), [limit])?;
+    Ok(TrimResult { removed, image_paths })
 }
 
 fn read_items(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<HistoryItem>, rusqlite::Error> {
@@ -1310,6 +1937,13 @@ mod tests {
             remark: None,
             oversized: false,
         }
+    }
+
+    fn temp_image(dir: &Path, name: &str, bytes: &[u8]) -> String {
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let path = dir.join("images").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
@@ -1462,6 +2096,143 @@ mod tests {
     }
 
     #[test]
+    fn touch_by_hash_merges_plain_and_rich_text_and_keeps_html() {
+        let dir = temp_dir("touch-rich-text");
+        let store = HistoryStore::open(&dir).unwrap();
+        let text = "same visible text";
+        let plain_hash = hash::hash_text(text, None);
+
+        let mut original = item(TYPE_TEXT, Some(text), "本机");
+        original.source_app_name = Some("本机".into());
+        let id = store.insert(&original).unwrap();
+        assert_eq!(
+            store.find_by_id(id).unwrap().unwrap().content_hash.as_deref(),
+            Some(plain_hash.as_str())
+        );
+
+        let html = "<b>same visible text</b>";
+        let mut rich = item(TYPE_TEXT, Some(text), "PC-B");
+        rich.html = Some(html.into());
+        rich.content_hash = Some(hash::hash_text(text, rich.html.as_deref()));
+        rich.source_app_name = Some("ChatGPT".into());
+        rich.created_at_ticks = original.created_at_ticks + 10;
+        assert!(store.touch_by_hash(&rich).unwrap());
+
+        let rows = store.query(None, None, false, false, 50, 0).unwrap();
+        assert_eq!(rows.len(), 1, "相同可见文本应合并为一条");
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].html.as_deref(), Some(html));
+        assert_eq!(rows[0].content_hash.as_deref(), Some(plain_hash.as_str()));
+        assert_eq!(rows[0].source_app_name.as_deref(), Some("ChatGPT"));
+        assert_eq!(rows[0].created_at_ticks, rich.created_at_ticks);
+
+        let mut plain = item(TYPE_TEXT, Some(text), "本机");
+        plain.content_hash = Some(plain_hash.clone());
+        plain.source_app_name = Some("本机".into());
+        plain.created_at_ticks = rich.created_at_ticks + 10;
+        assert!(store.touch_by_hash(&plain).unwrap());
+
+        let rows = store.query(None, None, false, false, 50, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].html.as_deref(), Some(html), "纯文本回写应保留已有 HTML");
+        assert_eq!(rows[0].source_app_name.as_deref(), Some("本机"));
+        assert_eq!(rows[0].created_at_ticks, plain.created_at_ticks);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn touch_by_hash_matches_legacy_html_hash_by_text_and_upgrades_it() {
+        let dir = temp_dir("touch-legacy-html");
+        let store = HistoryStore::open(&dir).unwrap();
+        let text = "legacy rich text";
+        let html = "<em>legacy rich text</em>";
+        let mut legacy_payload = String::from(text);
+        legacy_payload.push('\u{0001}');
+        legacy_payload.push_str(html);
+        let legacy_hash = hash::hash_bytes(legacy_payload.as_bytes());
+        let plain_hash = hash::hash_text(text, None);
+
+        let mut old = item(TYPE_TEXT, Some(text), "旧设备");
+        old.html = Some(html.into());
+        old.content_hash = Some(legacy_hash.clone());
+        old.source_app_name = Some("旧来源".into());
+        old.device_id = "old-device".into();
+        let id = store.insert(&old).unwrap();
+
+        let mut stale = item(TYPE_TEXT, Some(text), "迟到设备");
+        stale.content_hash = Some(plain_hash.clone());
+        stale.source_app_name = Some("迟到来源".into());
+        stale.created_at_ticks = old.created_at_ticks - 100;
+        assert!(store.touch_by_hash(&stale).unwrap());
+        let unchanged = store.find_by_id(id).unwrap().unwrap();
+        assert_eq!(unchanged.content_hash.as_deref(), Some(legacy_hash.as_str()));
+        assert_eq!(unchanged.source_app_name.as_deref(), Some("旧来源"));
+        assert_eq!(unchanged.created_at_ticks, old.created_at_ticks);
+
+        let mut incoming = item(TYPE_TEXT, Some(text), "新设备");
+        incoming.content_hash = Some(plain_hash.clone());
+        incoming.source_app_name = Some("ChatGPT".into());
+        incoming.source_app_path = Some("C:\\chatgpt.exe".into());
+        incoming.device_id = "new-device".into();
+        incoming.created_at_ticks = old.created_at_ticks + 100;
+        assert!(store.touch_by_hash(&incoming).unwrap());
+
+        let rows = store.query(None, None, false, false, 50, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.content_hash.as_deref(), Some(plain_hash.as_str()));
+        assert_eq!(row.html.as_deref(), Some(html), "旧富文本条目匹配后应保留 HTML");
+        assert_eq!(row.source_app_name.as_deref(), Some("ChatGPT"));
+        assert_eq!(row.source_app_path.as_deref(), Some("C:\\chatgpt.exe"));
+        assert_eq!(row.device_id, "new-device");
+        assert_eq!(row.created_at_ticks, incoming.created_at_ticks);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn touch_by_hash_text_fallback_skips_manual_and_transfer_entries() {
+        let dir = temp_dir("touch-legacy-exclusions");
+        let store = HistoryStore::open(&dir).unwrap();
+        let text = "chat only";
+        let html = "<i>chat only</i>";
+        let mut legacy_payload = String::from(text);
+        legacy_payload.push('\u{0001}');
+        legacy_payload.push_str(html);
+        let legacy_hash = hash::hash_bytes(legacy_payload.as_bytes());
+
+        let mut manual = item(TYPE_TEXT, Some(text), "手机");
+        manual.origin = ORIGIN_MANUAL;
+        manual.html = Some(html.into());
+        manual.content_hash = Some(legacy_hash.clone());
+        manual.source_app_name = Some("手动推送".into());
+        let manual_id = store.insert(&manual).unwrap();
+
+        let mut transfer = item(TYPE_TEXT, Some(text), "手机");
+        transfer.html = Some(html.into());
+        transfer.content_hash = Some(legacy_hash.clone());
+        transfer.source_app_name = Some("即时互传".into());
+        transfer.created_at_ticks = manual.created_at_ticks + 10;
+        let transfer_id = store.insert(&transfer).unwrap();
+
+        let mut incoming = item(TYPE_TEXT, Some(text), "本机");
+        incoming.content_hash = Some(hash::hash_text(text, None));
+        incoming.created_at_ticks = transfer.created_at_ticks + 10;
+        assert!(!store.touch_by_hash(&incoming).unwrap());
+
+        let manual_row = store.find_by_id(manual_id).unwrap().unwrap();
+        assert_eq!(manual_row.source_app_name.as_deref(), Some("手动推送"));
+        assert_eq!(manual_row.created_at_ticks, manual.created_at_ticks);
+        assert_eq!(manual_row.content_hash.as_deref(), Some(legacy_hash.as_str()));
+        let transfer_row = store.find_by_id(transfer_id).unwrap().unwrap();
+        assert_eq!(transfer_row.source_app_name.as_deref(), Some("即时互传"));
+        assert_eq!(transfer_row.created_at_ticks, transfer.created_at_ticks);
+        assert_eq!(transfer_row.content_hash.as_deref(), Some(legacy_hash.as_str()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn touch_by_hash_preserves_remote_sender() {
         let dir = temp_dir("touch-remote");
         let store = HistoryStore::open(&dir).unwrap();
@@ -1540,9 +2311,33 @@ mod tests {
         assert!(store.query(Some("jishiben"), None, false, false, 50, 0).unwrap().is_empty());
         assert_eq!(store.query(Some("liulanqi"), None, false, false, 50, 0).unwrap().len(), 1);
         assert_eq!(store.set_source_icon_for_path("C:\\notepad.exe", "late-old.png").unwrap(), 0);
-        assert_eq!(store.set_source_icon(id, "C:\\notepad.exe", "late-startup.png").unwrap(), 0);
         assert_eq!(store.set_source_icon_for_path("C:\\browser.exe", "new.png").unwrap(), 1);
         assert_eq!(store.find_by_id(id).unwrap().unwrap().source_app_icon.as_deref(), Some("new.png"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn source_icon_upgrade_updates_old_and_missing_icons_without_reordering() {
+        let dir = temp_dir("source-icon-upgrade");
+        let store = HistoryStore::open(&dir).unwrap();
+        let path = "C:\\browser.exe";
+        let mut old = item(TYPE_TEXT, Some("older"), "Desktop");
+        old.source_app_path = Some(path.into());
+        old.source_app_icon = Some("legacy.png".into());
+        let first = store.insert(&old).unwrap();
+        let mut recent = item(TYPE_TEXT, Some("recent"), "Desktop");
+        recent.source_app_path = Some(path.into());
+        recent.created_at_ticks = old.created_at_ticks + 100;
+        let last = store.insert(&recent).unwrap();
+
+        assert_eq!(store.source_icons_by_path().unwrap(), vec![(path.into(), None)]);
+        assert_eq!(store.set_source_icon_for_path(path, "v2.png").unwrap(), 2);
+        assert_eq!(store.set_source_icon_for_path(path, "v2.png").unwrap(), 0);
+        assert_eq!(store.source_icons_by_path().unwrap(), vec![(path.into(), Some("v2.png".into()))]);
+        let rows = store.query(None, None, false, false, 50, 0).unwrap();
+        assert_eq!((rows[0].id, rows[1].id), (last, first));
+        assert_eq!(rows[1].created_at_ticks, old.created_at_ticks);
+        drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1801,5 +2596,217 @@ mod tests {
         store.update_text(rows[0].id, "plain text").unwrap();
         assert_eq!(store.query(Some("example.com"), None, false, true, 10, 0).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tag_editor_lists_distinct_tags() {
+        let dir = temp_dir("known-tags");
+        let store = HistoryStore::open(&dir).unwrap();
+        let old_id = store.insert(&item(TYPE_TEXT, Some("a"), "PC")).unwrap();
+        let newer = store.insert(&item(TYPE_TEXT, Some("b"), "PC")).unwrap();
+        store.set_tags(old_id, &["work".into(), "chat".into()]).unwrap();
+        store.set_tags(newer, &["work".into()]).unwrap();
+        assert_eq!(store.known_tags().unwrap(), vec!["chat", "work"]);
+        store.set_tags(old_id, &[]).unwrap();
+        assert!(store.entry_tags(old_id).unwrap().is_empty());
+        store.set_tags(999_999, &["orphan".into()]).unwrap();
+        assert!(store.entry_tags(999_999).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_delete_undo_restores_metadata_tags_outbox_tombstones_and_images() {
+        let dir = temp_dir("batch-undo");
+        let store = HistoryStore::open(&dir).unwrap();
+        let now = now_ticks();
+        let shared_path = temp_image(&dir, "shared.png", b"shared-image");
+        let unique_path = temp_image(&dir, "unique.png", b"unique-image");
+
+        let mut first = item(TYPE_IMAGE, Some("shared"), "Phone");
+        first.image_path = Some(shared_path.clone());
+        first.origin = ORIGIN_LOCAL;
+        first.source_app_name = Some("即时互传".into());
+        first.server_id = Some(101);
+        first.created_at_ticks = now - 300;
+        let first_id = store.insert_local(&first).unwrap();
+
+        let mut second = item(TYPE_IMAGE, Some("shared"), "Phone");
+        second.image_path = Some(shared_path.clone());
+        second.created_at_ticks = now - 200;
+        let second_id = store.insert(&second).unwrap();
+
+        let mut third = item(TYPE_IMAGE, Some("unique"), "PC");
+        third.image_path = Some(unique_path.clone());
+        third.created_at_ticks = now - 100;
+        let third_id = store.insert_local(&third).unwrap();
+        store
+            .set_tags(first_id, &["alpha".into(), "beta".into()])
+            .unwrap();
+        store.set_tags(third_id, &["unique".into()]).unwrap();
+        assert!(Path::new(&unique_path).is_file());
+        assert_eq!(store.pending_uploads(100).unwrap().iter().filter(|(id, _)| *id == first_id).count(), 1);
+
+        let empty = store.delete_batch(&[]).unwrap();
+        assert!(empty.is_empty());
+
+        let token = store.delete_batch(&[first_id, third_id, first_id]).unwrap();
+        assert!(!token.is_empty());
+        assert!(store.find_by_id(first_id).unwrap().is_none());
+        assert!(store.find_by_id(third_id).unwrap().is_none());
+        assert!(store.find_by_id(second_id).unwrap().is_some());
+        assert!(Path::new(&shared_path).is_file(), "仍有条目引用共享图片");
+        assert!(Path::new(&unique_path).is_file(), "撤销期限内保留缓存");
+        assert!(store.entry_tags(first_id).unwrap().is_empty());
+        assert!(store.is_chat_deleted(101).unwrap());
+        {
+            let guard = store.inner.lock().unwrap();
+            let outbox_count: i64 = guard
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM upload_outbox WHERE entry_id = ?1",
+                    params![first_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(outbox_count, 0);
+        }
+
+        store.undo_delete(&token).unwrap();
+        assert!(store.find_by_id(first_id).unwrap().is_some());
+        assert!(store.find_by_id(third_id).unwrap().is_some());
+        assert_eq!(store.entry_tags(first_id).unwrap(), vec!["alpha", "beta"]);
+        assert_eq!(store.entry_tags(third_id).unwrap(), vec!["unique"]);
+        assert!(!store.is_chat_deleted(101).unwrap());
+        assert!(Path::new(&unique_path).is_file(), "撤销后恢复独占图片");
+        {
+            let guard = store.inner.lock().unwrap();
+            let outbox: (i64, i64) = guard
+                .conn
+                .query_row(
+                    "SELECT revision, available_at FROM upload_outbox WHERE entry_id = ?1",
+                    params![first_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(outbox, (1, 0));
+        }
+        assert!(matches!(
+            store.undo_delete(&token),
+            Err(HistoryUndoError::InvalidToken)
+        ));
+
+        let shared_token = store.delete_batch(&[first_id, second_id]).unwrap();
+        assert!(Path::new(&shared_path).is_file());
+        store.undo_delete(&shared_token).unwrap();
+        assert!(Path::new(&shared_path).is_file());
+        assert!(store.find_by_id(first_id).unwrap().is_some());
+        assert!(store.find_by_id(second_id).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_cleanup_respects_undo_batches_database_commits_and_cache_boundaries() {
+        let dir = temp_dir("cache-boundaries");
+        let store = HistoryStore::open(&dir).unwrap();
+        let shared = temp_image(&dir, "shared.png", b"shared");
+        let unrelated = temp_image(&dir, "personal.png", b"unrelated");
+        let outside = dir.join("original.png");
+        std::fs::write(&outside, b"original").unwrap();
+        let insert_image = |path: &str| {
+            let mut entry = item(TYPE_IMAGE, None, "PC");
+            entry.image_path = Some(path.to_owned());
+            store.insert(&entry).unwrap()
+        };
+        let first = insert_image(&shared);
+        let second = insert_image(&shared);
+        let first_token = store.delete_batch(&[first]).unwrap();
+        let second_token = store.delete_batch(&[second]).unwrap();
+        {
+            let mut guard = store.inner.lock().unwrap();
+            guard.undo_batches.get_mut(&first_token).unwrap().expires_at_millis = 0;
+            purge_expired_undo(&mut guard);
+        }
+        assert!(Path::new(&shared).is_file());
+        store.undo_delete(&second_token).unwrap();
+        let original_id = insert_image(outside.to_str().unwrap());
+        store.delete(original_id).unwrap();
+        assert!(outside.is_file());
+        {
+            let guard = store.inner.lock().unwrap();
+            guard.conn.execute_batch("CREATE TEMP TRIGGER prevent_delete BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        }
+        assert!(store.delete(second).is_err());
+        assert!(Path::new(&shared).is_file());
+        store.inner.lock().unwrap().conn.execute_batch("DROP TRIGGER prevent_delete").unwrap();
+        let token = store.delete_batch(&[second]).unwrap();
+        store.inner.lock().unwrap().undo_batches.get_mut(&token).unwrap().expires_at_millis = 0;
+        assert!(matches!(store.undo_delete(&token), Err(HistoryUndoError::Expired)));
+        assert!(!Path::new(&shared).exists());
+        assert!(Path::new(&unrelated).is_file());
+        assert!(outside.is_file());
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undo_rejects_expired_modified_and_cross_directory_tokens() {
+        let dir_a = temp_dir("undo-a");
+        let dir_b = temp_dir("undo-b");
+        let store = HistoryStore::open(&dir_a).unwrap();
+
+        let expired_id = store
+            .insert(&item(TYPE_TEXT, Some("expired token"), "PC"))
+            .unwrap();
+        let expired_token = store.delete_batch(&[expired_id]).unwrap();
+        {
+            let mut guard = store.inner.lock().unwrap();
+            guard
+                .undo_batches
+                .get_mut(&expired_token)
+                .unwrap()
+                .expires_at_millis = now_millis() - 1;
+        }
+        assert!(matches!(
+            store.undo_delete(&expired_token),
+            Err(HistoryUndoError::Expired)
+        ));
+
+        let mut synced = item(TYPE_TEXT, Some("synced row"), "手机");
+        synced.server_id = Some(202);
+        let synced_id = store.insert(&synced).unwrap();
+        let synced_token = store.delete_batch(&[synced_id]).unwrap();
+        let mut replacement = item(TYPE_TEXT, Some("remote replacement"), "手机");
+        replacement.server_id = Some(202);
+        store.insert(&replacement).unwrap();
+        assert!(matches!(
+            store.undo_delete(&synced_token),
+            Err(HistoryUndoError::Conflict(_))
+        ));
+
+        let image_path = temp_image(&dir_a, "conflict.png", b"old-bytes");
+        let mut image = item(TYPE_IMAGE, Some("conflict"), "PC");
+        image.image_path = Some(image_path.clone());
+        let image_id = store.insert(&image).unwrap();
+        let image_token = store.delete_batch(&[image_id]).unwrap();
+        std::fs::write(&image_path, b"new-bytes").unwrap();
+        assert!(matches!(
+            store.undo_delete(&image_token),
+            Err(HistoryUndoError::Conflict(_))
+        ));
+        assert_eq!(std::fs::read(&image_path).unwrap(), b"new-bytes");
+
+        let cross_id = store
+            .insert(&item(TYPE_TEXT, Some("cross directory"), "PC"))
+            .unwrap();
+        let cross_token = store.delete_batch(&[cross_id]).unwrap();
+        store.reopen(&dir_b).unwrap();
+        assert_eq!(store.count(), 0);
+        assert!(matches!(
+            store.undo_delete(&cross_token),
+            Err(HistoryUndoError::InvalidToken)
+        ));
+        assert_eq!(store.count(), 0);
+        std::fs::remove_dir_all(&dir_a).ok();
+        std::fs::remove_dir_all(&dir_b).ok();
     }
 }

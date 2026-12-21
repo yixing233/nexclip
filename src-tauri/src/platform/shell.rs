@@ -6,13 +6,12 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub fn open_url(text: &str) -> Result<(), String> {
-    let url = crate::smart::parse_web_link(text)
-        .ok_or_else(|| "链接格式无效".to_string())?;
+    let url = crate::smart::parse_web_link(text).ok_or_else(|| "链接格式无效".to_string())?;
     let address: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
 
     unsafe {
@@ -29,8 +28,8 @@ pub fn open_url(text: &str) -> Result<(), String> {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let result = ShellExecuteExW(&mut info)
-            .map_err(|error| format!("默认浏览器打开失败: {error}"));
+        let result =
+            ShellExecuteExW(&mut info).map_err(|error| format!("默认浏览器打开失败: {error}"));
         if initialized.is_ok() {
             CoUninitialize();
         }

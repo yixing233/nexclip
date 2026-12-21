@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, Semaphore};
+use std::collections::{HashMap, HashSet};
 
 use super::api;
 use super::push::{self, PushCommand, PushEvent, PushState};
@@ -29,11 +30,15 @@ const UPLOAD_RETRY_MS: [u64; 3] = [1000, 4000, 16000];
 #[derive(Debug)]
 pub enum EngineMsg {
     /// 本地新捕获条目待上传(文件条目在入队前已被过滤)
-    LocalUpload { id: i64 },
+    LocalUpload,
     /// 远端推送:剪贴板条目
     RemoteEntry(serde_json::Value),
     /// 远端推送:文件互传
     RemoteFile(serde_json::Value),
+    /// 远端推送:P2P 文件 offer(接收端登记后等待直传)
+    FileTransferOffer(serde_json::Value),
+    /// 远端推送:目标设备接受或拒绝了文件 offer
+    FileTransferResponded(serde_json::Value),
     /// 远端推送:文件删除
     RemoteFileDeleted(String),
     /// 远端推送:设备列表变化
@@ -50,12 +55,209 @@ static HISTORY_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 本进程是否已做过一次「互传发送方对账」(启动后仅首次连接执行)。
 static IDENTITY_RECONCILED: AtomicBool = AtomicBool::new(false);
 
-/// 本地捕获后调用(文件条目跳过)。
-pub fn submit_upload(id: i64) {
-    if let Some(tx) = ENGINE_TX.get() {
-        let _ = tx.try_send(EngineMsg::LocalUpload { id });
+/// 发送端等待目标设备响应的 offer。按 fileId 建立索引，避免服务端响应太快时
+/// 在拿到 offerId 前错过事件。
+static OFFER_WAITERS: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<api::FileOfferSignal>>>> = OnceLock::new();
+/// 接收端待用户确认的 offer。只保存短期元数据，接受后才登记本地接收端。
+static PENDING_FILE_OFFERS: OnceLock<Mutex<HashMap<String, api::FileOffer>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct TransferCancelInfo {
+    pub offer_id: String,
+    pub target_device_id: Option<String>,
+}
+
+struct TransferControlInner {
+    cancelled: AtomicBool,
+    notify: Notify,
+    offer: Mutex<Option<TransferCancelInfo>>,
+}
+
+#[derive(Clone)]
+pub struct TransferControl(Arc<TransferControlInner>);
+
+impl TransferControl {
+    fn new() -> Self {
+        Self(Arc::new(TransferControlInner {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+            offer: Mutex::new(None),
+        }))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.0.notify.notified().await;
+    }
+
+    fn cancel(&self) -> Option<TransferCancelInfo> {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+        self.0.offer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    fn set_offer(&self, info: TransferCancelInfo) {
+        *self.0.offer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info);
     }
 }
+
+static ACTIVE_TRANSFERS: OnceLock<Mutex<HashMap<String, TransferControl>>> = OnceLock::new();
+
+fn active_transfers() -> &'static Mutex<HashMap<String, TransferControl>> {
+    ACTIVE_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn begin_transfer(transfer_id: &str) -> TransferControl {
+    let control = TransferControl::new();
+    active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(transfer_id.to_string(), control.clone());
+    control
+}
+
+pub fn set_transfer_offer(transfer_id: &str, offer_id: &str, target_device_id: Option<&str>) {
+    if let Some(control) = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(transfer_id)
+        .cloned()
+    {
+        control.set_offer(TransferCancelInfo {
+            offer_id: offer_id.to_string(),
+            target_device_id: target_device_id.map(str::to_string),
+        });
+    }
+}
+
+pub fn cancel_transfer(transfer_id: &str) -> Option<TransferCancelInfo> {
+    active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(transfer_id)
+        .cloned()
+        .and_then(|control| control.cancel())
+}
+
+pub fn cancel_offer(offer_id: &str) -> bool {
+    let controls: Vec<TransferControl> = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .filter(|control| {
+            control
+                .0
+                .offer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|info| info.offer_id.eq_ignore_ascii_case(offer_id))
+        })
+        .cloned()
+        .collect();
+    if controls.is_empty() {
+        return false;
+    }
+    for control in controls {
+        let _ = control.cancel();
+    }
+    true
+}
+
+pub fn transfer_control(transfer_id: &str) -> Option<TransferControl> {
+    active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(transfer_id)
+        .cloned()
+}
+
+pub fn end_transfer(transfer_id: &str) {
+    active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(transfer_id);
+}
+
+fn offer_waiters() -> &'static Mutex<HashMap<String, mpsc::UnboundedSender<api::FileOfferSignal>>> {
+    OFFER_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_file_offers_store() -> &'static Mutex<HashMap<String, api::FileOffer>> {
+    PENDING_FILE_OFFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 注册发送端等待通道，必须在创建服务端 offer 前调用。
+pub fn register_file_offer_waiter(file_id: &str) -> mpsc::UnboundedReceiver<api::FileOfferSignal> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    offer_waiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(file_id.to_ascii_lowercase(), tx);
+    rx
+}
+
+pub fn unregister_file_offer_waiter(file_id: &str) {
+    offer_waiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&file_id.to_ascii_lowercase());
+}
+
+fn notify_file_offer_response(signal: api::FileOfferSignal) {
+    let key = signal.file_id.to_ascii_lowercase();
+    let mut guard = offer_waiters().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sender) = guard.get(&key) {
+        if sender.send(signal).is_err() {
+            guard.remove(&key);
+        }
+    }
+}
+
+pub fn pending_file_offers() -> Vec<api::FileOffer> {
+    let mut offers = pending_file_offers_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = chrono::Utc::now();
+    offers.retain(|_, offer| {
+        offer
+            .expires_at
+            .as_deref()
+            .and_then(|expires| chrono::DateTime::parse_from_rfc3339(expires).ok())
+            .is_none_or(|expires| expires.with_timezone(&chrono::Utc) > now)
+    });
+    offers.values().cloned().collect()
+}
+
+fn store_pending_file_offer(offer: api::FileOffer) {
+    pending_file_offers_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(offer.offer_id.clone(), offer);
+}
+
+pub fn remove_pending_file_offer(offer_id: &str) {
+    pending_file_offers_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(offer_id);
+}
+
+/// 本地捕获后调用(文件条目跳过)。
+pub fn submit_upload(_id: i64) {
+    if let Some(tx) = ENGINE_TX.get() {
+        let _ = tx.try_send(EngineMsg::LocalUpload);
+    }
+    UPLOAD_WAKE.notify_one();
+}
+
+static UPLOAD_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// 设置变化后调用(重评估连接:配对状态/服务器地址/令牌)。
 pub fn notify_settings_changed() {
@@ -66,8 +268,12 @@ pub fn notify_settings_changed() {
 
 /// 启动引擎(设置/监听就绪后调用一次)。
 pub fn start(app: AppHandle, state: Arc<Mutex<AppState>>) {
+    super::local_transfer::ensure_started(app.clone(), Arc::clone(&state));
     let (tx, rx) = mpsc::channel(128);
     let _ = ENGINE_TX.set(tx.clone());
+    let upload_app = app.clone();
+    let upload_state = state.clone();
+    tauri::async_runtime::spawn(async move { run_upload_queue(upload_app, upload_state).await; });
 
     let handle = push::start();
     let push::PushHandle { commands: push_commands, events: push_events, states: push_states } = handle;
@@ -94,6 +300,8 @@ async fn run_engine(
                 let msg = match ev {
                     PushEvent::EntryReceived(v) => EngineMsg::RemoteEntry(v),
                     PushEvent::FileTransferred(v) => EngineMsg::RemoteFile(v),
+                    PushEvent::FileTransferOffer(v) => EngineMsg::FileTransferOffer(v),
+                    PushEvent::FileTransferResponded(v) => EngineMsg::FileTransferResponded(v),
                     PushEvent::FileDeleted(id) => EngineMsg::RemoteFileDeleted(id),
                     PushEvent::DevicesChanged => EngineMsg::DevicesChanged,
                 };
@@ -114,7 +322,6 @@ async fn run_engine(
             }
         });
     }
-    let semaphore = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
     let mut status = String::from("not_configured");
     // 断线通知去抖:只在状态翻转时发一次
     let mut was_disconnected = false;
@@ -158,6 +365,7 @@ async fn run_engine(
                             platform,
                             version,
                             token,
+                            transfer_port: super::local_transfer::local_port().unwrap_or(0),
                         }))
                         .await;
                     // REST 拉设备真值(不依赖 WS;清掉本地缓存里的僵尸设备)
@@ -171,14 +379,7 @@ async fn run_engine(
                     let _ = push_commands.send(PushCommand::Stop).await;
                 }
             }
-            EngineMsg::LocalUpload { id } => {
-                let upload_state = Arc::clone(&state);
-                let upload_app = app.clone();
-                let sem = Arc::clone(&semaphore);
-                tokio::spawn(async move {
-                    upload_entry(upload_app, upload_state, sem, id).await;
-                });
-            }
+            EngineMsg::LocalUpload => { UPLOAD_WAKE.notify_one(); }
             EngineMsg::RemoteEntry(v) => {
                 if let Err(e) = handle_remote_entry(&app, &state, &v).await {
                     log::warn!("远端条目处理失败: {e}");
@@ -198,6 +399,37 @@ async fn run_engine(
                 let _ = state.lock().unwrap_or_else(|p| p.into_inner()).history.delete_transfer_file(&file_id);
                 let _ = app.emit("file-deleted", file_id);
             }
+            EngineMsg::FileTransferOffer(v) => {
+                let offer_value = v.get("offer").cloned().unwrap_or(v);
+                match serde_json::from_value::<api::FileOffer>(offer_value) {
+                    Ok(offer) => {
+                        let offer_id = offer.offer_id.clone();
+                        if offer_id.trim().is_empty() || offer.file_id.trim().is_empty() {
+                            log::warn!("忽略无效的 P2P 文件 offer: {offer_id}");
+                        } else {
+                            store_pending_file_offer(offer.clone());
+                            let value = serde_json::to_value(&offer).unwrap_or_default();
+                            let _ = app.emit("file-transfer-offer", value);
+                            log::info!("收到待确认 P2P 文件 offer: {offer_id}");
+                        }
+                    }
+                    Err(error) => log::warn!("P2P 文件 offer 解析失败: {error}"),
+                }
+            }
+            EngineMsg::FileTransferResponded(v) => {
+                match serde_json::from_value::<api::FileOfferSignal>(v) {
+                    Ok(signal) => {
+                        notify_file_offer_response(signal.clone());
+                        if signal.action.eq_ignore_ascii_case("cancelled") {
+                            let _ = cancel_offer(&signal.offer_id);
+                            remove_pending_file_offer(&signal.offer_id);
+                        }
+                        let value = serde_json::to_value(&signal).unwrap_or_default();
+                        let _ = app.emit("file-transfer-responded", value);
+                    }
+                    Err(error) => log::warn!("文件 offer 响应解析失败: {error}"),
+                }
+            }
             EngineMsg::DevicesChanged => {
                 refresh_devices(&app, &state).await;
             }
@@ -207,6 +439,8 @@ async fn run_engine(
                     *g.sync_status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
                 }
                 if st == super::push::PushState::Connected {
+                    let _ = state.lock().unwrap_or_else(|p| p.into_inner()).history.resume_uploads();
+                    UPLOAD_WAKE.notify_one();
                     refresh_devices(&app, &state).await;
                     // 推送可能漏帧(重连/短暂断线),用 REST 历史补齐本地缺失条目。
                     // 独立任务执行,避免阻塞引擎消息循。
@@ -240,7 +474,7 @@ async fn upload_entry(
     state: Arc<Mutex<AppState>>,
     sem: Arc<Semaphore>,
     id: i64,
-) {
+) -> bool {
     let _permit = sem.acquire().await;
     for (attempt, delay_ms) in UPLOAD_RETRY_MS.iter().enumerate() {
         if attempt > 0 {
@@ -248,25 +482,25 @@ async fn upload_entry(
         }
         let item = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            match guard.history.query(None, None, false, false, 500, 0) {
-                Ok(rows) => match rows.into_iter().find(|r| r.id == id) {
+            match guard.history.find_by_id(id) {
+                Ok(row) => match row {
                     Some(i) => i,
-                    None => return, // 已被删除(清理/裁剪),放弃上传
+                    None => return true,
                 },
                 Err(e) => {
                     log::error!("上传前读取历史失败: {e}");
-                    return;
+                    return false;
                 }
             }
         };
         // 文件条目不经过服务端(铁律)
-        if item.is_file() {
-            return;
+        if item.is_file() || item.origin == ORIGIN_REMOTE {
+            return true;
         }
         // 超限图片(原始 >10MB)仅本地保存,不参与同步。
         if item.oversized {
             log::info!("跳过超限图片同步(id={id})");
-            return;
+            return true;
         }
         let (server_url, token, device_id, device_name, platform, version, rich_text) = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -279,7 +513,7 @@ async fn upload_entry(
             )
         };
         if token.trim().is_empty() || !server_url.trim().starts_with("http") {
-            return; // 未配置,静默放弃(重连时不会补传,与旧版一致)
+            return false;
         }
 
         let result = match item.entry_type.as_str() {
@@ -293,17 +527,17 @@ async fn upload_entry(
                 .await
             }
             "Image" => {
-                let Some(path) = item.image_path.as_deref() else { return };
+                let Some(path) = item.image_path.as_deref() else { return true };
                 let png = match std::fs::read(path) {
                     Ok(b) => b,
                     Err(e) => {
                         log::warn!("图片缓存读取失败({path}): {e}");
-                        return;
+                        return true;
                     }
                 };
                 if png.len() > crate::capture::MAX_IMAGE_BYTES {
                     log::warn!("图片缓存超过 10MB,跳过同步(id={id})");
-                    return;
+                    return true;
                 }
                 api::upload_image(
                     &server_url, &token, png, &device_id, &device_name,
@@ -311,23 +545,65 @@ async fn upload_entry(
                 )
                 .await
             }
-            _ => return,
+            _ => return true,
         };
 
         match result {
             Ok(_) => {
                 log::info!("条目上传成功(id={id})");
-                return;
+                return true;
             }
             Err(e) => {
                 if e.is_credential_dead() {
                     // 凭证失效/被移除:停止重试并标离线(不清 token,由用户重新配对)
                     log::error!("上传失败(凭证失效): {e}");
                     let _ = app.emit("sync-state", "offline");
-                    return;
+                    return false;
                 }
                 log::warn!("上传失败(第 {} 次): {e}", attempt + 1);
             }
+        }
+    }
+    false
+}
+
+/// At most four live upload tasks; failures stay on disk, never in an expanding retry heap.
+async fn run_upload_queue(app: AppHandle, state: Arc<Mutex<AppState>>) {
+    let semaphore = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
+    let mut running = HashSet::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        let pending = {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.settings.is_paired && !guard.settings.auth_token.trim().is_empty() {
+                guard.history.pending_uploads((UPLOAD_CONCURRENCY * 2) as i64).unwrap_or_default()
+            } else { Vec::new() }
+        };
+        for (id, revision) in pending {
+            if running.len() >= UPLOAD_CONCURRENCY { break; }
+            if !running.insert(id) { continue; }
+            let upload_state = state.clone();
+            let upload_app = app.clone();
+            let sem = semaphore.clone();
+            jobs.spawn(async move {
+                let success = upload_entry(upload_app, upload_state.clone(), sem, id).await;
+                let guard = upload_state.lock().unwrap_or_else(|p| p.into_inner());
+                let result = if success { guard.history.complete_upload(id, revision) }
+                    else { guard.history.defer_upload(id, revision) };
+                if let Err(error) = result { log::warn!("Upload queue update failed: {error}"); }
+                id
+            });
+        }
+        tokio::select! {
+            result = jobs.join_next(), if !jobs.is_empty() => {
+                match result {
+                    Some(Ok(id)) => { running.remove(&id); }
+                    Some(Err(error)) => { log::error!("Upload task failed: {error}"); running.clear(); }
+                    None => {}
+                }
+            }
+            _ = UPLOAD_WAKE.notified() => { tokio::time::sleep(Duration::from_millis(150)).await; }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
 }
@@ -515,13 +791,7 @@ async fn store_remote_entry(
         inserted_new
     };
 
-    // 广播给弹窗列表(完整 DTO)
-    if let Some(updated) = {
-        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.history.find_by_hash(&hash).ok().flatten()
-    } {
-        let _ = app.emit("clipboard-changed", crate::commands::to_dto(updated));
-    }
+    let _ = app.emit("clipboard-changed", ());
 
     // 新内容通知(开关控制;自动粘贴的不再弹,避免噪声)
     if apply_side_effects && !touched && !(auto_paste) {
@@ -766,6 +1036,7 @@ pub async fn refresh_devices(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
                     json!({
                         "Id": d.id, "Name": d.name, "Platform": d.platform,
                         "Ip": d.ip, "Version": d.version, "Online": d.online,
+                        "TransferPort": d.transfer_port,
                         "LastSeenAt": d.last_seen_at, "IsCurrent": d.is_current,
                     })
                 })

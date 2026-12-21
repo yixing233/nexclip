@@ -1,20 +1,32 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
-import { Input, Segmented, Tooltip, Empty, Spin, Dropdown, Modal, Image as AntImage, message } from "antd";
-import type { MenuProps } from "antd";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
+import {
+  Button, Checkbox, Dropdown, Empty, Image as AntImage, Input, Modal, Segmented, Select, Spin, Tooltip, message,
+} from "antd";
+import type { InputRef, MenuProps, TooltipProps } from "antd";
 import { Icon } from "../icons";
+import { FileTypeIcon } from "../components/FileTypeIcon";
+import HistoryComparison from "../components/HistoryComparison";
+import { HistoryVirtualList, type HistoryVirtualListHandle } from "../components/HistoryVirtualList";
 import type { IconName } from "../icons";
 import {
-  historyQuery, historyDelete, historyToggleStar, imageSrc,
-  copyItem, pasteItem, setPinned, historyUpdateText, historyUpdateRemark,
+  copyItem, historyDeleteBatch, historyDetail, historyDragOut, historyEntryTags,
+  historyKnownTags, historyOcr, historyQuery, historySetTags, historyThumbnail,
+  historyToggleStar, historyUndoDelete, historyUpdateRemark, historyUpdateText,
+  imageSrc, pasteItem, pinHistoryItem, setPinned,
   type HistoryItem,
 } from "../ipc/history";
 import TransferChat from "./TransferChat";
 import { smartDetect, smartExec, type SmartAction } from "../ipc/chat";
 import { settingsGet } from "../ipc/settings";
+import { DEFAULT_QUICK_ACTIONS, QUICK_ACTIONS, type QuickActionId } from "../utils/entryQuickActions";
 import { subscribeAsync, subscribeEvent } from "../ipc/events";
-import { captureBookmark, restoreBookmark, type ScrollBookmark } from "../utils/historyView";
+import {
+  captureBookmark, detectCodeLanguage, measureText, restoreBookmark, tokenizeCode,
+  type CodeTokenKind, type ScrollBookmark,
+} from "../utils/historyView";
 import { useTextOverflow } from "../utils/useTextOverflow";
+import { defaultView, mainUiReady, saveMainView, type MainViewState } from "../ipc/lifecycle";
 
 // 分类与旧版 SelectorBar 一致
 const CATEGORIES = [
@@ -23,8 +35,8 @@ const CATEGORIES = [
   { key: "Image", label: "图片" },
   { key: "File", label: "文件" },
   { key: "url", label: "链接" },
-  { key: "chat", label: "互传" },
   { key: "starred", label: "收藏" },
+  { key: "chat", label: "互传" },
 ] as const;
 
 type CategoryKey = (typeof CATEGORIES)[number]["key"];
@@ -41,7 +53,7 @@ const CATEGORY_ICONS: Record<CategoryKey, ReactNode> = {
 };
 
 /// 图标模式的容器宽度阈值:低于此值放不下 7 个文字标签
-const SEG_ICON_MODE_WIDTH = 360;
+const SEG_ICON_MODE_WIDTH = 290;
 
 /// 分页参数:每批条数;查询多取 1 条用于判断是否还有下一页
 const PAGE_SIZE = 50;
@@ -49,31 +61,182 @@ const PAGE_SIZE = 50;
 const LOAD_MORE_THRESHOLD = 300;
 /// 回到顶部按钮的"已下滚"判定阈值
 const BACK_TOP_THRESHOLD = 300;
+function normalizeTagList(tags: string[]): string[] {
+  return [...new Set(tags.map((tag) => tag.trim()).filter(Boolean))];
+}
 
-export default function ClipboardPopup() {
+function smartActionLabel(spec: SmartAction["primary"], fallback: string, secondary = false): string {
+  switch (spec.kind) {
+    case "open_url":
+      return secondary ? "打开链接" : "在浏览器中打开";
+    case "open_netdisk":
+      return "打开网盘";
+    case "open_path":
+    case "locate_path":
+      return "打开所在位置";
+    case "open_file":
+      return "打开文件";
+    case "open_terminal":
+      return "在终端中打开";
+    case "copy_text":
+      return `${secondary ? "复制" : ""}${spec.arg.slice(0, secondary ? 16 : 20)}`;
+    default:
+      return secondary ? "打开链接" : fallback;
+  }
+}
+
+interface TagEditorState {
+  item: HistoryItem;
+  tags: string[];
+  loading: boolean;
+  saving: boolean;
+  error: string | null;
+}
+
+interface OcrState {
+  item: HistoryItem;
+  loading: boolean;
+  text: string;
+  error: string | null;
+}
+
+export default function ClipboardPopup({ initialView = defaultView, initialPinned = false }: {
+  initialView?: MainViewState; initialPinned?: boolean;
+}) {
   const [items, setItems] = useState<HistoryItem[]>([]);
   const [loading, setLoading] = useState(true);      // 首屏/切换分类
   const [loadingMore, setLoadingMore] = useState(false); // 追加分页
   const [hasMore, setHasMore] = useState(false);
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState<CategoryKey>("all");
-  const [pinned, setPinnedState] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [loadMoreRevision, setLoadMoreRevision] = useState(0);
+  const [loadMoreRevisionKey, setLoadMoreRevisionKey] = useState("");
+  const [queryError, setQueryError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [search, setSearch] = useState(initialView.search);
+  const [category, setCategory] = useState<CategoryKey>(initialView.category as CategoryKey);
+  const [pinned, setPinnedState] = useState(initialPinned);
   const pinnedRef = useRef(false);
   pinnedRef.current = pinned;
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(initialView.selectedId);
   const [showBackTop, setShowBackTop] = useState(false);
   const [rememberScroll, setRememberScroll] = useState(false);
-  const scrollMemo = useRef<Record<string, ScrollBookmark>>({});
+  const [quickActions, setQuickActions] = useState<QuickActionId[]>(DEFAULT_QUICK_ACTIONS);
+  const [knownTags, setKnownTags] = useState<string[]>([]);
+  const [batchMode, setBatchMode] = useState(false);
+  const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<number>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState<"merge" | "compare" | "delete" | null>(null);
+  const [undoDelete, setUndoDelete] = useState<{ token: string; ids: number[] } | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [entryTagsById, setEntryTagsById] = useState<Record<number, string[]>>({});
+  const entryTagsRef = useRef<Record<number, string[]>>({});
+  entryTagsRef.current = entryTagsById;
+  const tagRequests = useRef(new Map<number, Promise<string[]>>());
+  const tagEpoch = useRef(0);
+  const [tagRevision, setTagRevision] = useState(0);
+  const [tagEditor, setTagEditor] = useState<TagEditorState | null>(null);
+  const [ocrState, setOcrState] = useState<OcrState | null>(null);
+  const ocrRequest = useRef(0);
+  const [ocrCopying, setOcrCopying] = useState(false);
+  const [compareTexts, setCompareTexts] = useState<[string, string] | null>(null);
+  const scrollMemo = useRef<Record<string, ScrollBookmark>>({
+    [`${initialView.category}|${initialView.search}`]: initialView.scroll,
+  });
   const queryKey = `${category}|${search}`;
   const queryKeyRef = useRef(queryKey);
   queryKeyRef.current = queryKey;
   const requestVersion = useRef(0);
   const loadedCount = useRef(0);
+  const loadMoreAtBottomRef = useRef<() => void>(() => {});
+  const handledLoadMoreRevision = useRef(0);
   const restoringScroll = useRef(false);
   const pendingRestore = useRef<{ key: string; version: number; bookmark: ScrollBookmark } | null>(null);
   const [segWidth, setSegWidth] = useState(0);
   const segRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<InputRef>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const virtualRef = useRef<HistoryVirtualListHandle>(null);
+  const scrollBookmarkTimer = useRef<number | null>(null);
+  const saveCurrentScrollBookmark = useCallback(() => {
+    if (scrollBookmarkTimer.current != null) {
+      window.clearTimeout(scrollBookmarkTimer.current);
+      scrollBookmarkTimer.current = null;
+    }
+    if (!rememberScroll || category === "chat") return;
+    const key = queryKeyRef.current;
+    const bookmark = captureBookmark(listRef.current, loadedCount.current);
+    scrollMemo.current[key] = bookmark;
+    viewRef.current.scroll = bookmark;
+  }, [rememberScroll, category]);
+  const detailCache = useRef(new Map<number, HistoryItem>());
+  const detailRequests = useRef(new Map<number, Promise<HistoryItem>>());
+  const detailEpoch = useRef(0);
+  const [detailRevision, setDetailRevision] = useState(0);
+  const storageKeyRef = useRef<string | null>(null);
+  const viewRef = useRef(initialView);
+  viewRef.current = { search, category, selectedId, scroll: scrollMemo.current[queryKey] ?? { top: 0, count: PAGE_SIZE } };
+  useEffect(() => { saveMainView(viewRef.current); }, [search, category, selectedId]);
+  useEffect(() => () => {
+    if (scrollBookmarkTimer.current != null) window.clearTimeout(scrollBookmarkTimer.current);
+    saveMainView(viewRef.current);
+  }, []);
+  useEffect(() => { if (!loading || category === "chat") mainUiReady(); }, [loading, category]);
+
+  const invalidateDetails = useCallback(() => {
+    detailEpoch.current += 1;
+    detailCache.current.clear();
+    detailRequests.current.clear();
+    setDetailRevision((value) => value + 1);
+  }, []);
+
+  const invalidateTags = useCallback(() => {
+    tagEpoch.current += 1;
+    entryTagsRef.current = {};
+    tagRequests.current.clear();
+    setEntryTagsById({});
+    setTagRevision((value) => value + 1);
+  }, []);
+
+  const loadDetail = useCallback((id: number) => {
+    const cached = detailCache.current.get(id);
+    if (cached) return Promise.resolve(cached);
+    const pending = detailRequests.current.get(id);
+    if (pending) return pending;
+    const epoch = detailEpoch.current;
+    let request: Promise<HistoryItem> | null = null;
+    request = historyDetail(id).then((row) => {
+      if (epoch === detailEpoch.current) detailCache.current.set(id, row);
+      if (request && detailRequests.current.get(id) === request) detailRequests.current.delete(id);
+      return row;
+    }, (error) => {
+      if (request && detailRequests.current.get(id) === request) detailRequests.current.delete(id);
+      throw error;
+    });
+    detailRequests.current.set(id, request);
+    return request;
+  }, []);
+
+  const loadEntryTags = useCallback((id: number, force = false) => {
+    if (!force && Object.prototype.hasOwnProperty.call(entryTagsRef.current, id)) {
+      return Promise.resolve(entryTagsRef.current[id] ?? []);
+    }
+    const pending = tagRequests.current.get(id);
+    if (pending) return pending;
+    const epoch = tagEpoch.current;
+    let request: Promise<string[]> | null = null;
+    request = historyEntryTags(id).then((tags) => {
+      const normalized = normalizeTagList(tags);
+      if (epoch !== tagEpoch.current) return [];
+      entryTagsRef.current = { ...entryTagsRef.current, [id]: normalized };
+      setEntryTagsById((current) => ({ ...current, [id]: normalized }));
+      if (request && tagRequests.current.get(id) === request) tagRequests.current.delete(id);
+      return normalized;
+    }, (error) => {
+      if (request && tagRequests.current.get(id) === request) tagRequests.current.delete(id);
+      throw error;
+    });
+    tagRequests.current.set(id, request);
+    return request;
+  }, []);
 
   // 测量分类栏宽度 → 窄宽度切换图标模式
   useEffect(() => {
@@ -87,27 +250,47 @@ export default function ClipboardPopup() {
     return () => ro.disconnect();
   }, []);
 
-  // 读取"记住滚动位置"开关,并在设置变更时同步
+  // 只应用最近一次读取的列表设置。
   useEffect(() => {
-    let disposed = false;
+    let version = 0;
     const load = () => {
+      const request = ++version;
       void settingsGet()
-        .then((s) => { if (!disposed) setRememberScroll(s.rememberScrollPosition); })
+        .then((s) => {
+          if (request !== version) return;
+          setRememberScroll(s.rememberScrollPosition);
+          setQuickActions(s.entryQuickActions);
+          const storageKey = `${s.resolvedStorageDir || ""}|${s.storageDir || ""}`;
+          const previousStorageKey = storageKeyRef.current;
+          storageKeyRef.current = storageKey;
+          if (previousStorageKey != null && previousStorageKey !== storageKey) {
+            invalidateDetails();
+            invalidateTags();
+            setKnownTags([]);
+            setTagEditor(null);
+            setRetryNonce((value) => value + 1);
+          }
+        })
         .catch(() => {});
     };
     load();
     const stop = subscribeEvent("settings-changed", load);
-    return () => { disposed = true; stop(); };
-  }, []);
+    return () => { version++; stop(); };
+  }, [invalidateDetails, invalidateTags]);
 
   const lastScrollTop = useRef(0);
   const fetchingMore = useRef(false);
 
   /// 分页查询:多取 1 条判断 hasMore,真实展示条数 = limit
   const fetchPage = useCallback(
-    async (offset: number, append: boolean, limit = PAGE_SIZE, bookmark?: ScrollBookmark) => {
-      const key = `${category}|${search}`;
-      const version = append ? requestVersion.current : ++requestVersion.current;
+    async (
+      offset: number,
+      append: boolean,
+      limit = PAGE_SIZE,
+      bookmark?: ScrollBookmark,
+      version = requestVersion.current,
+    ) => {
+      const key = queryKey;
       if (category === "chat") return false;
       const rows = await historyQuery({
         search: search || null,
@@ -119,6 +302,7 @@ export default function ClipboardPopup() {
         urlOnly: category === "url",
         limit: limit + 1,
         offset,
+        summaries: true,
       });
       if (queryKeyRef.current !== key || requestVersion.current !== version) return false;
       setHasMore(rows.length > limit);
@@ -127,9 +311,10 @@ export default function ClipboardPopup() {
       if (!append) pendingRestore.current = { key, version, bookmark: bookmark ?? { top: 0, count: limit } };
       setItems((prev) => append
         ? [...prev, ...page.filter((item) => !prev.some((old) => old.id === item.id))] : page);
+      setQueryError(null);
       return true;
     },
-    [search, category],
+    [queryKey, search, category],
   );
 
   useLayoutEffect(() => {
@@ -137,19 +322,31 @@ export default function ClipboardPopup() {
     if (!pending || loading) return;
     pendingRestore.current = null;
     if (pending.key !== queryKeyRef.current || pending.version !== requestVersion.current) return;
-    restoreBookmark(listRef.current, pending.bookmark);
+    if (virtualRef.current) virtualRef.current.restoreBookmark(pending.bookmark);
+    else restoreBookmark(listRef.current, pending.bookmark);
     lastScrollTop.current = listRef.current?.scrollTop ?? 0;
-    restoringScroll.current = false;
+    const version = requestVersion.current;
+    window.setTimeout(() => {
+      if (version !== requestVersion.current) return;
+      restoringScroll.current = false;
+      lastScrollTop.current = listRef.current?.scrollTop ?? 0;
+      window.requestAnimationFrame(() => {
+        if (version === requestVersion.current) loadMoreAtBottomRef.current();
+      });
+    }, 0);
   }, [items, loading]);
 
   // 首屏 / 搜索 / 分类切换:重置分页并回到顶部
   useEffect(() => {
     let cancelled = false;
-    const key = `${category}|${search}`;
+    const key = queryKey;
     const saved = rememberScroll ? scrollMemo.current[key] : undefined;
-    ++requestVersion.current;
+    const version = ++requestVersion.current;
     fetchingMore.current = false;
     setLoadingMore(false);
+    setLoadMoreError(null);
+    setQueryError(null);
+    invalidateDetails();
     restoringScroll.current = true;
     setLoading(true);
     setShowBackTop(false);
@@ -157,14 +354,27 @@ export default function ClipboardPopup() {
     if (listRef.current && !rememberScroll) listRef.current.scrollTop = 0;
     const t = window.setTimeout(async () => {
       try {
-        const applied = await fetchPage(0, false, Math.max(PAGE_SIZE, saved?.count ?? 0), saved);
+        const applied = await fetchPage(
+          0,
+          false,
+          Math.max(PAGE_SIZE, saved?.count ?? 0),
+          saved,
+          version,
+        );
         if (!cancelled && applied) {
           setLoading(false);
         }
       } catch (e) {
-        if (!cancelled) { restoringScroll.current = false; console.error("历史查询失败", e); }
+        if (cancelled || version !== requestVersion.current) return;
+        console.error("历史查询失败", e);
+        restoringScroll.current = false;
+        pendingRestore.current = null;
+        loadedCount.current = 0;
+        setItems([]);
+        setHasMore(false);
+        setQueryError(errorText(e));
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && version === requestVersion.current) setLoading(false);
       }
     }, search ? 150 : 0);
     return () => {
@@ -172,23 +382,51 @@ export default function ClipboardPopup() {
       requestVersion.current++;
       window.clearTimeout(t);
     };
-  }, [search, category, fetchPage, rememberScroll]);
+  }, [queryKey, search, category, fetchPage, rememberScroll, retryNonce, invalidateDetails]);
 
   /// 滚动接近底部时追加下一页
   const loadMore = useCallback(() => {
     if (restoringScroll.current || loading || fetchingMore.current || !hasMore || loadingMore) return;
     const version = requestVersion.current;
+    const key = queryKey;
     fetchingMore.current = true;
+    setLoadMoreError(null);
     setLoadingMore(true);
-    void fetchPage(items.length, true)
-      .catch(() => {})
+    // 用已消费的数据库偏移量继续翻页。新增历史会改变结果集位置，
+    // items.length 会因跨页重复项去重而小于实际 offset，导致重复请求同一页。
+    void fetchPage(loadedCount.current, true, PAGE_SIZE, undefined, version)
+      .then((applied) => {
+        if (applied && queryKeyRef.current === key) {
+          setLoadMoreRevisionKey(key);
+          setLoadMoreRevision((revision) => revision + 1);
+        }
+      })
+      .catch((error) => {
+        if (requestVersion.current === version) setLoadMoreError(errorText(error));
+      })
       .finally(() => {
         if (requestVersion.current === version) {
           fetchingMore.current = false;
           setLoadingMore(false);
         }
       });
-  }, [fetchPage, hasMore, items.length, loadingMore, loading]);
+  }, [fetchPage, hasMore, loadingMore, loading, queryKey]);
+
+  const maybeLoadMoreAtBottom = useCallback(() => {
+    if (category === "chat" || restoringScroll.current || loading || loadingMore || !hasMore) return;
+    const element = listRef.current;
+    if (!element || element.scrollHeight - element.scrollTop - element.clientHeight >= LOAD_MORE_THRESHOLD) return;
+    loadMore();
+  }, [category, hasMore, listRef, loadMore, loading, loadingMore]);
+  loadMoreAtBottomRef.current = maybeLoadMoreAtBottom;
+
+  // 一页结果若被去重或高度不足以离开底部，继续拉取下一页，直到填满视口。
+  useEffect(() => {
+    if (loadMoreRevision <= handledLoadMoreRevision.current || loading || loadingMore) return;
+    handledLoadMoreRevision.current = loadMoreRevision;
+    if (loadMoreRevisionKey !== queryKey || category === "chat" || !hasMore) return;
+    maybeLoadMoreAtBottom();
+  }, [loadMoreRevision, loadMoreRevisionKey, loading, loadingMore, hasMore, queryKey, category, maybeLoadMoreAtBottom]);
 
   /// 滚动处理:回到顶部按钮的出现/消失 + 追加加载
   const onScroll = useCallback(
@@ -203,15 +441,23 @@ export default function ClipboardPopup() {
       else if (!goingUp || st <= BACK_TOP_THRESHOLD) setShowBackTop(false);
 
       // 接近底部 → 追加
-      if (el.scrollHeight - st - el.clientHeight < LOAD_MORE_THRESHOLD) {
-        loadMore();
-      }
+      maybeLoadMoreAtBottom();
       if (rememberScroll) {
-        scrollMemo.current[`${category}|${search}`] = captureBookmark(el, loadedCount.current);
+        const topOnly = { top: st, count: loadedCount.current };
+        scrollMemo.current[queryKey] = topOnly;
+        viewRef.current.scroll = topOnly;
+        if (scrollBookmarkTimer.current != null) window.clearTimeout(scrollBookmarkTimer.current);
+        scrollBookmarkTimer.current = window.setTimeout(() => {
+          scrollBookmarkTimer.current = null;
+          if (queryKeyRef.current !== queryKey) return;
+          const bookmark = captureBookmark(listRef.current, loadedCount.current);
+          scrollMemo.current[queryKey] = bookmark;
+          viewRef.current.scroll = bookmark;
+        }, 120);
       }
       lastScrollTop.current = st;
     },
-    [loadMore, rememberScroll, category, search],
+    [maybeLoadMoreAtBottom, rememberScroll, category, queryKey],
   );
 
   const scrollToTop = useCallback(() => {
@@ -222,26 +468,78 @@ export default function ClipboardPopup() {
     try {
       await copyItem(item.id);
     } catch (e) {
-      console.error("复制失败", e);
+      void message.error({ key: "clipboard-write", content: `复制失败，${String(e)}` });
     }
   }, []);
 
   // 双击/Enter:粘贴回注到呼出前的目标应用(核心交互)
-  const paste = useCallback(async (item: HistoryItem) => {
+  const paste = useCallback(async (item: HistoryItem, plainText = false) => {
     try {
-      await pasteItem(item.id);
+      await pasteItem(item.id, plainText);
     } catch (e) {
-      console.error("粘贴失败", e);
+      void message.error({ key: "clipboard-write", content: `粘贴失败，${String(e)}` });
     }
   }, []);
 
-  // 键盘导航:↑↓ 移动选中,Enter 复制
+  // ↑↓ 移动选中，Enter 粘贴；输入框、弹层和任意按钮自行处理 Enter。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (category === "chat" || e.isComposing || (e.target instanceof HTMLElement
-        && !!e.target.closest("input,textarea,[contenteditable=true],.ant-modal,.ant-dropdown,.ant-image-preview,[role=dialog]"))
-        || document.querySelector(".ant-image-preview-wrap:not([aria-hidden=true])")) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const overlayOpen = !!target?.closest(".ant-modal,.ant-dropdown,.ant-image-preview,[role=dialog]")
+        || !!document.querySelector(
+          ".ant-image-preview-wrap:not([aria-hidden=true]),"
+          + ".ant-dropdown:not(.ant-dropdown-hidden),"
+          + ".ant-modal-root .ant-modal-wrap:not([style*='display: none'])",
+        );
+      if (overlayOpen) return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        e.stopPropagation();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+        return;
+      }
+
+      if (e.key === "Escape" && search) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        saveCurrentScrollBookmark();
+        setSearch("");
+        return;
+      }
+
+      if (category === "chat" || e.isComposing) return;
+      if (target?.closest("input,textarea,select,[contenteditable=true]")) return;
+
+      if (!e.repeat && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const digitMatch = /^Digit([1-9])$/.exec(e.code) ?? /^([1-9])$/.exec(e.key);
+        const index = digitMatch ? Number(digitMatch[1]) - 1 : -1;
+        const item = index >= 0 ? items[index] : undefined;
+        if (item) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedId(item.id);
+          void paste(item);
+          return;
+        }
+      }
+
+      if (!e.repeat && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey
+        && (e.code === "KeyV" || e.key.toLowerCase() === "v")) {
+        const item = items.find((entry) => entry.id === (selectedId ?? items[0]?.id));
+        if (item) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedId(item.id);
+          void paste(item, true);
+          return;
+        }
+      }
+
+      const actionFocused = target instanceof HTMLButtonElement && target.matches(".entry-quick-action");
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (actionFocused && target instanceof HTMLButtonElement) target.blur();
         e.preventDefault();
         setSelectedId((cur) => {
           const idx = items.findIndex((it) => it.id === cur);
@@ -251,22 +549,18 @@ export default function ClipboardPopup() {
               : Math.max(0, idx <= 0 ? 0 : idx - 1);
           return items[next]?.id ?? null;
         });
-      } else if (e.key === "Enter" && selectedId != null) {
+      } else if (e.key === "Enter" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey
+        && selectedId != null) {
+        if (target?.closest("button,a,[role=button],[role=menuitem],[role=tab],[role=radio],.ant-segmented-item")) {
+          return;
+        }
         const item = items.find((it) => it.id === selectedId);
         if (item) void paste(item);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [items, selectedId, paste, category]);
-
-  // 选中项滚动到可视区
-  useEffect(() => {
-    if (selectedId == null) return;
-    listRef.current
-      ?.querySelector(`[data-id="${selectedId}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [selectedId]);
+  }, [items, selectedId, paste, category, search, saveCurrentScrollBookmark]);
 
   const togglePin = useCallback(async () => {
     const next = !pinned;
@@ -308,28 +602,284 @@ export default function ClipboardPopup() {
   }, []);
 
   // Refresh the loaded range so search, pinyin and category filtering stay authoritative.
-  const refreshCurrent = useCallback(async (preserveScroll = rememberScroll) => {
-    if (category === "chat") return;
+  // 刷新当前结果时保持可视位置。rememberScroll 仅控制窗口重新打开时是否恢复。
+  const refreshCurrent = useCallback(async (preserveScroll = true) => {
+    if (category === "chat") return false;
+    const key = queryKey;
+    const version = ++requestVersion.current;
     const keep = preserveScroll ? captureBookmark(listRef.current, loadedCount.current) : undefined;
+    invalidateDetails();
+    invalidateTags();
     restoringScroll.current = true;
     fetchingMore.current = false;
     setLoadingMore(false);
     try {
-      await fetchPage(0, false, Math.max(PAGE_SIZE, loadedCount.current), keep);
+      const applied = await fetchPage(
+        0,
+        false,
+        Math.max(PAGE_SIZE, loadedCount.current),
+        keep,
+        version,
+      );
+      if (version !== requestVersion.current || queryKeyRef.current !== key) return false;
+      if (!applied) restoringScroll.current = false;
+      else setLoading(false);
+      return applied;
     } catch (error) {
+      if (version !== requestVersion.current || queryKeyRef.current !== key) throw error;
       restoringScroll.current = false;
+      pendingRestore.current = null;
+      loadedCount.current = 0;
+      setItems([]);
+      setHasMore(false);
+      setLoading(false);
+      setQueryError(errorText(error));
       throw error;
     }
-  }, [category, search, rememberScroll, fetchPage]);
+  }, [category, queryKey, fetchPage, invalidateDetails, invalidateTags]);
 
   useEffect(() => {
-    return subscribeEvent("clipboard-changed", () => { void refreshCurrent().catch(console.error); });
+    return subscribeEvent("clipboard-changed", () => {
+      void refreshCurrent().catch(console.error);
+    });
   }, [refreshCurrent]);
 
   // 窗口重新呼出时整体重查:补齐弹窗隐藏期间捕获的内容
   useEffect(() => {
-    return subscribeEvent("history-refresh", () => { void refreshCurrent().catch(console.error); });
+    return subscribeEvent("history-refresh", () => {
+      void refreshCurrent().catch(console.error);
+    });
   }, [refreshCurrent]);
+
+  const itemById = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
+  const selectedBulkItems = useMemo(
+    () => {
+      const selected: HistoryItem[] = [];
+      for (const id of bulkSelectedIds) {
+        const item = itemById.get(id);
+        if (item) selected.push(item);
+      }
+      return selected;
+    },
+    [bulkSelectedIds, itemById],
+  );
+  const selectedAllText = selectedBulkItems.length > 0
+    && selectedBulkItems.every((item) => item.entryType === "Text");
+  const allLoadedSelected = items.length > 0 && items.every((item) => bulkSelectedIds.has(item.id));
+
+  useEffect(() => {
+    setBulkSelectedIds(new Set());
+  }, [queryKey]);
+
+  useEffect(() => {
+    if (category === "chat") {
+      setBatchMode(false);
+      setBulkSelectedIds(new Set());
+    }
+  }, [category]);
+
+  useEffect(() => {
+    setBulkSelectedIds((current) => {
+      const available = new Set(items.map((item) => item.id));
+      const next = new Set([...current].filter((id) => available.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [items]);
+
+  useEffect(() => {
+    if (!undoDelete) return;
+    const timer = window.setTimeout(() => setUndoDelete(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [undoDelete]);
+
+  const toggleStar = useCallback(async (item: HistoryItem) => {
+    const starred = !item.starred;
+    setItems((prev) => category === "starred" && !starred
+      ? prev.filter((entry) => entry.id !== item.id)
+      : prev.map((entry) => entry.id === item.id ? { ...entry, starred } : entry));
+    if (category === "starred" && !starred) {
+      setSelectedId((current) => current === item.id ? null : current);
+      setBulkSelectedIds((current) => {
+        if (!current.has(item.id)) return current;
+        const next = new Set(current);
+        next.delete(item.id);
+        return next;
+      });
+    }
+    try {
+      await historyToggleStar(item.id, starred);
+    } catch (error) {
+      void message.error(`更新收藏失败，${String(error)}`);
+      void refreshCurrent(true).catch(console.error);
+    }
+  }, [category, refreshCurrent]);
+
+  const toggleBulkSelection = useCallback((id: number) => {
+    setBulkSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAll = useCallback(() => {
+    setBulkSelectedIds(allLoadedSelected ? new Set() : new Set(items.map((item) => item.id)));
+  }, [allLoadedSelected, items]);
+
+  const deleteItems = useCallback(async (ids: number[]) => {
+    const unique = [...new Set(ids)].filter((id) => items.some((item) => item.id === id));
+    if (unique.length === 0) return;
+    setBatchBusy("delete");
+    try {
+      const token = await historyDeleteBatch(unique);
+      const deleted = new Set(unique);
+      setItems((current) => current.filter((item) => !deleted.has(item.id)));
+      loadedCount.current = Math.max(0, loadedCount.current - unique.length);
+      setBulkSelectedIds((current) => {
+        const next = new Set([...current].filter((id) => !deleted.has(id)));
+        return next;
+      });
+      setSelectedId((current) => current != null && deleted.has(current) ? null : current);
+      unique.forEach((id) => {
+        detailCache.current.delete(id);
+        detailRequests.current.delete(id);
+      });
+      setUndoDelete({ token, ids: unique });
+    } catch (error) {
+      void message.error(`删除失败，${errorText(error)}`);
+    } finally {
+      setBatchBusy(null);
+    }
+  }, [items]);
+
+  const undoLastDelete = useCallback(async () => {
+    if (!undoDelete || undoBusy) return;
+    setUndoBusy(true);
+    try {
+      await historyUndoDelete(undoDelete.token);
+      setUndoDelete(null);
+      void refreshCurrent(true).catch(console.error);
+    } catch (error) {
+      void message.error(`撤销删除失败，${errorText(error)}`);
+    } finally {
+      setUndoBusy(false);
+    }
+  }, [undoDelete, undoBusy, refreshCurrent]);
+
+  const resolveFullItem = useCallback((item: HistoryItem) => {
+    return item.textTruncated ? loadDetail(item.id) : Promise.resolve(item);
+  }, [loadDetail]);
+
+  const mergeSelectedText = useCallback(async () => {
+    if (!selectedAllText || selectedBulkItems.length < 2 || batchBusy) return;
+    setBatchBusy("merge");
+    try {
+      const rows = await Promise.all(selectedBulkItems.map(resolveFullItem));
+      const merged = rows.map((row) => row.text ?? "").join("\n\n");
+      await smartExec({ kind: "copy_text", arg: merged });
+      void message.success(`已合并复制 ${rows.length} 条文本`);
+    } catch (error) {
+      void message.error(`合并复制失败，${errorText(error)}`);
+    } finally {
+      setBatchBusy(null);
+    }
+  }, [selectedAllText, selectedBulkItems, batchBusy, resolveFullItem]);
+
+  const compareSelectedText = useCallback(async () => {
+    if (!selectedAllText || selectedBulkItems.length !== 2 || batchBusy) return;
+    setBatchBusy("compare");
+    try {
+      const rows = await Promise.all(selectedBulkItems.map(resolveFullItem));
+      setCompareTexts([rows[0].text ?? "", rows[1].text ?? ""]);
+    } catch (error) {
+      void message.error(`加载比较文本失败，${errorText(error)}`);
+    } finally {
+      setBatchBusy(null);
+    }
+  }, [selectedAllText, selectedBulkItems, batchBusy, resolveFullItem]);
+
+  const openTagEditor = useCallback((item: HistoryItem) => {
+    const epoch = tagEpoch.current;
+    void historyKnownTags().then((tags) => {
+      if (epoch === tagEpoch.current) setKnownTags(tags);
+    }).catch(console.error);
+    const cached = entryTagsRef.current[item.id];
+    setTagEditor({
+      item,
+      tags: cached ?? [],
+      loading: cached == null,
+      saving: false,
+      error: null,
+    });
+    void loadEntryTags(item.id, true).then((tags) => {
+      setTagEditor((current) => current?.item.id === item.id
+        ? { ...current, tags, loading: false, error: null }
+        : current);
+    }).catch((error) => {
+      setTagEditor((current) => current?.item.id === item.id
+        ? { ...current, loading: false, error: errorText(error) }
+        : current);
+    });
+  }, [loadEntryTags]);
+
+  const saveTagEditor = useCallback(async () => {
+    if (!tagEditor || tagEditor.saving) return;
+    const tags = normalizeTagList(tagEditor.tags);
+    setTagEditor((current) => current ? { ...current, saving: true, error: null } : current);
+    try {
+      await historySetTags(tagEditor.item.id, tags);
+      entryTagsRef.current = { ...entryTagsRef.current, [tagEditor.item.id]: tags };
+      setEntryTagsById((current) => ({ ...current, [tagEditor.item.id]: tags }));
+      setTagEditor(null);
+    } catch (error) {
+      setTagEditor((current) => current
+        ? { ...current, saving: false, error: `保存标签失败：${errorText(error)}` }
+        : current);
+    }
+  }, [tagEditor]);
+
+  const runOcr = useCallback(async (item: HistoryItem) => {
+    const request = ++ocrRequest.current;
+    setOcrCopying(false);
+    setOcrState({ item, loading: true, text: "", error: null });
+    try {
+      const text = await historyOcr(item.id);
+      if (request !== ocrRequest.current) return;
+      setOcrState({ item, loading: false, text, error: null });
+    } catch (error) {
+      if (request !== ocrRequest.current) return;
+      setOcrState({ item, loading: false, text: "", error: errorText(error) });
+    }
+  }, []);
+
+  const closeOcr = useCallback(() => {
+    ocrRequest.current += 1;
+    setOcrCopying(false);
+    setOcrState(null);
+  }, []);
+
+  const copyOcrText = useCallback(async () => {
+    if (!ocrState?.text || ocrCopying) return;
+    setOcrCopying(true);
+    try {
+      await smartExec({ kind: "copy_text", arg: ocrState.text });
+      void message.success("已复制 OCR 文本");
+    } catch (error) {
+      void message.error(`复制 OCR 文本失败，${errorText(error)}`);
+    } finally {
+      setOcrCopying(false);
+    }
+  }, [ocrState, ocrCopying]);
+
+  const dragOut = useCallback(async (item: HistoryItem) => {
+    try {
+      await historyDragOut(item.id);
+    } catch (error) {
+      void message.error(`拖出失败，${errorText(error)}`);
+    }
+  }, []);
+
 
   const openSettings = useCallback(async () => {
     try {
@@ -370,9 +920,14 @@ export default function ClipboardPopup() {
           <Icon name="gripVertical" size={14} style={{ pointerEvents: "none" }} />
         </div>
         <Input
+          ref={searchRef}
           placeholder="搜索文本、拼音、来源应用…"
+          aria-label="搜索剪贴板历史"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            saveCurrentScrollBookmark();
+            setSearch(e.target.value);
+          }}
           allowClear
           style={{ flex: 1 }}
         />
@@ -389,11 +944,12 @@ export default function ClipboardPopup() {
       </div>
 
       {/* 分类:窄宽度自动收缩为纯图标(悬停显示文字) */}
-      <div ref={segRef} style={{ padding: "8px 12px 8px", flexShrink: 0 }}>
+      <div className="history-category-bar">
+        <div ref={segRef} className="history-category-tabs">
         <Segmented
           block
           size="small"
-          className={segWidth > 0 && segWidth < SEG_ICON_MODE_WIDTH ? "cat-seg-icons" : undefined}
+          className={`cat-seg${segWidth > 0 && segWidth < SEG_ICON_MODE_WIDTH ? " cat-seg-icons" : ""}`}
           options={CATEGORIES.map((c) =>
             segWidth > 0 && segWidth < SEG_ICON_MODE_WIDTH
               ? {
@@ -410,14 +966,63 @@ export default function ClipboardPopup() {
           )}
           value={category}
           onChange={(v) => {
-            if (rememberScroll && category !== "chat") {
-              scrollMemo.current[queryKey] = captureBookmark(listRef.current, loadedCount.current);
-            }
+            saveCurrentScrollBookmark();
             restoringScroll.current = true;
             setCategory(v as CategoryKey);
           }}
         />
+        </div>
+        <div className="history-category-actions">
+          {category !== "chat" && (
+            <button
+              type="button"
+              aria-label="批量"
+              title={batchMode ? "退出批量选择" : "批量选择"}
+              aria-pressed={batchMode}
+              onClick={() => {
+                setBatchMode((active) => !active);
+                setBulkSelectedIds(new Set());
+              }}
+              className="history-action-button"
+              data-active={batchMode}
+            >
+              <Icon name={batchMode ? "x" : "clipboardList"} size={15} />
+            </button>
+          )}
+        </div>
       </div>
+
+      {category !== "chat" && batchMode && (
+        <div className="history-batch-bar" role="group" aria-label="批量操作">
+          <Checkbox
+            aria-label={allLoadedSelected ? "取消全选" : "选择已加载"}
+            title={`仅选择当前已加载的 ${items.length} 条`}
+            checked={allLoadedSelected}
+            indeterminate={bulkSelectedIds.size > 0 && !allLoadedSelected}
+            disabled={!items.length || batchBusy != null}
+            onChange={toggleSelectAll}
+          >全选</Checkbox>
+          <span className="history-batch-status" role="status">
+            {bulkSelectedIds.size ? `已选 ${bulkSelectedIds.size} 项` : "勾选要操作的条目"}
+          </span>
+          {bulkSelectedIds.size > 0 && (
+            <div className="history-batch-actions">
+              <button type="button" disabled={!selectedAllText || selectedBulkItems.length < 2 || batchBusy != null}
+                title="按勾选顺序合并复制两项以上文本" onClick={() => void mergeSelectedText()}>
+                {batchBusy === "merge" ? "合并中…" : "合并复制"}
+              </button>
+              <button type="button" disabled={!selectedAllText || selectedBulkItems.length !== 2 || batchBusy != null}
+                title="选中两项文本后比较" onClick={() => void compareSelectedText()}>
+                {batchBusy === "compare" ? "比较中…" : "比较"}
+              </button>
+              <button type="button" className="history-batch-delete" aria-label="批量删除" title="删除选中条目"
+                disabled={batchBusy != null} onClick={() => void deleteItems([...bulkSelectedIds])}>
+                <Icon name={batchBusy === "delete" ? "spinner" : "trash"} size={15} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 列表:分页加载 + 滚动方向感知的回到顶部按钮 */}
       <div
@@ -464,6 +1069,20 @@ export default function ClipboardPopup() {
               />
             </div>
           ))
+        ) : queryError != null ? (
+          <div className="entry-error" role="alert">
+            <Icon name="info" size={22} />
+            <div className="entry-error-title">{search ? "搜索失败" : "历史加载失败"}</div>
+            <div className="entry-error-detail">{queryError}</div>
+            <button
+              type="button"
+              className="entry-error-retry"
+              onClick={() => setRetryNonce((value) => value + 1)}
+            >
+              <Icon name="refresh" size={13} />
+              重试
+            </button>
+          </div>
         ) : items.length === 0 ? (
           <Empty
             style={{ paddingTop: 80 }}
@@ -471,54 +1090,75 @@ export default function ClipboardPopup() {
             image={Empty.PRESENTED_IMAGE_SIMPLE}
           />
         ) : (
-          <>
-            {/* PreviewGroup:所有图片条目在预览模式下可左右切换、缩放/旋转。
-                不加自定义 imageRender —— antd 默认深色遮罩即可。 */}
-            <AntImage.PreviewGroup>
-            {items.map((item) => (
-              <EntryCard
-                key={item.id}
-                item={item}
-                selected={selectedId === item.id}
-                onSelect={() => setSelectedId(item.id)}
-                onCopy={() => void copy(item)}
-                onPaste={() => void paste(item)}
-                onUpdated={() => { void refreshCurrent(true).catch(console.error); }}
-                onToggleStar={() =>
-                  void historyToggleStar(item.id, !item.starred).then(() => {
-                    setItems((prev) =>
-                      prev.map((it) =>
-                        it.id === item.id ? { ...it, starred: !it.starred } : it,
-                      ),
-                    );
-                  })
-                }
-                onDelete={() =>
-                  void historyDelete(item.id).then(() =>
-                    setItems((prev) => prev.filter((it) => it.id !== item.id)),
-                  )
-                }
-              />
-            ))}
-            </AntImage.PreviewGroup>
-            {loadingMore && (
-              <div style={{ textAlign: "center", padding: "10px 0" }}>
-                <Spin size="small" />
-              </div>
-            )}
-            {!hasMore && items.length > PAGE_SIZE / 2 && (
-              <div
-                style={{
-                  textAlign: "center",
-                  padding: "8px 0 2px",
-                  fontSize: 11,
-                  color: "var(--ant-color-text-quaternary, #bbb)",
-                }}
-              >
-                已加载全部 {items.length} 条
-              </div>
-            )}
-          </>
+          /* PreviewGroup 通过 React context 覆盖当前挂载的图片条目，保留缩放和切图。 */
+          <AntImage.PreviewGroup>
+            <HistoryVirtualList
+              ref={virtualRef}
+              items={items}
+              selectedId={selectedId}
+              listRef={listRef}
+              onContentChange={maybeLoadMoreAtBottom}
+              renderItem={(item, index) => (
+                <EntryCard
+                  index={index}
+                  item={item}
+                  selected={batchMode ? bulkSelectedIds.has(item.id) : selectedId === item.id}
+                  batchMode={batchMode}
+                  checked={bulkSelectedIds.has(item.id)}
+                  onToggleCheck={() => toggleBulkSelection(item.id)}
+                  onSelect={() => setSelectedId(item.id)}
+                  onCopy={() => void copy(item)}
+                  onPaste={(plainText = false) => void paste(item, plainText)}
+                  onUpdated={() => { void refreshCurrent(true).catch(console.error); }}
+                  quickActions={quickActions}
+                  loadDetail={loadDetail}
+                  detailRevision={detailRevision}
+                  tags={entryTagsById[item.id] ?? []}
+                  tagRevision={tagRevision}
+                  loadEntryTags={loadEntryTags}
+                  onEditTags={() => openTagEditor(item)}
+                  onOcr={() => void runOcr(item)}
+                  onDragOut={() => void dragOut(item)}
+                  onToggleStar={() => void toggleStar(item)}
+                  onDelete={() => void deleteItems([item.id])}
+                />
+              )}
+              footer={(
+                <>
+                  {loadingMore && (
+                    <div style={{ textAlign: "center", padding: "10px 0" }}>
+                      <Spin size="small" />
+                    </div>
+                  )}
+                  {loadMoreError && !loadingMore && (
+                    <div style={{ textAlign: "center", padding: "8px 0" }}>
+                      <button
+                        type="button"
+                        className="entry-error-retry"
+                        title={loadMoreError}
+                        onClick={loadMore}
+                      >
+                        <Icon name="refresh" size={13} />
+                        加载失败，点击重试
+                      </button>
+                    </div>
+                  )}
+                  {!hasMore && items.length > PAGE_SIZE / 2 && (
+                    <div
+                      style={{
+                        textAlign: "center",
+                        padding: "8px 0 2px",
+                        fontSize: 11,
+                        color: "var(--ant-color-text-quaternary, #bbb)",
+                      }}
+                    >
+                      已加载全部 {items.length} 条
+                    </div>
+                  )}
+                </>
+              )}
+            />
+          </AntImage.PreviewGroup>
         )}
       </div>
 
@@ -531,6 +1171,170 @@ export default function ClipboardPopup() {
       >
         <Icon name="arrowUp" size={16} />
       </button>
+
+      {undoDelete && (
+        <div
+          className="entry-undo-toast"
+          role="status"
+          style={{
+            position: "absolute",
+            left: "50%",
+            bottom: 16,
+            transform: "translateX(-50%)",
+            zIndex: 20,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            maxWidth: "calc(100% - 32px)",
+            padding: "7px 10px",
+            border: "1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.2))",
+            borderRadius: 10,
+            background: "var(--ant-color-bg-elevated, #fff)",
+            boxShadow: "0 6px 20px rgba(0,0,0,0.18)",
+            color: "var(--ant-color-text, #333)",
+            fontSize: 12,
+          }}
+        >
+          <span>已删除 {undoDelete.ids.length} 条</span>
+          <button
+            type="button"
+            disabled={undoBusy}
+            onClick={() => void undoLastDelete()}
+            style={{
+              height: 24,
+              padding: "0 8px",
+              border: 0,
+              borderRadius: 6,
+              color: "var(--ant-color-primary, #2563eb)",
+              background: "var(--ant-color-primary-bg, rgba(37,99,235,0.08))",
+              cursor: undoBusy ? "default" : "pointer",
+            }}
+          >
+            {undoBusy ? "撤销中…" : "撤销"}
+          </button>
+          <button
+            type="button"
+            aria-label="关闭撤销提示"
+            onClick={() => setUndoDelete(null)}
+            style={{
+              display: "inline-flex",
+              width: 22,
+              height: 22,
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 0,
+              border: 0,
+              borderRadius: 5,
+              color: "var(--ant-color-text-tertiary, #999)",
+              background: "transparent",
+              cursor: "pointer",
+            }}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
+
+      <Modal
+        title="编辑收藏标签"
+        open={tagEditor != null}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={tagEditor?.saving ?? false}
+        okButtonProps={{ disabled: tagEditor?.loading ?? false }}
+        onOk={() => void saveTagEditor()}
+        onCancel={() => setTagEditor(null)}
+        width={420}
+      >
+        {tagEditor && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {tagEditor.loading ? (
+              <div style={{ display: "flex", justifyContent: "center", padding: "18px 0" }}>
+                <Spin size="small" />
+              </div>
+            ) : (
+              <Select
+                mode="tags"
+                aria-label="收藏标签"
+                value={tagEditor.tags}
+                placeholder="输入标签后回车，可用逗号分隔"
+                tokenSeparators={[",", "，"]}
+                options={normalizeTagList([...knownTags, ...tagEditor.tags])
+                  .map((tag) => ({ label: tag, value: tag }))}
+                onChange={(tags) => setTagEditor((current) => current
+                  ? { ...current, tags: normalizeTagList(tags), error: null }
+                  : current)}
+                style={{ width: "100%" }}
+              />
+            )}
+            {tagEditor.error && (
+              <div role="alert" style={{ color: "var(--ant-color-error-text, #cf1322)", fontSize: 12 }}>
+                {tagEditor.error}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        title="OCR 识别结果"
+        open={ocrState != null}
+        onCancel={closeOcr}
+        footer={ocrState ? [
+          <Button
+            key="copy"
+            disabled={ocrState.loading || !ocrState.text.trim()}
+            loading={ocrCopying}
+            onClick={() => void copyOcrText()}
+          >
+            复制文本
+          </Button>,
+          ...(ocrState.error ? [
+            <Button key="retry" onClick={() => void runOcr(ocrState.item)}>重试</Button>,
+          ] : []),
+          <Button key="close" onClick={closeOcr}>关闭</Button>,
+        ] : null}
+        width={520}
+      >
+        {ocrState && (
+          ocrState.loading ? (
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "28px 0" }}>
+              <Spin size="small" />
+              <span>正在识别图片文字…</span>
+            </div>
+          ) : ocrState.error ? (
+            <div role="alert" style={{ color: "var(--ant-color-error-text, #cf1322)", fontSize: 13 }}>
+              OCR 识别失败：{ocrState.error}
+            </div>
+          ) : (
+            <div
+              className="entry-ocr-result"
+              style={{
+                maxHeight: 360,
+                overflow: "auto",
+                padding: "8px 10px",
+                border: "1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.18))",
+                borderRadius: 8,
+                background: "var(--ant-color-fill-quaternary, rgba(128,128,128,0.04))",
+                fontSize: 13,
+                lineHeight: 1.65,
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                userSelect: "text",
+              }}
+            >
+              {ocrState.text.trim() ? ocrState.text : "未识别到文字"}
+            </div>
+          )
+        )}
+      </Modal>
+
+      {compareTexts && (
+        <HistoryComparison
+          texts={compareTexts}
+          onClose={() => setCompareTexts(null)}
+        />
+      )}
     </div>
   );
 }
@@ -580,16 +1384,31 @@ function ToolbarButton({
 }
 
 function EntryCard({
-  item, selected, onSelect, onCopy, onPaste, onToggleStar, onDelete, onUpdated,
+  index, item, selected, batchMode, checked, onToggleCheck, onSelect, onCopy, onPaste,
+  onToggleStar, onDelete, onUpdated, quickActions, loadDetail, detailRevision, tags,
+  tagRevision, loadEntryTags, onEditTags, onOcr, onDragOut,
 }: {
+  index: number;
   item: HistoryItem;
   selected: boolean;
+  batchMode: boolean;
+  checked: boolean;
+  onToggleCheck: () => void;
   onSelect: () => void;
   onCopy: () => void;
-  onPaste: () => void;
+  onPaste: (plainText?: boolean) => void;
   onToggleStar: () => void;
   onDelete: () => void;
   onUpdated: () => void;
+  quickActions: QuickActionId[];
+  loadDetail: (id: number) => Promise<HistoryItem>;
+  detailRevision: number;
+  tags: string[];
+  tagRevision: number;
+  loadEntryTags: (id: number) => Promise<string[]>;
+  onEditTags: () => void;
+  onOcr: () => void;
+  onDragOut: () => void;
 }) {
   const [hover, setHover] = useState(false);
   const [smart, setSmart] = useState<SmartAction | null>(null);
@@ -598,15 +1417,54 @@ function EntryCard({
   const [remarking, setRemarking] = useState(false);
   const [remarkText, setRemarkText] = useState(item.remark ?? "");
   const [savingRemark, setSavingRemark] = useState(false);
+  const [detail, setDetail] = useState<HistoryItem | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState(false);
+  useEffect(() => {
+    setDetail(null);
+    setDetailError(false);
+    setDetailLoading(false);
+  }, [item.id, item.text, item.textTruncated, detailRevision]);
+  useEffect(() => {
+    if (!hover || !item.textTruncated) {
+      if (!hover) setDetailLoading(false);
+      return;
+    }
+    if (detail) return;
+    let active = true;
+    setDetailLoading(true);
+    setDetailError(false);
+    void loadDetail(item.id)
+      .then((row) => { if (active) setDetail(row); })
+      .catch((error) => {
+        console.error("读取完整文本失败", error);
+        if (active) setDetailError(true);
+      })
+      .finally(() => { if (active) setDetailLoading(false); });
+    return () => { active = false; };
+  }, [hover, item.id, item.textTruncated, detail, loadDetail]);
+  useEffect(() => {
+    if (!item.starred) return;
+    void loadEntryTags(item.id).catch((error) => console.error("读取收藏标签失败", error));
+  }, [item.id, item.starred, loadEntryTags, tagRevision]);
+
+  const fullRow = useCallback(() => {
+    if (!item.textTruncated) return Promise.resolve(item);
+    if (detail) return Promise.resolve(detail);
+    return loadDetail(item.id);
+  }, [detail, item, loadDetail]);
 
   // 菜单打开时检测智能动作(完整元数据,不受开关门控)
   const detectSmart = useCallback(() => {
-    if (item.entryType !== "Text" || !item.text) {
+    if (item.entryType !== "Text") {
       setSmart(null);
       return;
     }
-    void smartDetect(item.text, false).then(setSmart).catch(() => setSmart(null));
-  }, [item.entryType, item.text]);
+    void fullRow()
+      .then((row) => smartDetect(row.text ?? "", false))
+      .then(setSmart)
+      .catch(() => setSmart(null));
+  }, [item.entryType, fullRow]);
 
   const runSmart = useCallback(async (spec: SmartAction["primary"]) => {
     try {
@@ -617,11 +1475,64 @@ function EntryCard({
     }
   }, []);
 
-  const isGitHub = smart?.kind === "github";
+  // 仅远端条目回落到设备名，避免把本机名误读为同步来源。
+  const sourceName = item.sourceAppName ?? (item.origin === 1 ? (item.deviceName ?? "远端设备") : "本机");
+  const availableQuickActions = quickActions.filter(
+    (id) => item.entryType === "Text" || (id !== "edit" && id !== "remark"),
+  );
+  const showQuickActions = !batchMode && (selected || hover);
+  const canDragOut = item.entryType === "File" ? item.files.length > 0 : item.entryType === "Image" && !!item.imagePath;
+
+  function runAction(key: string) {
+    switch (key) {
+      case "copy": onCopy(); break;
+      case "paste": onPaste(); break;
+      case "paste-plain": onPaste(true); break;
+      case "pin":
+        void pinHistoryItem(item.id).catch((error) => {
+          console.error("条目贴图失败", error);
+          void message.error("贴图失败，" + String(error));
+        });
+        break;
+      case "star": onToggleStar(); break;
+      case "delete": onDelete(); break;
+      case "remark":
+        setRemarkText(item.remark ?? "");
+        setRemarking(true);
+        break;
+      case "edit":
+        void fullRow().then((row) => {
+          setEditText(row.text ?? "");
+          setEditing(true);
+        }).catch((error) => message.error(`读取文本失败，${String(error)}`));
+        break;
+      case "tags": onEditTags(); break;
+      case "ocr": onOcr(); break;
+      case "reveal-image":
+        void smartExec({ kind: "locate_path", arg: item.imagePath ?? "" });
+        break;
+      case "reveal-file":
+        void smartExec({ kind: "open_path", arg: item.files[0]?.path ?? "" });
+        break;
+      case "smart-primary":
+        if (smart) void runSmart(smart.primary);
+        break;
+      case "smart-secondary":
+        if (smart?.secondary) void runSmart(smart.secondary);
+        break;
+    }
+  }
+
   const menu: MenuProps = {
     items: [
       { key: "copy", icon: <Icon name="copy" size={13} />, label: "复制" },
       { key: "paste", icon: <Icon name="clipboardPaste" size={13} />, label: "粘贴到目标" },
+      ...(item.entryType === "Text" || item.entryType === "Image"
+        ? [{ key: "pin", icon: <Icon name="pin" size={13} />, label: "贴图" }]
+        : []),
+      ...(item.entryType === "Text"
+        ? [{ key: "paste-plain", icon: <Icon name="type" size={13} />, label: "纯文本粘贴" }]
+        : []),
       // 智能动作(按内容动态注入)
       ...(smart
         ? ([
@@ -629,33 +1540,35 @@ function EntryCard({
             {
               key: "smart-primary",
               icon: <Icon name="externalLink" size={13} />,
-              label: isGitHub
-                ? "打开仓库"
-                : smart.primary.kind === "open_url"
-                  ? "在浏览器中打开"
-                  : smart.primary.kind === "copy_text"
-                    ? smart.primary.arg.slice(0, 20)
-                    : smart.title,
+              label: smartActionLabel(smart.primary, smart.title),
             },
             ...(smart.secondary
               ? [{
                   key: "smart-secondary",
                   icon: <Icon name="copy" size={13} />,
-                  label: isGitHub ? "复制克隆命令" : "复制" + (smart.secondary.arg.slice(0, 16)),
+                  label: smartActionLabel(smart.secondary, smart.title, true),
                 }]
               : []),
           ] as NonNullable<MenuProps["items"]>)
         : []),
-      ...(item.entryType === "Image" && item.imagePath
+      ...(item.entryType === "Image"
         ? ([
             { type: "divider" },
-            { key: "reveal-image", icon: <Icon name="folderOpen" size={13} />, label: "在资源管理器中显示" },
+            ...(item.imagePath
+              ? [{ key: "reveal-image", icon: <Icon name="folderOpen" size={13} />, label: "打开所在位置" }]
+              : []),
+            {
+              key: "ocr",
+              icon: <Icon name="type" size={13} />,
+              label: "提取文本",
+              disabled: !item.imagePath,
+            },
           ] as NonNullable<MenuProps["items"]>)
         : []),
       ...(item.entryType === "File" && item.files.length > 0
         ? ([
             { type: "divider" },
-            { key: "reveal-file", icon: <Icon name="folderOpen" size={13} />, label: "打开所在文件夹" },
+            { key: "reveal-file", icon: <Icon name="folderOpen" size={13} />, label: "打开所在位置" },
           ] as NonNullable<MenuProps["items"]>)
         : []),
       { type: "divider" },
@@ -664,10 +1577,15 @@ function EntryCard({
         icon: <Icon name="star" size={13} fill={item.starred ? "#f59e0b" : "none"} color={item.starred ? "#f59e0b" : "currentColor"} />,
         label: item.starred ? "取消收藏" : "收藏",
       },
+      ...(item.starred
+        ? ([
+            { key: "tags", icon: <Icon name="stickyNote" size={13} />, label: "编辑标签…" },
+          ] as NonNullable<MenuProps["items"]>)
+        : []),
       ...(item.entryType === "Text"
         ? ([
             { key: "edit", icon: <Icon name="penLine" size={13} />, label: "编辑文本…" },
-            { key: "remark", icon: <Icon name="pencil" size={13} />, label: "备注…" },
+            { key: "remark", icon: <Icon name="stickyNote" size={13} />, label: "备注…" },
           ] as NonNullable<MenuProps["items"]>)
         : []),
       { type: "divider" },
@@ -675,28 +1593,7 @@ function EntryCard({
     ] as NonNullable<MenuProps["items"]>,
     onClick: ({ key, domEvent }) => {
       domEvent.stopPropagation();
-      switch (key) {
-        case "copy": onCopy(); break;
-        case "paste": onPaste(); break;
-        case "star": onToggleStar(); break;
-        case "delete": onDelete(); break;
-        case "edit": setEditText(item.text ?? ""); setEditing(true); break;
-        case "remark": setRemarkText(item.remark ?? ""); setRemarking(true); break;
-        case "reveal-image":
-          void smartExec({ kind: "locate_path", arg: item.imagePath ?? "" });
-          break;
-        case "reveal-file": {
-          const fp = item.files[0]?.path ?? "";
-          void smartExec({ kind: "open_path", arg: fp });
-          break;
-        }
-        case "smart-primary":
-          if (smart) void runSmart(smart.primary);
-          break;
-        case "smart-secondary":
-          if (smart?.secondary) void runSmart(smart.secondary);
-          break;
-      }
+      runAction(key);
     },
   };
 
@@ -706,13 +1603,13 @@ function EntryCard({
       <div
         className="entry-card"
         data-id={item.id}
-        onClick={onSelect}
-        onDoubleClick={onPaste}
+        data-index={index}
+        onClick={() => batchMode ? onToggleCheck() : onSelect()}
+        onDoubleClick={() => { if (!batchMode) onPaste(false); }}
         onMouseEnter={() => setHover(true)}
         onMouseLeave={() => setHover(false)}
         style={{
           padding: "8px 10px",
-          marginBottom: 6,
           borderRadius: 8,
           // 底色统一浅灰;hover/选中用边框区分,不变整卡底色
           background: "var(--entry-bg, rgba(128,128,128,0.06))",
@@ -720,7 +1617,7 @@ function EntryCard({
             selected
               ? "var(--ant-color-primary, #2563EB)"
               : hover
-                ? "rgba(128,128,128,0.4)"
+                ? "rgba(37, 99, 235, 0.45)"
                 : "rgba(128,128,128,0.16)"
           }`,
           // 选中加粗为视觉 2px(inset 阴影叠加,不引起布局抖动)
@@ -732,24 +1629,23 @@ function EntryCard({
           transition: "border-color 0.12s, box-shadow 0.12s",
         }}
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            fontSize: 11,
-            color: "var(--ant-color-text-tertiary, #999)",
-            marginBottom: 4,
-          }}
-        >
+        <div className="entry-header">
+          {batchMode && (
+            <span
+              style={{ display: "inline-flex", alignItems: "center", flexShrink: 0 }}
+              onClick={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => event.stopPropagation()}
+            >
+              <Checkbox
+                className="entry-batch-checkbox"
+                checked={checked}
+                aria-label={`选择条目 ${item.id}`}
+                onChange={onToggleCheck}
+              />
+            </span>
+          )}
           <SourceIcon item={item} />
-          {/* 来源标签优先级:来源应用名 → (仅远端)设备名 → 本机。
-              本机捕获的条目绝不能回落到 deviceName —— 那是本机机器名,
-              显示出来会被误读成「其他设备同步过来的」。 */}
-          <span>
-            {item.sourceAppName ??
-              (item.origin === 1 ? (item.deviceName ?? "远端设备") : "本机")}
-          </span>
+          <span className="entry-source" title={sourceName}>{sourceName}</span>
           {item.oversized && (
             <span
               title="图片原始体积超过 10MB，仅本地保存，不参与同步"
@@ -766,10 +1662,105 @@ function EntryCard({
               仅本地 · 超 10MB
             </span>
           )}
-          <span style={{ marginLeft: "auto" }}>{formatTime(item.createdAt)}</span>
-          {item.starred && <Icon name="star" size={12} fill="currentColor" color="#f59e0b" />}
+          <div className="entry-header-right">
+            {showQuickActions && canDragOut && (
+              <span
+                className="entry-drag-handle"
+                draggable
+                role="button"
+                aria-label="拖到其他应用"
+                title="按住拖到其他应用"
+                onDragStart={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onDragOut();
+                }}
+                onClick={(event) => event.stopPropagation()}
+                onDoubleClick={(event) => event.stopPropagation()}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: 18,
+                  height: 22,
+                  color: "var(--ant-color-text-tertiary, #999)",
+                  cursor: "grab",
+                  flexShrink: 0,
+                }}
+              >
+                <Icon name="gripVertical" size={13} />
+              </span>
+            )}
+            {showQuickActions && availableQuickActions.length > 0 && (
+              <div
+                className="entry-quick-actions"
+                role="group"
+                aria-label="条目快捷操作"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
+              {availableQuickActions.map((id) => {
+                const { icon, label } = QUICK_ACTIONS[id];
+                const starred = id === "star" && item.starred;
+                const title = starred ? "取消收藏" : label;
+                return (
+                  <Tooltip key={id} title={title} mouseEnterDelay={0.3}>
+                    <button
+                      type="button"
+                      className="entry-quick-action"
+                      aria-label={title}
+                      aria-pressed={id === "star" ? starred : undefined}
+                      onClick={(e) => { if (e.detail <= 1) runAction(id); }}
+                    >
+                      <Icon name={icon} size={14} fill={starred ? "currentColor" : undefined} />
+                    </button>
+                  </Tooltip>
+                );
+              })}
+              </div>
+            )}
+            {item.starred && !(showQuickActions && availableQuickActions.includes("star")) && (
+              <span className="entry-star-slot" title="已收藏" aria-label="已收藏">
+                <Icon name="star" size={12} fill="currentColor" color="#f59e0b" />
+              </span>
+            )}
+            <span className="entry-time">{formatTime(item.createdAt)}</span>
+          </div>
         </div>
-        <EntryBody item={item} />
+        <EntryBody
+          item={item}
+          fullText={detail?.text ?? item.text ?? ""}
+          textLoading={!!item.textTruncated && !detail && detailLoading}
+          textError={!!item.textTruncated && !detail && detailError}
+        />
+        {tags.length > 0 && (
+          <div
+            className="entry-tags"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 4,
+              marginTop: 6,
+            }}
+          >
+            {tags.map((tag) => (
+              <span
+                key={tag}
+                className="entry-tag-chip"
+                style={{
+                  padding: "1px 6px",
+                  borderRadius: 5,
+                  background: "var(--ant-color-primary-bg, rgba(37,99,235,0.08))",
+                  color: "var(--ant-color-primary, #2563eb)",
+                  fontSize: 10.5,
+                  lineHeight: 1.5,
+                }}
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       </Dropdown>
 
@@ -782,11 +1773,11 @@ function EntryCard({
         onOk={async () => {
           try {
             await historyUpdateText(item.id, editText);
+            setEditing(false);
             onUpdated();
           } catch (e) {
-            console.error(e);
+            void message.error(`保存文本失败，${String(e)}`);
           }
-          setEditing(false);
         }}
         onCancel={() => setEditing(false)}
         width={420}
@@ -853,18 +1844,43 @@ function SourceIcon({ item }: { item: HistoryItem }) {
       <img
         src={imageSrc(item.sourceAppIcon)}
         alt=""
-        width={12}
-        height={12}
-        style={{ borderRadius: 3, flexShrink: 0 }}
+        width={16}
+        height={16}
+        style={{ objectFit: "contain", flexShrink: 0 }}
         onError={() => setFailedSource(item.sourceAppIcon ?? null)}
       />
     );
   }
   // 没有来源应用图标(远端条目):按设备平台区分手机/电脑/网页
-  return <Icon name={platformIconName(item.devicePlatform)} size={12} />;
+  return <Icon name={platformIconName(item.devicePlatform)} size={16} />;
 }
 
-function EntryBody({ item }: { item: HistoryItem }) {
+// 向上预览时为标题行留出 24px，翻转到下方时保留默认的 12px 间距。
+const entryPreviewAlign: TooltipProps["align"] = { offset: [0, -24], targetOffset: [0, 12] };
+const entryPreviewTooltipStyles: NonNullable<TooltipProps["styles"]> = {
+  root: {
+    "--antd-arrow-background-color": "var(--ant-color-bg-elevated, #fff)",
+    maxWidth: "min(560px, calc(100vw - 24px))",
+  } as CSSProperties,
+  body: {
+    padding: 10,
+    borderRadius: 10,
+    border: "1px solid var(--ant-color-border, #d9d9d9)",
+    background: "var(--ant-color-bg-elevated, #fff)",
+    color: "var(--ant-color-text, #333)",
+    boxShadow: "0 8px 24px rgba(0, 0, 0, 0.18)",
+    userSelect: "auto",
+  },
+};
+
+function EntryBody({
+  item, fullText, textLoading, textError,
+}: {
+  item: HistoryItem;
+  fullText: string;
+  textLoading: boolean;
+  textError: boolean;
+}) {
   if (item.entryType === "Image") {
     if (!item.imagePath && item.oversized) {
       return (
@@ -886,32 +1902,7 @@ function EntryBody({ item }: { item: HistoryItem }) {
         </div>
       );
     }
-    return item.imagePath ? (
-      <AntImage
-        src={imageSrc(item.imagePath)}
-        alt="剪贴板图片"
-        loading="lazy"
-        // 预览:antd Image 内建(缩放/旋转/1:1/多图切换);
-        // 点击预览不要触发卡片的选中/双击粘贴
-        onClick={(e) => e.stopPropagation()}
-        onDoubleClick={(e) => e.stopPropagation()}
-        width="100%"
-        style={{
-          // 缩略图按原始比例整体缩小(contain):不裁剪、不变形,
-          // 超宽/超长图只缩不放,配合 maxHeight 在卡片内自适应
-          maxWidth: "100%",
-          maxHeight: 120,
-          borderRadius: 6,
-          objectFit: "contain",
-          objectPosition: "center",
-          display: "block",
-        }}
-        preview={{
-          // 预览遮罩下也支持双击关闭外的操作;遮罩层模糊
-          mask: <span style={{ fontSize: 11 }}>点击预览</span>,
-        }}
-      />
-    ) : (
+    return item.imagePath ? <HistoryImage item={item} /> : (
       <span style={{ fontSize: 13, color: "var(--ant-color-text-tertiary, #999)" }}>[图片(远端,待下载)]</span>
     );
   }
@@ -937,7 +1928,7 @@ function EntryBody({ item }: { item: HistoryItem }) {
       !first.isDirectory && first.sizeBytes > 0 ? formatSize(first.sizeBytes) : "";
 
     return (
-      <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tooltip}</span>} mouseEnterDelay={0.4}>
+      <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tooltip}</span>} align={entryPreviewAlign} mouseEnterDelay={0.4}>
         <div
           style={{
             display: "flex",
@@ -950,11 +1941,11 @@ function EntryBody({ item }: { item: HistoryItem }) {
             background: "var(--entry-bg)",
           }}
         >
-          <Icon
-            name={first.isDirectory ? "folderOpen" : "file"}
-            size={16}
-            style={{ flexShrink: 0, color: "var(--ant-color-primary, #2563EB)" }}
-          />
+          <span style={{ display: "inline-flex", flexShrink: 0, color: "var(--ant-color-primary, #2563EB)" }}>
+            {first.isDirectory
+              ? <Icon name="folderOpen" size={16} />
+              : <FileTypeIcon fileName={first.name || first.path} size={16} />}
+          </span>
           {/* 主文件名:单行 + 省略号,不换行也不硬裁切 */}
           <span
             style={{
@@ -996,28 +1987,179 @@ function EntryBody({ item }: { item: HistoryItem }) {
       </Tooltip>
     );
   }
-  return <EntryText item={item} />;
+  return (
+    <EntryText
+      item={item}
+      fullText={fullText}
+      loading={textLoading}
+      error={textError}
+    />
+  );
 }
 
-function EntryText({ item }: { item: HistoryItem }) {
+function HistoryImage({ item }: { item: HistoryItem }) {
+  const container = useRef<HTMLDivElement>(null);
+  const [nearby, setNearby] = useState(false);
+  const [thumbnail, setThumbnail] = useState<string | null>(null);
+  const thumbnailKey = `${item.id}:${item.imagePath ?? ""}`;
+  const requestedThumbnailKey = useRef<string | null>(null);
+  useEffect(() => {
+    const node = container.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(([entry]) => setNearby(entry.isIntersecting), {
+      root: node.closest(".scroll-area"), rootMargin: "160px",
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    setThumbnail(null);
+    requestedThumbnailKey.current = null;
+  }, [thumbnailKey]);
+  useEffect(() => {
+    if (!nearby || requestedThumbnailKey.current === thumbnailKey) return;
+    const requestKey = thumbnailKey;
+    requestedThumbnailKey.current = requestKey;
+    void historyThumbnail(item.id)
+      .then((path) => {
+        if (requestedThumbnailKey.current === requestKey) setThumbnail(path);
+      })
+      .catch((error) => {
+        if (requestedThumbnailKey.current === requestKey) requestedThumbnailKey.current = null;
+        console.error(error);
+      });
+  }, [nearby, item.id, thumbnailKey]);
+  return <div
+    ref={container}
+    style={{
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      // 与 estimateHistoryEntryHeight 的 166px 行高匹配,避免图片加载或离开视口时塌缩。
+      height: 120,
+      minHeight: 120,
+      overflow: "hidden",
+      lineHeight: 0,
+    }}
+  >
+    {thumbnail ? <AntImage
+      src={imageSrc(thumbnail)} alt="剪贴板图片" width="100%"
+      onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
+      style={{
+        width: "100%",
+        height: "100%",
+        borderRadius: 6,
+        objectFit: "contain",
+        display: "block",
+      }}
+      preview={{ src: imageSrc(item.imagePath!), mask: <span style={{ fontSize: 11 }}>点击预览</span> }}
+    /> : <span style={{ color: "var(--ant-color-text-tertiary, #999)", fontSize: 12 }}>图片缩略图</span>}
+  </div>;
+}
+
+const CODE_TOKEN_CLASS: Record<CodeTokenKind, string> = {
+  plain: "",
+  comment: "entry-code-comment",
+  string: "entry-code-string",
+  number: "entry-code-number",
+  keyword: "entry-code-keyword",
+  literal: "entry-code-literal",
+  tag: "entry-code-tag",
+  punct: "entry-code-punct",
+};
+
+function EntryPreview({
+  text, loading, error,
+}: {
+  text: string;
+  loading: boolean;
+  error: boolean;
+}) {
+  // Keep the entire value readable without creating thousands of token spans.
+  const language = useMemo(() => loading || text.length > 80_000 ? null : detectCodeLanguage(text), [loading, text]);
+  const tokens = useMemo(() => language ? tokenizeCode(text) : null, [language, text]);
+  const metrics = useMemo(() => measureText(text), [text]);
+
+  if (loading) {
+    return (
+      <div className="entry-preview-tooltip">
+        <div className="entry-preview-loading">
+          <Spin size="small" />
+          <span>正在加载完整内容…</span>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="entry-preview-tooltip">
+      <div className="entry-preview-scroll">
+        {language && tokens ? (
+          <pre className="entry-code-preview" data-language={language}>
+            <code>
+              {tokens.map((token, index) => (
+                <span key={index} className={CODE_TOKEN_CLASS[token.kind]}>{token.value}</span>
+              ))}
+            </code>
+          </pre>
+        ) : (
+          <div className="entry-preview-text">{text}</div>
+        )}
+      </div>
+      {error && (
+        <div className="entry-tooltip-notice">完整内容加载失败，移出后重新悬停可重试</div>
+      )}
+      <div
+        className="entry-tooltip-meta"
+        data-lines={metrics.lines}
+        data-characters={metrics.characters}
+      >
+        <span className={language ? "entry-tooltip-language" : undefined}>{language ?? "文本"}</span>
+        <span>{metrics.lines} 行</span>
+        <span>{metrics.characters} 字</span>
+      </div>
+    </div>
+  );
+}
+
+function EntryText({
+  item, fullText, loading, error,
+}: {
+  item: HistoryItem;
+  fullText: string;
+  loading: boolean;
+  error: boolean;
+}) {
   const text = item.text ?? "";
   const remark = item.remark?.trim();
-  const { ref, truncated } = useTextOverflow<HTMLSpanElement>(text);
+  const lineBreak = text.search(/[\r\n\u2028\u2029]/);
+  const firstLine = lineBreak < 0 ? text : text.slice(0, lineBreak);
+  const hasMore = lineBreak >= 0 || item.textTruncated;
+  const preview = hasMore && !firstLine.endsWith("…") ? firstLine + "…" : firstLine;
+  const { ref, truncated } = useTextOverflow<HTMLSpanElement>(preview);
   return (
     <Tooltip
-      title={truncated ? <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</span> : null}
+      title={hasMore || truncated
+        ? <EntryPreview text={fullText} loading={loading} error={error} />
+        : null}
       placement="top"
+      align={entryPreviewAlign}
+      color="var(--ant-color-bg-elevated, #fff)"
       mouseEnterDelay={0.4}
-      styles={{ body: { maxHeight: 240, overflow: "auto", userSelect: "none" } }}
+      mouseLeaveDelay={0.15}
+      styles={{
+        root: { maxWidth: "min(560px, calc(100vw - 24px))" },
+        body: { padding: 10, userSelect: "auto" },
+      }}
     >
       <div className={`entry-text${remark ? " has-remark" : ""}`}>
         <div className="entry-text-content">
           {item.isLink && <Icon name="link" size={13} style={{ flexShrink: 0 }} />}
-          <span ref={ref} className="entry-text-value">{text || "\u00a0"}</span>
+          <span ref={ref} className="entry-text-value">{preview || "\u00a0"}</span>
         </div>
         {remark && (
           <div className="entry-remark-overlay">
-            <Icon name="pencil" size={12} style={{ flexShrink: 0 }} />
+            <Icon name="stickyNote" size={12} style={{ flexShrink: 0 }} />
             <span className="entry-remark-value">{remark}</span>
           </div>
         )}
@@ -1049,3 +2191,8 @@ function formatSize(bytes: number): string {
 }
 
 const trim = (v: number) => v.toFixed(v < 10 ? 1 : 0).replace(/\.0$/, "");
+
+function errorText(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return String(error);
+}

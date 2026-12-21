@@ -14,6 +14,168 @@ use crate::AppState;
 
 type SharedState = Arc<Mutex<AppState>>;
 
+static PIN_CLOSE_REQUESTED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn pin_close_requested() -> &'static Mutex<std::collections::HashSet<String>> {
+    PIN_CLOSE_REQUESTED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn mark_pin_close_requested(pin_id: &str) {
+    pin_close_requested().lock().unwrap_or_else(|p| p.into_inner()).insert(pin_id.to_string());
+}
+
+pub fn clear_pin_close_requested(pin_id: &str) {
+    pin_close_requested().lock().unwrap_or_else(|p| p.into_inner()).remove(pin_id);
+}
+
+fn is_pin_close_requested(pin_id: &str) -> bool {
+    pin_close_requested().lock().unwrap_or_else(|p| p.into_inner()).contains(pin_id)
+}
+
+fn restore_pin_window_if_hidden(window: &tauri::WebviewWindow<tauri::Wry>) {
+    let minimized = window.is_minimized().unwrap_or(false);
+    let visible = window.is_visible().unwrap_or(true);
+    let cloaked = pin_window_is_cloaked(window);
+    if !pin_needs_visibility_restore(visible, minimized, cloaked, false) {
+        return;
+    }
+
+    if minimized {
+        let _ = window.unminimize();
+    }
+    if !visible || cloaked {
+        let _ = window.show();
+    }
+    let _ = window.set_always_on_top(true);
+    force_pin_window_visible_and_topmost(window, cloaked);
+}
+
+fn pin_window_is_cloaked(window: &tauri::WebviewWindow<tauri::Wry>) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(hwnd) = window.hwnd() else {
+            return false;
+        };
+        let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+        let mut cloaked = 0u32;
+        return unsafe {
+            windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+        };
+    }
+
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(windows)]
+fn force_pin_window_visible_and_topmost(window: &tauri::WebviewWindow<tauri::Wry>, cloaked: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // Tauri's HWND comes from a newer `windows` crate version than this crate's Win32 APIs.
+    let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+    unsafe {
+        if cloaked {
+            let uncloaked = 0u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &uncloaked as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn force_pin_window_visible_and_topmost(_window: &tauri::WebviewWindow<tauri::Wry>, _cloaked: bool) {}
+
+#[cfg(windows)]
+fn disable_pin_window_rounding(window: &tauri::WebviewWindow<tauri::Wry>) {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWM_WINDOW_CORNER_PREFERENCE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // Tauri's HWND comes from a newer `windows` crate version than this crate's Win32 APIs.
+    let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+    let preference = DWMWCP_DONOTROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const DWM_WINDOW_CORNER_PREFERENCE as *const _,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn disable_pin_window_rounding(_window: &tauri::WebviewWindow<tauri::Wry>) {}
+
+pub fn start_pin_visibility_guard(app: AppHandle) {
+    use tauri::Manager;
+
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            interval.tick().await;
+            for (label, window) in app.webview_windows() {
+                let Some(pin_id) = label.strip_prefix("pin-") else { continue };
+                if pin_id.starts_with("tools-") {
+                    continue;
+                }
+
+                if is_pin_close_requested(pin_id) {
+                    continue;
+                }
+                restore_pin_window_if_hidden(&window);
+                if pin_tools_state(pin_id.to_string()).visible {
+                    if let Some(tools) = app.get_webview_window(&format!("pin-tools-{pin_id}")) {
+                        restore_pin_window_if_hidden(&tools);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn pin_needs_visibility_restore(
+    visible: bool,
+    minimized: bool,
+    cloaked: bool,
+    close_requested: bool,
+) -> bool {
+    !close_requested && (!visible || minimized || cloaked)
+}
+
 /// 前端视图模型:history 结构 + 解析后的文件列表 + 前端友好的时间戳。
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +206,7 @@ pub struct HistoryItemDto {
     /// 图片原始体积超过同步上限(10MB):仅本地保存,不参与同步。
     pub oversized: bool,
     pub is_manual: bool,
+    pub text_truncated: bool,
 }
 
 /// 设备 id → 平台 的映射(来自 devices_cache.json,查询时读一次)。
@@ -103,6 +266,7 @@ pub(crate) fn to_dto_with_platform(
             && item.text.as_deref().and_then(crate::smart::parse_web_link).is_some(),
         oversized: item.oversized,
         is_manual: item.is_manual(),
+        text_truncated: false,
     }
 }
 
@@ -126,27 +290,123 @@ pub fn history_query(
     url_only: Option<bool>,
     limit: Option<i64>,
     offset: Option<i64>,
+    summaries: Option<bool>,
 ) -> Result<Vec<HistoryItemDto>, String> {
+    let summaries = summaries.unwrap_or(false);
+    let max_limit = if summaries { 10001 } else { 2000 };
     let items = with_history(&state, |h| {
-        h.query(
-            search.as_deref(),
-            entry_type.as_deref(),
-            starred_only.unwrap_or(false),
-            url_only.unwrap_or(false),
-            limit.unwrap_or(500),
-            offset.unwrap_or(0),
-        )
+        if summaries {
+            h.query_summaries(
+                search.as_deref(),
+                entry_type.as_deref(),
+                starred_only.unwrap_or(false),
+                url_only.unwrap_or(false),
+                limit.unwrap_or(50).clamp(1, max_limit),
+                offset.unwrap_or(0).max(0),
+            )
+        } else {
+            h.query(
+                search.as_deref(),
+                entry_type.as_deref(),
+                starred_only.unwrap_or(false),
+                url_only.unwrap_or(false),
+                limit.unwrap_or(50).clamp(1, max_limit),
+                offset.unwrap_or(0).max(0),
+            )
+        }
     })?;
     let platforms = load_platform_map(&state);
     Ok(items
         .into_iter()
-        .map(|it| to_dto_with_platform(it, Some(&platforms)))
+        .map(|it| {
+            let mut dto = to_dto_with_platform(it, Some(&platforms));
+            if summaries {
+                dto.text_truncated = dto.text.as_deref().is_some_and(|text| text.chars().count() > 512);
+                if dto.text_truncated { dto.text = dto.text.map(|text| text.chars().take(512).collect()); }
+            }
+            dto
+        })
         .collect())
+}
+
+#[tauri::command]
+pub fn history_detail(state: State<SharedState>, id: i64) -> Result<HistoryItemDto, String> {
+    let item = item_by_id(state.inner(), id)?;
+    Ok(to_dto_with_platform(item, Some(&load_platform_map(&state))))
+}
+
+#[tauri::command]
+pub async fn history_thumbnail(state: State<'_, SharedState>, id: i64) -> Result<String, String> {
+    static DECODERS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _permit = DECODERS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await.map_err(|e| e.to_string())?;
+    let path = item_by_id(state.inner(), id)?.image_path.ok_or("图片缓存缺失")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = std::path::Path::new(&path);
+        let thumbnail = source.with_extension("thumb.png");
+        if !thumbnail.exists() {
+            let image = image::open(source).map_err(|e| e.to_string())?;
+            image.thumbnail(320, 160).save(&thumbnail).map_err(|e| e.to_string())?;
+        }
+        Ok(thumbnail.to_string_lossy().into_owned())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn history_count(state: State<SharedState>) -> Result<i64, String> {
     with_history(&state, |h| Ok(h.count()))
+}
+
+/// 计算缩减历史条数或保留天数时预计删除的未收藏条目数量。
+#[tauri::command]
+pub fn history_cleanup_count(
+    state: State<SharedState>,
+    max_history: Option<i64>,
+    retention_days: Option<i64>,
+) -> Result<i64, String> {
+    with_history(&state, |h| h.cleanup_count(max_history, retention_days))
+}
+
+#[tauri::command]
+pub fn history_known_tags(
+    state: State<SharedState>,
+) -> Result<Vec<String>, String> {
+    with_history(&state, |h| h.known_tags())
+}
+
+#[tauri::command]
+pub fn history_entry_tags(
+    state: State<SharedState>,
+    id: i64,
+) -> Result<Vec<String>, String> {
+    with_history(&state, |h| h.entry_tags(id))
+}
+
+#[tauri::command]
+pub fn history_set_tags(
+    state: State<SharedState>,
+    id: i64,
+    tags: Vec<String>,
+) -> Result<(), String> {
+    with_history(&state, |h| h.set_tags(id, &tags))
+}
+
+/// 批量删除历史并返回短期撤销令牌。
+#[tauri::command]
+pub fn history_delete_batch(state: State<SharedState>, ids: Vec<i64>) -> Result<String, String> {
+    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .history
+        .delete_batch(&ids)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn history_undo_delete(state: State<SharedState>, token: String) -> Result<(), String> {
+    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .history
+        .undo_delete(&token)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -184,16 +444,21 @@ pub fn history_clear(state: State<SharedState>, keep_starred: Option<bool>) -> R
     with_history(&state, |h| h.clear(keep_starred.unwrap_or(true)))
 }
 
-/// 清空互传会话记录(仅本机保存的互传/手动推送条目)。返回删除条数。
+/// 清空本机聊天记录，可同时清空文件互传记录。返回删除条数。
 #[tauri::command]
-pub fn chat_clear(state: State<SharedState>) -> Result<usize, String> {
+pub fn chat_clear(
+    state: State<SharedState>,
+    include_transfer_files: Option<bool>,
+) -> Result<usize, String> {
     let guard = state.lock().unwrap_or_else(|p| p.into_inner());
     let wave = crate::settings::resolve_storage_dir(&guard.settings.storage_dir)
         .join("chat-cleared.wave");
     // 记录"清空时的最大 server_id",防止下次连接服务器又把删掉的旧消息补齐回来。
     let max_server_id = guard.history.max_chat_server_id().map_err(|e| e.to_string())?;
-    let removed = guard.history.clear_chat().map_err(|e| e.to_string())?
-        + guard.history.clear_transfer_files().map_err(|e| e.to_string())?;
+    let mut removed = guard.history.clear_chat().map_err(|e| e.to_string())?;
+    if include_transfer_files.unwrap_or(true) {
+        removed += guard.history.clear_transfer_files().map_err(|e| e.to_string())?;
+    }
     if let Some(id) = max_server_id {
         if let Some(dir) = wave.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -243,10 +508,12 @@ pub struct SettingsDto {
     pub hotkey_pin: String,
     pub screenshot_enabled: bool,
     pub screenshot_save_dir: String,
+    pub ocr_engine: String,
     pub theme_mode: String,
     pub icon_library: String,
     pub monitor_enabled: bool,
     pub app_filter_enabled: bool,
+    pub remote_clipboard_isolation: settings::RemoteClipboardIsolation,
     pub custom_filtered_processes: Vec<String>,
     pub auto_paste: bool,
     pub notify_enabled: bool,
@@ -256,6 +523,7 @@ pub struct SettingsDto {
     pub smart_deep_link_enabled: bool,
     pub smart_netdisk_enabled: bool,
     pub smart_url_enabled: bool,
+    pub entry_quick_actions: Vec<String>,
     pub max_history: i64,
     pub remember_scroll_position: bool,
     pub rich_text_enabled: bool,
@@ -291,10 +559,12 @@ pub fn settings_get(state: State<SharedState>) -> Result<SettingsDto, String> {
         hotkey_pin: s.hotkey_pin.clone(),
         screenshot_enabled: s.screenshot_enabled,
         screenshot_save_dir: s.screenshot_save_dir.clone(),
+        ocr_engine: s.ocr_engine.clone(),
         theme_mode: s.theme_mode.clone(),
         icon_library: s.icon_library.clone(),
         monitor_enabled: s.monitor_enabled,
         app_filter_enabled: s.app_filter_enabled,
+        remote_clipboard_isolation: s.remote_clipboard_isolation,
         custom_filtered_processes: s.custom_filtered_processes.clone(),
         auto_paste: s.auto_paste,
         notify_enabled: s.notify_enabled,
@@ -304,6 +574,7 @@ pub fn settings_get(state: State<SharedState>) -> Result<SettingsDto, String> {
         smart_deep_link_enabled: s.smart_deep_link_enabled,
         smart_netdisk_enabled: s.smart_netdisk_enabled,
         smart_url_enabled: s.smart_url_enabled,
+        entry_quick_actions: s.entry_quick_actions.clone(),
         max_history: s.max_history,
         remember_scroll_position: s.remember_scroll_position,
         rich_text_enabled: s.rich_text_enabled,
@@ -338,10 +609,12 @@ pub struct SettingsPatch {
     pub hotkey_pin: Option<String>,
     pub screenshot_enabled: Option<bool>,
     pub screenshot_save_dir: Option<String>,
+    pub ocr_engine: Option<String>,
     pub theme_mode: Option<String>,
     pub icon_library: Option<String>,
     pub monitor_enabled: Option<bool>,
     pub app_filter_enabled: Option<bool>,
+    pub remote_clipboard_isolation: Option<settings::RemoteClipboardIsolation>,
     pub custom_filtered_processes: Option<Vec<String>>,
     pub auto_paste: Option<bool>,
     pub notify_enabled: Option<bool>,
@@ -351,6 +624,7 @@ pub struct SettingsPatch {
     pub smart_deep_link_enabled: Option<bool>,
     pub smart_netdisk_enabled: Option<bool>,
     pub smart_url_enabled: Option<bool>,
+    pub entry_quick_actions: Option<Vec<String>>,
     pub max_history: Option<i64>,
     pub remember_scroll_position: Option<bool>,
     pub rich_text_enabled: Option<bool>,
@@ -380,10 +654,12 @@ impl Default for SettingsPatch {
             hotkey_pin: None,
             screenshot_enabled: None,
             screenshot_save_dir: None,
+            ocr_engine: None,
             theme_mode: None,
             icon_library: None,
             monitor_enabled: None,
             app_filter_enabled: None,
+            remote_clipboard_isolation: None,
             custom_filtered_processes: None,
             auto_paste: None,
             notify_enabled: None,
@@ -393,6 +669,7 @@ impl Default for SettingsPatch {
             smart_deep_link_enabled: None,
             smart_netdisk_enabled: None,
             smart_url_enabled: None,
+            entry_quick_actions: None,
             max_history: None,
             remember_scroll_position: None,
             rich_text_enabled: None,
@@ -417,57 +694,103 @@ pub fn settings_set(
     state: State<SharedState>,
     patch: SettingsPatch,
 ) -> Result<(), String> {
+    use crate::platform::hotkey::parse_hotkey;
+
+    fn apply_hotkey_setting(
+        dst: &mut String,
+        raw: Option<&str>,
+        label: &str,
+    ) -> Result<(), String> {
+        if let Some(raw) = raw {
+            let value = raw.trim();
+            if !value.is_empty() {
+                if parse_hotkey(value).is_none() {
+                    return Err(format!(
+                        "{label}热键不受支持：{value}（支持字母、数字、F1-F24 及 Ctrl/Alt/Shift/Win 组合）"
+                    ));
+                }
+                *dst = value.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_hotkeys(current: &settings::Settings, changed: bool) {
+        if changed {
+            if let Err(error) =
+                crate::platform::hotkey::reload(crate::build_hotkey_specs(current))
+            {
+                log::error!("恢复原热键失败: {error}");
+            }
+        }
+    }
+
+    let tray_needs_update = patch.hotkey_screenshot.is_some()
+        || patch.monitor_enabled.is_some();
+    let autostart_changed = patch.boot_start_enabled.is_some();
+
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-    let crate::AppState { settings: s, history, sync_status: _ } = &mut *guard;
+    let crate::AppState { settings: current, history, sync_status: _ } = &mut *guard;
+    let mut next = current.clone();
+    if let Some(engine) = patch.ocr_engine {
+        crate::ocr_engines::validate_selection(&engine)?;
+        next.ocr_engine = engine;
+    }
+
+    // 快捷键先校验并尝试注册；任一项不受支持、冲突或注册失败时保留旧设置与旧注册。
+    apply_hotkey_setting(&mut next.hotkey, patch.hotkey.as_deref(), "呼出剪贴板")?;
+    apply_hotkey_setting(&mut next.hotkey_settings, patch.hotkey_settings.as_deref(), "打开设置")?;
+    apply_hotkey_setting(&mut next.hotkey_open_url, patch.hotkey_open_url.as_deref(), "打开复制的链接")?;
+    apply_hotkey_setting(&mut next.hotkey_topmost, patch.hotkey_topmost.as_deref(), "置顶开关")?;
+    apply_hotkey_setting(&mut next.hotkey_screenshot, patch.hotkey_screenshot.as_deref(), "截图")?;
+    apply_hotkey_setting(&mut next.hotkey_screenshot_screen, patch.hotkey_screenshot_screen.as_deref(), "截取光标所在屏幕")?;
+    apply_hotkey_setting(&mut next.hotkey_screenshot_window, patch.hotkey_screenshot_window.as_deref(), "截取活动窗口")?;
+    apply_hotkey_setting(&mut next.hotkey_pin, patch.hotkey_pin.as_deref(), "剪贴板贴图")?;
+    let hotkeys_changed = current.hotkey != next.hotkey
+        || current.hotkey_settings != next.hotkey_settings
+        || current.hotkey_open_url != next.hotkey_open_url
+        || current.hotkey_topmost != next.hotkey_topmost
+        || current.hotkey_screenshot != next.hotkey_screenshot
+        || current.hotkey_screenshot_screen != next.hotkey_screenshot_screen
+        || current.hotkey_screenshot_window != next.hotkey_screenshot_window
+        || current.hotkey_pin != next.hotkey_pin;
+    if hotkeys_changed {
+        crate::platform::hotkey::reload(crate::build_hotkey_specs(&next))?;
+    }
 
     if let Some(v) = patch.server_url {
-        s.server_url = v.trim().trim_end_matches('/').to_string();
+        next.server_url = v.trim().trim_end_matches('/').to_string();
     }
     if let Some(v) = patch.device_name {
         let v = v.trim().to_string();
         if !v.is_empty() {
-            s.device_name = v;
-        }
-    }
-    // 快捷键:非空才应用(捕获框清空 = 放弃修改)
-    for (dst, src) in [
-        (&mut s.hotkey, &patch.hotkey),
-        (&mut s.hotkey_settings, &patch.hotkey_settings),
-        (&mut s.hotkey_open_url, &patch.hotkey_open_url),
-        (&mut s.hotkey_topmost, &patch.hotkey_topmost),
-        (&mut s.hotkey_screenshot, &patch.hotkey_screenshot),
-        (&mut s.hotkey_screenshot_screen, &patch.hotkey_screenshot_screen),
-        (&mut s.hotkey_screenshot_window, &patch.hotkey_screenshot_window),
-        (&mut s.hotkey_pin, &patch.hotkey_pin),
-    ] {
-        if let Some(v) = src {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                *dst = v;
-            }
+            next.device_name = v;
         }
     }
     if let Some(v) = patch.theme_mode {
         if ["light", "dark", "system"].contains(&v.as_str()) {
-            s.theme_mode = v;
+            next.theme_mode = v;
         }
     }
     if let Some(v) = patch.icon_library {
         if ["lucide", "tabler", "phosphor", "remix"].contains(&v.as_str()) {
-            s.icon_library = v;
+            next.icon_library = v;
         }
     }
     if let Some(v) = patch.screenshot_enabled {
-        s.screenshot_enabled = v;
+        next.screenshot_enabled = v;
     }
     if let Some(v) = patch.screenshot_save_dir {
-        s.screenshot_save_dir = v.trim().to_string();
+        next.screenshot_save_dir = v.trim().to_string();
     }
     if let Some(v) = patch.monitor_enabled {
-        s.monitor_enabled = v;
+        next.monitor_enabled = v;
     }
     if let Some(v) = patch.app_filter_enabled {
-        s.app_filter_enabled = v;
+        next.app_filter_enabled = v;
+    }
+    if let Some(v) = patch.remote_clipboard_isolation {
+        next.remote_clipboard_isolation = v;
     }
     if let Some(v) = patch.custom_filtered_processes {
         // 去空白、去重(忽略大小写),与旧版一致
@@ -484,104 +807,173 @@ pub fn settings_set(
                 out.push(t);
             }
         }
-        s.custom_filtered_processes = out;
+        next.custom_filtered_processes = out;
     }
     if let Some(v) = patch.auto_paste {
-        s.auto_paste = v;
+        next.auto_paste = v;
     }
     if let Some(v) = patch.notify_enabled {
-        s.notify_enabled = v;
+        next.notify_enabled = v;
     }
     if let Some(v) = patch.copy_direct_enabled {
-        s.copy_direct_enabled = v;
+        next.copy_direct_enabled = v;
     }
     if let Some(v) = patch.smart_color_enabled {
-        s.smart_color_enabled = v;
+        next.smart_color_enabled = v;
     }
     if let Some(v) = patch.smart_path_enabled {
-        s.smart_path_enabled = v;
+        next.smart_path_enabled = v;
     }
     if let Some(v) = patch.smart_deep_link_enabled {
-        s.smart_deep_link_enabled = v;
+        next.smart_deep_link_enabled = v;
     }
     if let Some(v) = patch.smart_netdisk_enabled {
-        s.smart_netdisk_enabled = v;
+        next.smart_netdisk_enabled = v;
     }
     if let Some(v) = patch.smart_url_enabled {
-        s.smart_url_enabled = v;
+        next.smart_url_enabled = v;
     }
+    if let Some(actions) = patch.entry_quick_actions {
+        next.entry_quick_actions = settings::normalize_entry_quick_actions(actions);
+    }
+    let mut max_history_to_apply = None;
     if let Some(v) = patch.max_history {
         if v > 0 {
-            s.max_history = v;
-            history.set_max_entries(v);
+            next.max_history = v;
+            max_history_to_apply = Some(v);
         }
     }
     if let Some(v) = patch.remember_scroll_position {
-        s.remember_scroll_position = v;
+        next.remember_scroll_position = v;
     }
     if let Some(v) = patch.rich_text_enabled {
-        s.rich_text_enabled = v;
+        next.rich_text_enabled = v;
     }
     if let Some(v) = patch.window_position_mode {
         if ["cursor", "center"].contains(&v.as_str()) {
-            s.window_position_mode = v;
+            next.window_position_mode = v;
         }
     }
+    let mut retention_days_to_apply = None;
     if let Some(v) = patch.retention_days {
         if v >= 0 {
-            s.retention_days = v;
-            if v > 0 {
-                if let Err(e) = history.prune_older_than(v) {
-                    log::warn!("按保留天数清理历史失败: {e}");
-                }
-            }
+            next.retention_days = v;
+            retention_days_to_apply = Some(v);
         }
     }
     if let Some(v) = patch.paste_key {
         if ["CtrlV", "ShiftInsert"].contains(&v.as_str()) {
-            s.paste_key = v;
+            next.paste_key = v;
         }
     }
+    let mut storage_dir_to_apply = None;
     if let Some(v) = patch.storage_dir {
         let trimmed = v.trim().to_string();
-        if trimmed != s.storage_dir {
-            s.storage_dir = trimmed;
-            // 立即切换历史库到新目录(schema 按需迁移,空目录等于全新历史)
-            let dir = settings::resolve_storage_dir(&s.storage_dir);
-            history
-                .reopen(&dir)
-                .map_err(|e| format!("切换储存目录失败: {e}"))?;
+        if trimmed != next.storage_dir {
+            next.storage_dir = trimmed.clone();
+            storage_dir_to_apply = Some(trimmed);
         }
     }
     if let Some(v) = patch.boot_start_enabled {
-        crate::platform::autostart::apply(v)?;
-        s.boot_start_enabled = v;
+        if let Err(error) = crate::platform::autostart::apply(v) {
+            restore_hotkeys(current, hotkeys_changed);
+            return Err(error);
+        }
+        next.boot_start_enabled = v;
     }
     if let Some(v) = patch.start_minimized {
-        s.start_minimized = v;
+        next.start_minimized = v;
     }
     if let Some(v) = patch.close_to_tray {
-        s.close_to_tray = v;
+        next.close_to_tray = v;
     }
     if let Some(v) = patch.auto_check_update {
-        s.auto_check_update = v;
+        next.auto_check_update = v;
     }
     if let Some(v) = patch.update_source {
         if ["github", "direct"].contains(&v.as_str()) {
-            s.update_source = v;
+            next.update_source = v;
         }
     }
 
-    settings::save_settings(s);
-    // 热键可能被修改:立即重注册
-    crate::platform::hotkey::reload(crate::build_hotkey_specs(s));
-    // 截图热键/监听开关改动:同步刷新托盘菜单(传入当前值避免重入 AppState 锁)
-    if patch.hotkey_screenshot.is_some() || patch.monitor_enabled.is_some() {
-        crate::update_tray_menu(&app, &s.hotkey_screenshot, s.monitor_enabled);
+    if let Some(dir) = storage_dir_to_apply {
+        // 先切换历史库；切换失败时保留旧目录设置。
+        let resolved = settings::resolve_storage_dir(&dir);
+        if let Err(error) = history.reopen(&resolved) {
+            if autostart_changed {
+                if let Err(restore_error) =
+                    crate::platform::autostart::apply(current.boot_start_enabled)
+                {
+                    log::error!("恢复开机自启设置失败: {restore_error}");
+                }
+            }
+            restore_hotkeys(current, hotkeys_changed);
+            return Err(format!("切换储存目录失败: {error}"));
+        }
+    }
+
+    if let Some(v) = max_history_to_apply {
+        history.set_max_entries(v);
+    }
+    if let Some(v) = retention_days_to_apply {
+        if v > 0 {
+            if let Err(e) = history.prune_older_than(v) {
+                log::warn!("按保留天数清理历史失败: {e}");
+            }
+        }
+    }
+
+    *current = next;
+    settings::save_settings(current);
+    // The tray reads the current preferences; release AppState before rebuilding it.
+    drop(guard);
+    if tray_needs_update {
+        crate::update_tray_menu(&app);
     }
     // 广播给所有窗口(主题等即时生效)
     let _ = app.emit("settings-changed", ());
     Ok(())
+}
+
+// ---- OCR 引擎 ----
+
+#[tauri::command]
+pub fn ocr_engines_list() -> Result<Vec<crate::ocr_engines::EngineInfo>, String> {
+    crate::ocr_engines::list()
+}
+
+#[tauri::command]
+pub async fn ocr_engine_download(app: AppHandle, engine_id: String) -> Result<(), String> {
+    crate::ocr_engines::download(app, engine_id).await
+}
+
+#[tauri::command]
+pub fn ocr_engine_cancel_download(engine_id: String) -> Result<(), String> {
+    crate::ocr_engines::cancel_download(&engine_id)
+}
+
+#[tauri::command]
+pub fn ocr_engine_download_state() -> Option<crate::ocr_engines::DownloadProgress> {
+    crate::ocr_engines::download_state()
+}
+
+#[tauri::command]
+pub async fn ocr_engine_remove(
+    state: State<'_, SharedState>,
+    engine_id: String,
+) -> Result<(), String> {
+    let shared = state.inner().clone();
+    drop(state);
+    tauri::async_runtime::spawn_blocking(move || {
+        // Serialize removal with selection so the saved engine always remains installed.
+        let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.settings.ocr_engine == engine_id {
+            return Err("请先选择其他 OCR 引擎，再删除当前引擎".to_string());
+        }
+        crate::ocr_engines::remove(&engine_id)
+    })
+    .await
+    .map_err(|error| format!("删除 OCR 引擎任务失败: {error}"))?
 }
 
 // ---- 数据管理 / 关于 ----
@@ -747,8 +1139,11 @@ pub fn pick_files(_app: AppHandle) -> Result<Vec<String>, String> {
 
 /// 活跃用户进程候选(可见窗口进程,排除系统进程),供过滤进程下拉。
 #[tauri::command]
-pub fn list_user_processes() -> Vec<crate::platform::processes::ProcessEntry> {
-    crate::platform::processes::list_user_processes()
+pub async fn list_user_processes() -> Result<Vec<crate::platform::processes::ProcessEntry>, String> {
+    // 枚举进程也会读取 Shell 图标，避免占用窗口线程。
+    tauri::async_runtime::spawn_blocking(crate::platform::processes::list_user_processes)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -780,6 +1175,8 @@ pub struct DeviceInfoDto {
     pub platform: Option<String>,
     #[serde(alias = "Ip")]
     pub ip: Option<String>,
+    #[serde(alias = "TransferPort")]
+    pub transfer_port: Option<u16>,
     #[serde(alias = "Version")]
     pub version: Option<String>,
     #[serde(alias = "Online")]
@@ -798,6 +1195,7 @@ impl Default for DeviceInfoDto {
             name: None,
             platform: None,
             ip: None,
+            transfer_port: None,
             version: None,
             online: false,
             last_seen_at: None,
@@ -980,6 +1378,7 @@ pub async fn paste_item(
     app: tauri::AppHandle,
     state: State<'_, SharedState>,
     id: i64,
+    plain_text: Option<bool>,
 ) -> Result<(), String> {
     let target = crate::PASTE_TARGET
         .lock()
@@ -992,13 +1391,12 @@ pub async fn paste_item(
 
     // 写剪贴板(专用线程执行阻塞调用;超时兜底)
     let state2 = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            let item = item_by_id(&state2, id)?;
-            let rich_text = state2.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
-            let payload = payload_from_item(&item, rich_text)?;
-            crate::platform::writer::submit_history(payload, 3000)
-        })
-        .await.map_err(|e| e.to_string())??;
+    let paste = tauri::async_runtime::spawn_blocking(move || {
+        let item = item_by_id(&state2, id)?;
+        let rich_text = !plain_text.unwrap_or(false)
+            && state2.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
+        crate::platform::paste::prepare(payload_from_item(&item, rich_text)?)
+    }).await.map_err(|e| e.to_string())??;
 
     // 隐藏弹窗让焦点自然回落(置顶模式下保持可见,不强制切前台)
     let keep_visible = crate::pinned();
@@ -1011,7 +1409,7 @@ pub async fn paste_item(
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         guard.settings.paste_key.clone()
     };
-    crate::platform::paste::inject(&target, keep_visible, &paste_key)
+    crate::platform::paste::inject(&target, keep_visible, &paste_key, paste)
 }
 
 /// 图钉开关(前端按钮);置顶由 Ctrl+Alt+T 或本命令设置。
@@ -1231,8 +1629,8 @@ pub async fn sync_send_text(
 
 /// 检测文本的智能动作(toast 卡片渲染;本地路径/文件存在性必须由后端判定)。
 #[tauri::command]
-pub fn smart_detect(
-    state: State<SharedState>,
+pub async fn smart_detect(
+    state: State<'_, SharedState>,
     text: String,
     for_toast: Option<bool>,
 ) -> Result<Option<crate::smart::SmartAction>, String> {
@@ -1247,13 +1645,25 @@ pub fn smart_detect(
             url: s.smart_url_enabled,
         }
     };
-    Ok(crate::smart::detect(&text, toggles, for_toast.unwrap_or(false)))
+    let for_toast = for_toast.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || crate::smart::detect(&text, toggles, for_toast))
+        .await
+        .map_err(|error| format!("智能识别任务失败: {error}"))
+}
+
+/// 返回受支持网盘及本机客户端安装状态(设置页调用)。
+#[tauri::command]
+pub async fn get_netdisk_clients() -> Result<Vec<crate::smart::NetdiskProviderStatus>, String> {
+    tauri::async_runtime::spawn_blocking(|| crate::smart::netdisk_provider_statuses(true))
+        .await
+        .map_err(|error| format!("网盘客户端检测任务失败: {error}"))
 }
 
 /// 执行直达卡片动作(命令与「打开链接」热键共用)。
 pub fn exec_spec(action: crate::smart::SmartActionSpec) -> Result<(), String> {
     match action.kind.as_str() {
         "open_url" => crate::platform::shell::open_url(&action.arg),
+        "open_netdisk" => crate::smart::execute_netdisk(&action.arg),
         "open_path" => {
             std::process::Command::new("explorer")
                 .arg(&action.arg)
@@ -1389,14 +1799,151 @@ pub struct ChatMessageDto {
 }
 
 /// 上传文件给指定设备(互传;文件不进剪贴板历史,铁律)。
+fn transfer_progress_reporter(
+    app: AppHandle,
+    transfer_id: String,
+) -> impl FnMut(u64, u64) + Send + 'static {
+    let mut last_sent = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    let started_at = last_emit;
+    move |sent, total| {
+        if transfer_id.is_empty() {
+            return;
+        }
+        let boundary = sent == 0 || sent >= total;
+        let throttled = !boundary
+            && sent.saturating_sub(last_sent) < 512 * 1024
+            && last_emit.elapsed() < std::time::Duration::from_millis(80);
+        if throttled {
+            return;
+        }
+        let percent = if total == 0 {
+            100
+        } else {
+            sent.saturating_mul(100).checked_div(total).unwrap_or(100).min(100)
+        };
+        let elapsed = started_at.elapsed();
+        let bytes_per_second = if elapsed.as_secs_f64() > 0.0 {
+            (sent as f64 / elapsed.as_secs_f64()) as u64
+        } else {
+            0
+        };
+        let _ = app.emit(
+            "transfer-progress",
+            serde_json::json!({
+                "transferId": &transfer_id,
+                "sentBytes": sent,
+                "totalBytes": total,
+                "percent": percent,
+                "bytesPerSecond": bytes_per_second,
+                "direction": "send",
+                "status": "running",
+            }),
+        );
+        last_sent = sent;
+        last_emit = std::time::Instant::now();
+    }
+}
+
+#[tauri::command]
+pub fn sync_pending_file_offers() -> Result<Vec<crate::sync::api::FileOffer>, String> {
+    Ok(crate::sync::engine::pending_file_offers())
+}
+
+#[tauri::command]
+pub async fn sync_respond_file_offer(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    offer: serde_json::Value,
+    accept: bool,
+) -> Result<(), String> {
+    let offer: crate::sync::api::FileOffer = serde_json::from_value(offer)
+        .map_err(|error| format!("文件 offer 无效: {error}"))?;
+    let (server_url, token, device_id) = {
+        let guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.settings.server_url.clone(),
+            guard.settings.auth_token.clone(),
+            guard.settings.device_id.clone(),
+        )
+    };
+    if accept && !crate::sync::local_transfer::validate_offer(&offer) {
+        return Err("文件 offer 无效，无法启动接收".into());
+    }
+    if let Err(error) = crate::sync::api::respond_file_offer(
+        &server_url,
+        &token,
+        &device_id,
+        &offer.offer_id,
+        accept,
+    )
+    .await
+    {
+        return Err(error.to_string());
+    }
+    crate::sync::engine::remove_pending_file_offer(&offer.offer_id);
+    if accept {
+        if offer.uses_relay_transport() {
+            crate::sync::local_transfer::start_relay_receive(
+                app,
+                state.inner().clone(),
+                server_url,
+                token,
+                device_id,
+                offer,
+            );
+        } else {
+            crate::sync::local_transfer::register_offer(offer);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_cancel_file_transfer(
+    state: State<'_, SharedState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    let transfer_id = transfer_id.trim().to_string();
+    if transfer_id.is_empty() {
+        return Err("传输 ID 为空".into());
+    }
+    let info = crate::sync::engine::cancel_transfer(&transfer_id);
+    let Some(info) = info else {
+        return Ok(());
+    };
+    let (server_url, token, device_id) = {
+        let guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.settings.server_url.clone(),
+            guard.settings.auth_token.clone(),
+            guard.settings.device_id.clone(),
+        )
+    };
+    crate::sync::api::cancel_file_offer(
+        &server_url,
+        &token,
+        &device_id,
+        &info.offer_id,
+        info.target_device_id.as_deref(),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn sync_send_file(
     app: AppHandle,
     state: State<'_, SharedState>,
     file_path: String,
     target_device_ids: Option<Vec<String>>,
+    transfer_id: Option<String>,
+    inline_file_base64: Option<String>,
+    inline_file_name: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let targets = target_device_ids.unwrap_or_default();
+    // None 表示调用方尚未明确选择目标；只有显式空数组才表示“所有设备”广播。
+    let targets = target_device_ids
+        .ok_or_else(|| "请先选择接收设备或“所有设备”".to_string())?;
     let (server_url, token, device_id, device_name) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         (
@@ -1406,14 +1953,244 @@ pub async fn sync_send_file(
             guard.settings.device_name.clone(),
         )
     };
-    let file = crate::sync::api::upload_file(&server_url, &token, &file_path, &device_id, &device_name, "Windows", crate::VERSION, &targets)
+    let inline_temp = if let Some(encoded) = inline_file_base64 {
+        use base64::Engine as _;
+        const MAX_INLINE_BYTES: usize = 10 * 1024 * 1024;
+        let payload = encoded.split_once(',').map(|(_, value)| value).unwrap_or(&encoded);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .map_err(|e| format!("粘贴图片解码失败: {e}"))?;
+        if bytes.is_empty() {
+            return Err("粘贴图片内容为空".into());
+        }
+        if bytes.len() > MAX_INLINE_BYTES {
+            return Err("粘贴图片超过 10MB 上限".into());
+        }
+        let name = inline_file_name
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("clipboard-image.png");
+        Some(
+            crate::sync::api::TempTransferFile::create(name, &bytes)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        if file_path.trim().is_empty() {
+            return Err("文件路径为空".into());
+        }
+        None
+    };
+    let upload_path = inline_temp
+        .as_ref()
+        .map(|temp| temp.path().to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_path.clone());
+    let progress_transfer_id = transfer_id.clone().unwrap_or_default();
+    let file_name = std::path::Path::new(&upload_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| upload_path.clone());
+    let (size, sha256) = crate::sync::api::file_sha256(&upload_path)
         .await
-        .map_err(|e| e.to_string())?.ok_or("服务器返回的文件记录无效")?;
-    let value = serde_json::to_value(&file).map_err(|e| e.to_string())?;
-    state.lock().unwrap_or_else(|p| p.into_inner()).history
-        .cache_transfer_file(&file.file_id, &value).map_err(|e| e.to_string())?;
-    let _ = app.emit("file-transferred", &value);
-    Ok(value)
+        .map_err(|e| e.to_string())?;
+    let transfer_control = crate::sync::engine::begin_transfer(&progress_transfer_id);
+
+    // 文件本体默认通过服务器 relay 流式传输，不依赖设备 IP 或本地监听端口。
+    let mut relay_record: Option<serde_json::Value> = None;
+    let mut relay_sent_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let devices = crate::sync::api::get_devices(&server_url, &device_id, &token)
+        .await
+        .unwrap_or_default();
+    let candidate_ids: Vec<String> = if targets.is_empty() {
+        devices
+            .iter()
+            .filter(|device| {
+                !device.is_current
+                    && !device.id.eq_ignore_ascii_case(&device_id)
+                    && device.online
+            })
+            .map(|device| device.id.clone())
+            .collect()
+    } else {
+        targets
+            .iter()
+            .filter(|id| {
+                devices
+                    .iter()
+                    .any(|device| device.id.eq_ignore_ascii_case(id) && device.online)
+            })
+            .cloned()
+            .collect()
+    };
+    if !candidate_ids.is_empty() {
+        let file_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut responses = crate::sync::engine::register_file_offer_waiter(&file_id);
+        match crate::sync::api::create_file_offer(
+            &server_url,
+            &token,
+            &device_id,
+            &device_name,
+            &file_id,
+            &file_name,
+            size,
+            &sha256,
+            &candidate_ids,
+            None,
+        )
+        .await
+        {
+            Ok(response) => {
+                crate::sync::engine::set_transfer_offer(
+                    &progress_transfer_id,
+                    &response.offer.offer_id,
+                    None,
+                );
+                let relay_file_id = if response.offer.file_id.trim().is_empty() {
+                    file_id.clone()
+                } else {
+                    response.offer.file_id.clone()
+                };
+                // offer 创建后等待目标接受，随后由目标与本机在服务器上配对 relay 流。
+                let deadline = response
+                    .offer
+                    .expires_at
+                    .as_deref()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| {
+                        let now = chrono::Utc::now();
+                        let seconds = (value.with_timezone(&chrono::Utc) - now).num_seconds();
+                        tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(seconds.max(1) as u64)
+                    })
+                    .unwrap_or_else(|| {
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(65)
+                    });
+                let expected: std::collections::HashSet<String> = candidate_ids
+                    .iter()
+                    .map(|id| id.to_ascii_lowercase())
+                    .collect();
+                let mut resolved = std::collections::HashSet::new();
+                let mut sent_any = false;
+                while resolved.len() < expected.len() {
+                    let remaining =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let signal = tokio::select! {
+                        _ = transfer_control.wait_cancelled() => {
+                            let _ = crate::sync::api::cancel_file_offer(
+                                &server_url,
+                                &token,
+                                &device_id,
+                                &response.offer.offer_id,
+                                None,
+                            ).await;
+                            crate::sync::engine::end_transfer(&progress_transfer_id);
+                            return Err("传输已取消".into());
+                        }
+                        result = tokio::time::timeout(remaining, responses.recv()) => match result {
+                            Ok(Some(signal)) => signal,
+                            _ => break,
+                        },
+                    };
+                    let target_id = signal.device_id.to_ascii_lowercase();
+                    if !expected.contains(&target_id) || !resolved.insert(target_id.clone()) {
+                        continue;
+                    }
+                    if !signal.action.eq_ignore_ascii_case("accepted") {
+                        continue;
+                    }
+                    let Some(target_id) =
+                        candidate_ids.iter().find(|id| id.eq_ignore_ascii_case(&target_id))
+                    else {
+                        continue;
+                    };
+                    let progress = transfer_progress_reporter(
+                        app.clone(),
+                        progress_transfer_id.clone(),
+                    );
+                    match crate::sync::api::send_file_to_peer(
+                        &server_url,
+                        &token,
+                        &device_id,
+                        &response.offer.offer_id,
+                        target_id,
+                        &relay_file_id,
+                        &upload_path,
+                        size,
+                        &sha256,
+                        progress,
+                        transfer_control.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            relay_sent_ids.insert(target_id.to_ascii_lowercase());
+                            sent_any = true;
+                        }
+                        Err(error) => {
+                            log::warn!("服务器中继传输目标 {target_id} 失败: {error}");
+                        }
+                    }
+                }
+                crate::sync::engine::unregister_file_offer_waiter(&file_id);
+                if !sent_any {
+                    crate::sync::engine::end_transfer(&progress_transfer_id);
+                    return Err("没有目标设备接受并完成文件传输".into());
+                }
+                if !relay_sent_ids.is_empty() {
+                    let record = crate::sync::api::FileTransferInfo {
+                        file_id: relay_file_id,
+                        file_name: file_name.clone(),
+                        size: i64::try_from(size).unwrap_or(i64::MAX),
+                        content_hash: sha256.clone(),
+                        device_id: device_id.clone(),
+                        device_name: Some(device_name.clone()),
+                        created_at: Some(
+                            chrono::Utc::now().to_rfc3339_opts(
+                                chrono::SecondsFormat::Millis,
+                                true,
+                            ),
+                        ),
+                        download_url: if inline_temp.is_none() {
+                            upload_path.clone()
+                        } else {
+                            String::new()
+                        },
+                        offer_id: String::new(),
+                    };
+                    let value = serde_json::to_value(&record).map_err(|e| e.to_string())?;
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .history
+                        .cache_transfer_file(&record.file_id, &value)
+                        .map_err(|e| e.to_string())?;
+                    let _ = app.emit("file-transferred", &value);
+                    relay_record = Some(value);
+                }
+            }
+            Err(error) => {
+                crate::sync::engine::unregister_file_offer_waiter(&file_id);
+                crate::sync::engine::end_transfer(&progress_transfer_id);
+                return Err(format!("创建文件中继传输请求失败: {error}"));
+            }
+        }
+    }
+
+    if relay_record.is_none() {
+        let reason = if targets.is_empty() {
+            "没有可用的在线设备"
+        } else {
+            "目标设备当前不在线，文件未发送"
+        };
+        crate::sync::engine::end_transfer(&progress_transfer_id);
+        return Err(reason.into());
+    }
+    drop(inline_temp);
+    crate::sync::engine::end_transfer(&progress_transfer_id);
+    relay_record.ok_or_else(|| "文件发送失败".to_string())
 }
 
 #[tauri::command]
@@ -1428,23 +2205,44 @@ pub fn transfer_files_query(state: State<SharedState>) -> Result<Vec<serde_json:
     Ok(files)
 }
 
-/// 隐藏 toast 窗口(前端倒计时结束调用;后端 6s 兜底)。
+/// 隐藏 toast 窗口并清空当前卡片主操作(前端倒计时结束调用)。
 #[tauri::command]
-pub fn hide_toast(app: tauri::AppHandle) -> Result<(), String> {
+pub fn hide_toast(app: tauri::AppHandle, revision: u64) -> Result<(), String> {
     use tauri::Manager;
-    if let Some(w) = app.get_webview_window("toast") {
-        let _ = w.hide();
-    }
-    Ok(())
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let dismissed = crate::LAST_SMART_ACTION.lock().unwrap_or_else(|p| p.into_inner())
+            .take_if(|(current, _)| *current == revision).is_some();
+        if dismissed {
+            if let Some(window) = handle.get_webview_window("toast") { let _ = window.hide(); }
+        }
+    }).map_err(|error| error.to_string())
 }
 
-/// 下载互传文件到用户下载目录(文件名取推送元数据;重名自动追加序号)。
+/// 将本地接收的互传文件通过系统保存对话框写入用户选择的路径。
 #[tauri::command]
 pub async fn download_transfer_file(
     state: State<'_, SharedState>,
     file_id: String,
     file_name: String,
 ) -> Result<String, String> {
+    let local_path = {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.history.query_transfer_files().ok().and_then(|items| {
+            items.into_iter().find(|item| item.get("fileId").and_then(|v| v.as_str()) == Some(file_id.as_str()))
+                .and_then(|item| item.get("downloadUrl").and_then(|v| v.as_str()).map(str::to_string))
+        })
+    };
+    let safe_name = file_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let destination = choose_transfer_save_path(&safe_name)?
+        .ok_or_else(|| "已取消保存".to_string())?;
+    if let Some(path) = local_path.filter(|path| std::path::Path::new(path).is_file()) {
+        if std::path::Path::new(&path) != destination {
+            std::fs::copy(path, &destination).map_err(|e| format!("写入失败: {e}"))?;
+        }
+        persist_transfer_path(&state, &file_id, &destination)?;
+        return Ok(destination.to_string_lossy().into_owned());
+    }
     let (server_url, device_id, token) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         (
@@ -1458,32 +2256,62 @@ pub async fn download_transfer_file(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "文件在服务端已丢失(410)".to_string())?;
 
-    // 保存到 Downloads(重名追加序号)
-    let downloads = dirs_download();
-    let safe_name = file_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-    let mut final_path = downloads.join(&safe_name);
-    let mut n = 1u32;
-    while final_path.exists() {
-        let stem = std::path::Path::new(&safe_name)
-            .file_stem()
-            .map(|x| x.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into());
-        let ext = std::path::Path::new(&safe_name)
-            .extension()
-            .map(|x| x.to_string_lossy().into_owned())
-            .map(|e| format!(".{e}"))
-            .unwrap_or_default();
-        final_path = downloads.join(format!("{stem} ({n}){ext}"));
-        n += 1;
-    }
-    std::fs::write(&final_path, &bytes).map_err(|e| format!("写入失败: {e}"))?;
-    Ok(final_path.to_string_lossy().into_owned())
+    std::fs::write(&destination, &bytes).map_err(|e| format!("写入失败: {e}"))?;
+    persist_transfer_path(&state, &file_id, &destination)?;
+    Ok(destination.to_string_lossy().into_owned())
 }
 
-fn dirs_download() -> std::path::PathBuf {
-    std::env::var("USERPROFILE")
-        .map(|h| std::path::PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(|_| std::env::temp_dir())
+fn persist_transfer_path(
+    state: &State<SharedState>,
+    file_id: &str,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    let guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(mut record) = guard
+        .history
+        .query_transfer_files()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|item| item.get("fileId").and_then(|value| value.as_str()) == Some(file_id))
+    else {
+        return Ok(());
+    };
+    record["downloadUrl"] = destination.to_string_lossy().into_owned().into();
+    guard
+        .history
+        .cache_transfer_file(file_id, &record)
+        .map_err(|error| error.to_string())
+}
+
+fn choose_transfer_save_path(file_name: &str) -> Result<Option<std::path::PathBuf>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+
+    let hwnd: HWND = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("创建保存对话框失败: {e}"))?;
+        let _ = dialog.SetTitle(windows::core::w!("保存互传文件"));
+        let name: Vec<u16> = file_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = dialog.SetFileName(PCWSTR(name.as_ptr()));
+        if dialog.Show(hwnd).is_err() {
+            return Ok(None);
+        }
+        let item = dialog.GetResult().map_err(|e| format!("获取保存路径失败: {e}"))?;
+        let path_pwstr = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(|e| format!("获取保存路径失败: {e}"))?;
+        let mut len = 0usize;
+        while *path_pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_pwstr.0, len));
+        CoTaskMemFree(Some(path_pwstr.0 as *const _));
+        Ok(Some(std::path::PathBuf::from(path)))
+    }
 }
 
 /// 移除设备(设备列表行内操作;操作后刷新缓存并广播)。
@@ -1620,7 +2448,7 @@ pub fn screenshot_cancel(app: AppHandle) -> Result<(), String> {
 
 /// 选区确认 → 复制到剪贴板(经写入线程;历史由 capture 管线自动入库)。
 #[tauri::command]
-pub fn screenshot_copy(
+pub async fn screenshot_copy(
     app: AppHandle,
     monitor_id: u32,
     rect: ScreenshotRect,
@@ -1628,14 +2456,50 @@ pub fn screenshot_copy(
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
 ) -> Result<(), String> {
-    let ann = annotation_png.as_deref().and_then(|s| {
-        if s.is_empty() { None } else { Some(decode_data_url(s)) }
-    }).transpose()?;
-    let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), adjustments.as_ref(), corner_radius.unwrap_or(0))?;
-    let png = crate::screenshot::encode_png(&img)?;
-    crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ann = annotation_png
+            .as_deref()
+            .and_then(|s| {
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(decode_data_url(s))
+                }
+            })
+            .transpose()?;
+        let img = screenshot_crop(
+            monitor_id,
+            &rect,
+            ann.as_deref(),
+            adjustments.as_ref(),
+            corner_radius.unwrap_or(0),
+        )?;
+        let png = crate::screenshot::encode_png(&img)?;
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     crate::screenshot::cancel(&app);
     Ok(())
+}
+
+/// 选区确认 → OCR 原始截图底图(不包含标注与调整)。
+#[tauri::command]
+pub async fn screenshot_ocr(
+    state: State<'_, SharedState>,
+    monitor_id: u32,
+    rect: ScreenshotRect,
+) -> Result<String, String> {
+    let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
+    drop(state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
+        let png = crate::screenshot::encode_png(&img)?;
+        crate::clipboard_tools::ocr_png(&engine, &png)
+            .map_err(|error| format!("截图 OCR 失败: {error}"))
+    })
+    .await
+    .map_err(|error| format!("截图 OCR 任务执行失败: {error}"))?
 }
 
 /// 选区确认 → 另存为 PNG(系统保存对话框,记忆最近目录)。
@@ -1731,7 +2595,6 @@ pub async fn screenshot_pin(
     monitor_id: u32,
     rect: ScreenshotRect,
     annotation_png: Option<String>,
-    corner_radius: Option<u32>,
 ) -> Result<(), String> {
     log::info!("贴图开始: monitor={monitor_id} rect={:?}", (rect.x, rect.y, rect.width, rect.height));
     let ann = annotation_png.as_deref().and_then(|s| {
@@ -1754,7 +2617,7 @@ pub async fn screenshot_pin(
     let pin_id = uuid::Uuid::new_v4().simple().to_string();
     let pin_id_task = pin_id.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32), String> {
-        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, corner_radius.unwrap_or(0))?;
+        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0)?;
         let path = crate::screenshot::pin_path(&pin_id_task);
         let png = crate::screenshot::encode_png(&img)?;
         std::fs::write(&path, png).map_err(|e| format!("贴图缓存写入失败: {e}"))?;
@@ -1770,6 +2633,19 @@ pub async fn screenshot_pin(
     spawn_pin_windows(&app, &pin_id, screen_pos, prepared.0, prepared.1)
 }
 
+fn pin_outer_position_for_inner_origin(
+    target_inner_position: tauri::PhysicalPosition<i32>,
+    outer_position: tauri::PhysicalPosition<i32>,
+    inner_position: tauri::PhysicalPosition<i32>,
+) -> tauri::PhysicalPosition<i32> {
+    let correction_x = target_inner_position.x.saturating_sub(inner_position.x);
+    let correction_y = target_inner_position.y.saturating_sub(inner_position.y);
+    tauri::PhysicalPosition::new(
+        outer_position.x.saturating_add(correction_x),
+        outer_position.y.saturating_add(correction_y),
+    )
+}
+
 /// 创建贴图窗口 + 工具条(截图贴图与「剪贴板图片贴图」共用)。
 /// 窗口创建必须在主线程:通过 run_on_main_thread 投递,避免阻塞 IPC。
 fn spawn_pin_windows(
@@ -1779,12 +2655,12 @@ fn spawn_pin_windows(
     px_w: u32,
     px_h: u32,
 ) -> Result<(), String> {
-    let (w, h) = (px_w as f64, px_h as f64);
+    use tauri::Manager;
     let label = format!("pin-{pin_id}");
     let tools_label = format!("pin-tools-{pin_id}");
-    // flashot 设计:工具条是独立窗口(40px 宽竖排),挂在贴图右侧,永不被贴图窗口裁剪
-    const TOOLS_W: f64 = 160.0; // 40px 可见竖条 + 120px 透明区给 tooltip
-    let tools_x = screen_pos.0 as f64 + w;
+    // 工具条使用独立透明窗口，常规态竖排靠在图片右侧，编辑态扩展为横栏。
+    const TOOLS_W: f64 = 160.0; // 44px 可见竖条 + 116px 透明区给 tooltip
+    let tools_x = screen_pos.0 as f64 + px_w as f64;
     let tools_y = screen_pos.1 as f64;
     let pin_id_main = pin_id.to_string();
 
@@ -1796,7 +2672,7 @@ fn spawn_pin_windows(
     let prepared = (px_w, px_h);
     app.run_on_main_thread(move || {
         let result = (|| -> Result<(), String> {
-            tauri::WebviewWindowBuilder::new(
+            let pin = tauri::WebviewWindowBuilder::new(
                 &app_main,
                 &label_main,
                 tauri::WebviewUrl::App("index.html".into()),
@@ -1806,18 +2682,37 @@ fn spawn_pin_windows(
             .resizable(false)
             .skip_taskbar(true)
             .always_on_top(true)
-            .shadow(false)
+            .shadow(true)
             .transparent(true)
-            .position(screen_pos.0 as f64, screen_pos.1 as f64)
-            .inner_size(w, h)
+            .visible(false)
+            .position(0.0, 0.0)
+            .inner_size(1.0, 1.0)
             .build()
-            .map(|win| {
-                let _ = win.set_position(tauri::PhysicalPosition::new(screen_pos.0, screen_pos.1));
-                let _ = win.set_size(tauri::PhysicalSize::new(prepared.0, prepared.1));
-            })
             .map_err(|e| format!("创建贴图窗口失败: {e}"))?;
+            disable_pin_window_rounding(&pin);
+            let target_inner_position = tauri::PhysicalPosition::new(screen_pos.0, screen_pos.1);
+            pin.set_position(target_inner_position)
+                .map_err(|error| format!("设置贴图位置失败: {error}"))?;
+            pin.set_size(tauri::PhysicalSize::new(prepared.0, prepared.1))
+                .map_err(|error| format!("设置贴图尺寸失败: {error}"))?;
+            let outer_position = pin
+                .outer_position()
+                .map_err(|error| format!("读取贴图窗口位置失败: {error}"))?;
+            let inner_position = pin
+                .inner_position()
+                .map_err(|error| format!("读取贴图内容位置失败: {error}"))?;
+            let aligned_outer_position = pin_outer_position_for_inner_origin(
+                target_inner_position,
+                outer_position,
+                inner_position,
+            );
+            pin.set_position(aligned_outer_position)
+                .map_err(|error| format!("校准贴图内容位置失败: {error}"))?;
+            pin.show()
+                .map_err(|error| format!("显示贴图窗口失败: {error}"))?;
+            let _ = pin.set_focus();
 
-            // 工具条窗口(独立,右侧竖排 40px)
+            // 工具条窗口(独立,44px 可见竖栏)
             tauri::WebviewWindowBuilder::new(
                 &app_main,
                 &tools_label_main,
@@ -1830,21 +2725,15 @@ fn spawn_pin_windows(
             .always_on_top(true)
             .shadow(false)
             .transparent(true)
+            .visible(false)
+            .focused(false)
             .position(tools_x, tools_y)
-            .inner_size(TOOLS_W, 240.0)
+            .inner_size(TOOLS_W, 256.0)
             .build()
             .map(|win| {
-                let sf = win.scale_factor().unwrap_or(1.0);
-                let _ = win.set_position(tauri::PhysicalPosition::new(
-                    (tools_x * sf) as i32,
-                    (tools_y * sf) as i32,
-                ));
-                let _ = win.set_size(tauri::PhysicalSize::new(
-                    (TOOLS_W * sf) as u32,
-                    (240.0 * sf) as u32,
-                ));
-                // flashot:工具条常驻显示(不用悬停切换,避免鼠标移过去就消失)
-                let _ = win.show();
+                if let Some(pin) = app_main.get_webview_window(&label_main) {
+                    position_pin_tools(&pin, &win, false, false);
+                }
             })
             .map_err(|e| format!("创建贴图工具条失败: {e}"))?;
             Ok(())
@@ -1879,16 +2768,22 @@ pub async fn pin_from_clipboard(app: AppHandle) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     // 读剪贴板图片(PNG 优先,回落 CF_DIB → PNG)。读取在阻塞线程里做。
-    let png = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let clipboard = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let read = unsafe { crate::platform::monitor::read_clipboard() };
         match read {
-            Ok((_, _, _, Some(png))) if !png.is_empty() => Ok(png),
-            Ok(_) => Err("剪贴板里没有图片".into()),
+            Ok(content) => Ok(content),
             Err(()) => Err("剪贴板被占用,读取失败".into()),
         }
     })
     .await
     .map_err(|e| format!("读取剪贴板任务失败: {e}"))??;
+
+    let (text, _, _, png) = clipboard;
+    let Some(png) = png.filter(|png| !png.is_empty()) else {
+        let text = text.filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| "剪贴板里没有可贴出的文本或图片".to_string())?;
+        return create_text_pin(&app, text);
+    };
 
     // 决定贴图位置:光标所在显示器工作区居中,尺寸按图片原尺寸(超大时缩到 80%)
     let (origin, px_w, px_h) = {
@@ -1948,19 +2843,1068 @@ pub async fn pin_from_clipboard(app: AppHandle) -> Result<(), String> {
     spawn_pin_windows(&app, &pin_id, origin, px_w, px_h)
 }
 
-/// 贴图工具条窗口可见性(随贴图悬停/移动)。
+fn create_text_pin(app: &AppHandle, text: String) -> Result<(), String> {
+    let (width, height) = text_pin_dimensions(&text);
+    let pin_id = uuid::Uuid::new_v4().simple().to_string();
+    std::fs::write(crate::screenshot::pin_text_path(&pin_id), &text)
+        .map_err(|error| format!("保存文本贴图失败: {error}"))?;
+    let (origin, px_w, px_h) = center_pin_on_cursor_monitor(width, height);
+    log::info!("剪贴板文本贴图: {} 字符 @ {:?}", text.chars().count(), origin);
+    spawn_pin_windows(app, &pin_id, origin, px_w, px_h)
+}
+
+#[tauri::command]
+pub async fn pin_history_item(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    id: i64,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    let item = item_by_id(&state, id)?;
+    match item.entry_type.as_str() {
+        "Text" => create_text_pin(
+            &app,
+            item.text.filter(|text| !text.trim().is_empty())
+                .ok_or_else(|| "文本条目为空".to_string())?,
+        ),
+        "Image" => {
+            let bytes = if let Some(path) = item.image_path.as_deref().filter(|path| std::path::Path::new(path).is_file()) {
+                tauri::async_runtime::spawn_blocking({
+                    let path = path.to_string();
+                    move || std::fs::read(path).map_err(|error| format!("图片读取失败: {error}"))
+                })
+                .await
+                .map_err(|error| error.to_string())??
+            } else if let Some(image_ref) = item.image_ref.as_deref().filter(|image_ref| !image_ref.is_empty()) {
+                let (server_url, device_id, token) = {
+                    let settings = &state.lock().unwrap_or_else(|p| p.into_inner()).settings;
+                    (settings.server_url.clone(), settings.device_id.clone(), settings.auth_token.clone())
+                };
+                crate::sync::api::download_image(&server_url, &device_id, &token, image_ref)
+                    .await
+                    .map_err(|error| format!("远端图片下载失败: {}", error.message))?
+                    .ok_or_else(|| "远端图片已不存在".to_string())?
+            } else {
+                return Err("图片缓存缺失".into());
+            };
+            create_image_pin(&app, bytes)
+        }
+        _ => Err("此条目类型不能贴图".into()),
+    }
+}
+
+fn create_image_pin(app: &AppHandle, bytes: Vec<u8>) -> Result<(), String> {
+    let image = image::load_from_memory(&bytes).map_err(|error| format!("图片解码失败: {error}"))?;
+    let image = image.into_rgba8();
+    let png = crate::screenshot::encode_png(&image)?;
+    let pin_id = uuid::Uuid::new_v4().simple().to_string();
+    std::fs::write(crate::screenshot::pin_path(&pin_id), png)
+        .map_err(|error| format!("图片贴图缓存写入失败: {error}"))?;
+    let (origin, px_w, px_h) = center_pin_on_cursor_monitor(image.width(), image.height());
+    spawn_pin_windows(app, &pin_id, origin, px_w, px_h)
+}
+
+fn text_pin_dimensions(text: &str) -> (u32, u32) {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_units = 0usize;
+    let mut max_units = 0usize;
+    for paragraph in text.lines() {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        for character in paragraph.chars() {
+            let units = if character.is_ascii() { 1 } else { 2 };
+            if current_units + units > 54 && !current.is_empty() {
+                max_units = max_units.max(current_units);
+                lines.push(std::mem::take(&mut current));
+                current_units = 0;
+            }
+            current.push(character);
+            current_units += units;
+        }
+        max_units = max_units.max(current_units);
+        lines.push(std::mem::take(&mut current));
+        current_units = 0;
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    let width = ((max_units.max(8) as u32) * 12 + 40).clamp(180, 688);
+    let height = ((lines.len() as u32) * 30 + 36).clamp(66, 768);
+    (width, height)
+}
+
+fn center_pin_on_cursor_monitor(width: u32, height: u32) -> ((i32, i32), u32, u32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let cursor = unsafe {
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        point
+    };
+    let work_area = unsafe {
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+        }
+    };
+    let work_w = (work_area.right - work_area.left).max(1) as f64;
+    let work_h = (work_area.bottom - work_area.top).max(1) as f64;
+    let scale = ((work_w * 0.8) / width.max(1) as f64)
+        .min((work_h * 0.8) / height.max(1) as f64)
+        .min(1.0);
+    let px_w = (width as f64 * scale).round().max(1.0) as u32;
+    let px_h = (height as f64 * scale).round().max(1.0) as u32;
+    let x = work_area.left + (work_area.right - work_area.left - px_w as i32) / 2;
+    let y = work_area.top + (work_area.bottom - work_area.top - px_h as i32) / 2;
+    ((x, y), px_w, px_h)
+}
+
+/// 原子替换贴图缓存 PNG：先写同目录临时文件，再替换目标文件。
+fn replace_pin_file_atomically(
+    target: &std::path::Path,
+    png: &[u8],
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let dir = target
+        .parent()
+        .ok_or_else(|| "贴图缓存目录不存在".to_string())?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("pin.png");
+    let temp = dir.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let result = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&temp)
+            .map_err(|e| format!("贴图缓存写入失败: {e}"))?;
+        file.write_all(png)
+            .map_err(|e| format!("贴图缓存写入失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("贴图缓存写入失败: {e}"))?;
+        drop(file);
+        std::fs::rename(&temp, target)
+            .map_err(|e| format!("贴图缓存替换失败: {e}"))
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// 将替换图像等比适配到贴图当前占用的屏幕尺寸内。
+fn fit_pin_size(
+    bounds: tauri::PhysicalSize<u32>,
+    image_w: u32,
+    image_h: u32,
+) -> tauri::PhysicalSize<u32> {
+    if bounds.width == 0 || bounds.height == 0 || image_w == 0 || image_h == 0 {
+        return tauri::PhysicalSize::new(image_w.max(1), image_h.max(1));
+    }
+    let scale = (bounds.width as f64 / image_w as f64)
+        .min(bounds.height as f64 / image_h as f64);
+    let width = ((image_w as f64 * scale).round() as u32).clamp(1, bounds.width);
+    let height = ((image_h as f64 * scale).round() as u32).clamp(1, bounds.height);
+    tauri::PhysicalSize::new(width, height)
+}
+
+/// 解码并原子替换贴图内容，随后清理旧标注、适配窗口并刷新贴图与工具条。
+async fn replace_pin_from_decoded<F>(
+    app: AppHandle,
+    pin_id: String,
+    decode: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<image::RgbaImage, String> + Send + 'static,
+{
+    use tauri::Manager;
+
+    let label = format!("pin-{pin_id}");
+    let pin = app
+        .get_webview_window(&label)
+        .ok_or_else(|| "贴图窗口不存在".to_string())?;
+    let current_bounds = pin
+        .inner_size()
+        .map_err(|error| format!("读取贴图尺寸失败: {error}"))?;
+
+    let target = crate::screenshot::pin_path(&pin_id);
+    let text_path = crate::screenshot::pin_text_path(&pin_id);
+    let ann_path = crate::screenshot::pin_annotation_path(&pin_id);
+    let json_path = crate::screenshot::pin_annotation_json_path(&pin_id);
+
+    let (image_w, image_h) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32), String> {
+            let image = decode()?;
+            let (image_w, image_h) = (image.width(), image.height());
+            if image_w == 0 || image_h == 0 {
+                return Err("图片尺寸无效".into());
+            }
+            let png = crate::screenshot::encode_png(&image)?;
+            replace_pin_file_atomically(&target, &png)?;
+            let _ = std::fs::remove_file(&text_path);
+            for sidecar in [&ann_path, &json_path] {
+                match std::fs::remove_file(sidecar) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        log::warn!("清理旧贴图标注失败({}): {error}", sidecar.display());
+                    }
+                }
+            }
+            Ok((image_w, image_h))
+        })
+        .await
+        .map_err(|error| format!("替换贴图任务失败: {error}"))??;
+
+    let new_size = fit_pin_size(current_bounds, image_w, image_h);
+    pin.set_size(new_size)
+        .map_err(|error| format!("调整贴图窗口尺寸失败: {error}"))?;
+    sync_pin_tools(&app, &pin_id);
+    let _ = pin.emit("pin:refresh", ());
+    log::info!(
+        "贴图已替换: {pin_id} ({}x{} -> {}x{})",
+        image_w,
+        image_h,
+        new_size.width,
+        new_size.height
+    );
+    Ok(())
+}
+
+/// 用剪贴板图片替换现有贴图。
+#[tauri::command]
+pub async fn pin_replace_from_clipboard(
+    app: AppHandle,
+    pin_id: String,
+) -> Result<(), String> {
+    replace_pin_from_decoded(app, pin_id, || {
+        let read = unsafe { crate::platform::monitor::read_clipboard() };
+        let png = match read {
+            Ok((_, _, _, Some(png))) if !png.is_empty() => png,
+            Ok(_) => return Err("剪贴板里没有图片".into()),
+            Err(()) => return Err("剪贴板被占用,读取失败".into()),
+        };
+        image::load_from_memory(&png)
+            .map(|image| image.into_rgba8())
+            .map_err(|error| format!("图片解码失败: {error}"))
+    })
+    .await
+}
+
+/// 用选中的图片文件替换现有贴图。
+#[tauri::command]
+pub async fn pin_replace_from_file(
+    app: AppHandle,
+    pin_id: String,
+    path: String,
+) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("图片路径为空".into());
+    }
+    let source = std::path::PathBuf::from(path);
+    replace_pin_from_decoded(app, pin_id, move || {
+        let bytes = std::fs::read(&source)
+            .map_err(|error| format!("读取图片失败: {error}"))?;
+        image::load_from_memory(&bytes)
+            .map(|image| image.into_rgba8())
+            .map_err(|error| format!("图片解码失败: {error}"))
+    })
+    .await
+}
+
+/// 在资源管理器中定位贴图缓存目录。
+#[tauri::command]
+pub async fn pin_open_folder(pin_id: String) -> Result<(), String> {
+    let path = crate::screenshot::pin_path(&pin_id);
+    let folder = path
+        .parent()
+        .ok_or_else(|| "贴图缓存目录不存在".to_string())?;
+    open_in_explorer(folder.to_string_lossy().into_owned()).await
+}
+
+/// 开/关贴图窗口系统阴影。
+#[tauri::command]
+pub fn pin_set_shadow(
+    app: AppHandle,
+    pin_id: String,
+    shadow: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    let window = app
+        .get_webview_window(&format!("pin-{pin_id}"))
+        .ok_or_else(|| "贴图窗口不存在".to_string())?;
+    window
+        .set_shadow(shadow)
+        .map_err(|error| format!("设置贴图阴影失败: {error}"))?;
+    disable_pin_window_rounding(&window);
+    Ok(())
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinToolsState {
+    revision: u64,
+    visible: bool,
+    editing: bool,
+    scale_menu_open: bool,
+    #[serde(skip)]
+    presented_revision: Option<u64>,
+}
+
+static PIN_TOOLS_STATES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, PinToolsState>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn forget_pin_tools(pin_id: &str) {
+    PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner()).remove(pin_id);
+}
+
+/// 前端先订阅事件再读取快照，覆盖工具窗首次加载时错过的显示请求。
+#[tauri::command]
+pub fn pin_tools_state(pin_id: String) -> PinToolsState {
+    PIN_TOOLS_STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(pin_id)
+        .or_default()
+        .clone()
+}
+
+/// 记录目标可见性，前端完成布局准备后再由 pin_tools_present 显示窗口。
 #[tauri::command]
 pub fn pin_tools_show(app: AppHandle, pin_id: String, visible: bool) -> Result<(), String> {
     use tauri::Manager;
     let Some(w) = app.get_webview_window(&format!("pin-tools-{pin_id}")) else {
         return Ok(());
     };
-    if visible {
-        let _ = w.show();
-    } else {
+    let state = {
+        let mut states = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(pin_id.clone()).or_default();
+        if state.visible != visible {
+            state.visible = visible;
+            state.revision += 1;
+        }
+        state.clone()
+    };
+    if !visible {
         let _ = w.hide();
+        if let Some(pin) = app.get_webview_window(&format!("pin-{pin_id}")) {
+            let _ = pin.set_focus();
+        }
+    }
+    app.emit_to(
+        w.label(),
+        "pin:tools-state",
+        state,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// 隐藏的前端内容已切换到目标模式后，更新原生边界并显示工具窗。
+#[tauri::command]
+pub fn pin_tools_present(app: AppHandle, pin_id: String, revision: u64) -> Result<bool, String> {
+    use tauri::Manager;
+    let state = pin_tools_state(pin_id.clone());
+    if state.revision != revision || !state.visible {
+        return Ok(false);
+    }
+    let (Some(pin), Some(tools)) = (
+        app.get_webview_window(&format!("pin-{pin_id}")),
+        app.get_webview_window(&format!("pin-tools-{pin_id}")),
+    ) else {
+        return Ok(false);
+    };
+    if state.presented_revision != Some(revision) {
+        position_pin_tools(&pin, &tools, state.editing, state.scale_menu_open);
+        if !tools.is_visible().unwrap_or(false) {
+            tools.show().map_err(|error| error.to_string())?;
+        }
+        let _ = tools.set_focus();
+        if let Some(state) = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&pin_id) {
+            state.presented_revision = Some(revision);
+        }
+    }
+    Ok(true)
+}
+
+/// 缩放菜单与编辑模式共用原生布局状态，避免异步 setSize 覆盖编辑窗尺寸。
+#[tauri::command]
+pub fn pin_tools_scale_menu(app: AppHandle, pin_id: String, open: bool) -> Result<(), String> {
+    use tauri::Manager;
+    let state = {
+        let mut states = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(pin_id.clone()).or_default();
+        if state.editing || state.scale_menu_open == open {
+            return Ok(());
+        }
+        state.scale_menu_open = open;
+        state.clone()
+    };
+    if let (Some(pin), Some(tools)) = (
+        app.get_webview_window(&format!("pin-{pin_id}")),
+        app.get_webview_window(&format!("pin-tools-{pin_id}")),
+    ) {
+        position_pin_tools(&pin, &tools, state.editing, state.scale_menu_open);
+        app.emit_to(
+            tools.label(),
+            "pin:tools-state",
+            state,
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+fn set_pin_tools_bounds(
+    tools: &tauri::WebviewWindow<tauri::Wry>,
+    position: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+) {
+    if tools.outer_position().ok() != Some(position) {
+        let _ = tools.set_position(position);
+    }
+    if tools.inner_size().ok() != Some(size) {
+        let _ = tools.set_size(size);
+    }
+}
+
+fn position_pin_tools(
+    pin: &tauri::WebviewWindow<tauri::Wry>,
+    tools: &tauri::WebviewWindow<tauri::Wry>,
+    editing: bool,
+    scale_menu_open: bool,
+) {
+    use tauri::{PhysicalPosition, PhysicalSize};
+
+    let (Ok(pin_position), Ok(pin_size)) = (pin.inner_position(), pin.inner_size()) else { return };
+    let monitor = pin.current_monitor().ok().flatten();
+    let scale_factor = monitor
+        .as_ref()
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or_else(|| tools.scale_factor().unwrap_or(1.0));
+    let (position, size) = if let Some(monitor) = monitor {
+        let work_area = monitor.work_area();
+        if editing {
+            calculate_pin_tools_bounds(
+                pin_position,
+                pin_size,
+                work_area.position,
+                work_area.size,
+                scale_factor,
+                true,
+                scale_menu_open,
+            )
+        } else {
+            calculate_pin_tools_rail_bounds(
+                pin_position,
+                pin_size,
+                work_area.position,
+                work_area.size,
+                scale_factor,
+                scale_menu_open,
+            )
+        }
+    } else if editing {
+        (
+            PhysicalPosition::new(
+                pin_position.x,
+                pin_position.y.saturating_add(pin_size.height as i32),
+            ),
+            PhysicalSize::new(
+                (640.0 * scale_factor).round() as u32,
+                (160.0 * scale_factor).round() as u32,
+            ),
+        )
+    } else {
+        (
+            PhysicalPosition::new(
+                pin_position.x.saturating_add(pin_size.width as i32),
+                pin_position.y,
+            ),
+            PhysicalSize::new(
+                (160.0 * scale_factor).round() as u32,
+                ((if scale_menu_open { 472.0 } else { 256.0 }) * scale_factor).round() as u32,
+            ),
+        )
+    };
+    set_pin_tools_bounds(tools, position, size);
+}
+
+fn calculate_pin_tools_rail_bounds(
+    pin_position: tauri::PhysicalPosition<i32>,
+    pin_size: tauri::PhysicalSize<u32>,
+    work_position: tauri::PhysicalPosition<i32>,
+    work_size: tauri::PhysicalSize<u32>,
+    scale_factor: f64,
+    scale_menu_open: bool,
+) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
+    use tauri::{PhysicalPosition, PhysicalSize};
+
+    let work_left = work_position.x;
+    let work_top = work_position.y;
+    let work_right = work_left + work_size.width as i32;
+    let work_bottom = work_top + work_size.height as i32;
+    let requested_width = ((160.0 * scale_factor).round() as u32).min(work_size.width);
+    let requested_height =
+        ((if scale_menu_open { 472.0 } else { 256.0 }) * scale_factor).round() as u32;
+    let requested_height = requested_height.min(work_size.height);
+    let pin_right = pin_position.x.saturating_add(pin_size.width as i32);
+    let visible_pin_left = pin_position.x.clamp(work_left, work_right);
+    let visible_pin_right = pin_right.clamp(work_left, work_right);
+    let right_space = (work_right - visible_pin_right).max(0) as u32;
+    let left_space = (visible_pin_left - work_left).max(0) as u32;
+    let min_visible_width = (44.0 * scale_factor).round() as u32;
+
+    let (x, width) = if right_space >= min_visible_width {
+        (visible_pin_right, requested_width.min(right_space))
+    } else if left_space >= min_visible_width {
+        let width = requested_width.min(left_space);
+        (visible_pin_left - width as i32, width)
+    } else {
+        return calculate_pin_tools_bounds(
+            pin_position,
+            pin_size,
+            work_position,
+            work_size,
+            scale_factor,
+            false,
+            scale_menu_open,
+        );
+    };
+
+    let visible_pin_top = pin_position.y.clamp(work_top, work_bottom);
+    let max_y = work_bottom.saturating_sub(requested_height as i32);
+    let y = visible_pin_top.clamp(work_top, max_y);
+    (
+        PhysicalPosition::new(x, y),
+        PhysicalSize::new(width, requested_height),
+    )
+}
+
+fn calculate_pin_tools_bounds(
+    pin_position: tauri::PhysicalPosition<i32>,
+    pin_size: tauri::PhysicalSize<u32>,
+    work_position: tauri::PhysicalPosition<i32>,
+    work_size: tauri::PhysicalSize<u32>,
+    scale_factor: f64,
+    editing: bool,
+    scale_menu_open: bool,
+) -> (tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>) {
+    use tauri::{PhysicalPosition, PhysicalSize};
+
+    let (requested_width, requested_height) = if editing {
+        (
+            (640.0 * scale_factor).round() as u32,
+            (160.0 * scale_factor).round() as u32,
+        )
+    } else {
+        (
+            (160.0 * scale_factor).round() as u32,
+            ((if scale_menu_open { 472.0 } else { 256.0 }) * scale_factor).round() as u32,
+        )
+    };
+    let work_left = work_position.x;
+    let work_top = work_position.y;
+    let work_right = work_left + work_size.width as i32;
+    let work_bottom = work_top + work_size.height as i32;
+    let work_width = work_size.width;
+    let work_height = work_size.height;
+    let requested_width = requested_width.min(work_width);
+    let requested_height = requested_height.min(work_height);
+    let minimum_height = if editing {
+        requested_height
+    } else {
+        ((256.0 * scale_factor).round() as u32).min(work_height)
+    };
+    let pin_right = pin_position.x.saturating_add(pin_size.width as i32);
+    let pin_bottom = pin_position.y.saturating_add(pin_size.height as i32);
+    let visible_pin_left = pin_position.x.clamp(work_left, work_right);
+    let visible_pin_right = pin_right.clamp(work_left, work_right);
+    let visible_pin_top = pin_position.y.clamp(work_top, work_bottom);
+    let visible_pin_bottom = pin_bottom.clamp(work_top, work_bottom);
+    let below_space = (work_bottom - visible_pin_bottom).max(0) as u32;
+    let above_space = (visible_pin_top - work_top).max(0) as u32;
+    let max_x = work_right.saturating_sub(requested_width as i32);
+    let pin_left = pin_position.x.clamp(work_left, max_x);
+    let available_right = work_right.saturating_sub(pin_left) as u32;
+    let min_left_aligned_width = if editing {
+        (320.0 * scale_factor).round() as u32
+    } else {
+        (44.0 * scale_factor).round() as u32
+    };
+    let (x, width) = if available_right >= min_left_aligned_width {
+        (pin_left, requested_width.min(available_right))
+    } else {
+        let pin_center_x = pin_position.x.saturating_add(pin_size.width as i32 / 2);
+        (
+            pin_center_x
+                .saturating_sub(requested_width as i32 / 2)
+                .clamp(work_left, max_x),
+            requested_width,
+        )
+    };
+
+    let vertical_space = if below_space >= minimum_height {
+        Some((true, below_space))
+    } else if above_space >= minimum_height {
+        Some((false, above_space))
+    } else if below_space >= above_space && below_space > 0 {
+        Some((true, below_space))
+    } else if above_space > 0 {
+        Some((false, above_space))
+    } else {
+        None
+    };
+
+    let (position, width, height) = if let Some((below, available_height)) = vertical_space {
+        let height = requested_height.min(available_height);
+        let y = if below {
+            pin_bottom
+        } else {
+            pin_position.y - height as i32
+        };
+        (PhysicalPosition::new(x, y), width, height)
+    } else {
+        let right_space = (work_right - visible_pin_right).max(0) as u32;
+        let left_space = (visible_pin_left - work_left).max(0) as u32;
+        let available_side_width = right_space.max(left_space).min(requested_width);
+        let side_width = if available_side_width > 0 {
+            available_side_width
+        } else {
+            requested_width
+        };
+        let side_x = if right_space >= left_space {
+            pin_right
+        } else {
+            pin_position.x.saturating_sub(side_width as i32)
+        };
+        let side_max_x = work_right.saturating_sub(side_width as i32);
+        let height = requested_height;
+        let max_y = work_bottom.saturating_sub(height as i32);
+        (
+            PhysicalPosition::new(
+                side_x.clamp(work_left, side_max_x),
+                pin_position.y.clamp(work_top, max_y),
+            ),
+            side_width,
+            height,
+        )
+    };
+
+    (position, PhysicalSize::new(width, height))
+}
+
+#[cfg(test)]
+mod pin_window_geometry_tests {
+    use super::pin_outer_position_for_inner_origin;
+    use super::pin_needs_visibility_restore;
+    use tauri::PhysicalPosition;
+
+    #[test]
+    fn shadow_inset_is_removed_from_outer_position() {
+        let outer = PhysicalPosition::new(400, 300);
+        let inner = PhysicalPosition::new(412, 302);
+        let target_inner = PhysicalPosition::new(400, 300);
+
+        assert_eq!(
+            pin_outer_position_for_inner_origin(target_inner, outer, inner),
+            PhysicalPosition::new(388, 298),
+        );
+    }
+
+    #[test]
+    fn zero_inset_keeps_outer_position() {
+        let position = PhysicalPosition::new(400, 300);
+
+        assert_eq!(
+            pin_outer_position_for_inner_origin(position, position, position),
+            position,
+        );
+    }
+
+    #[test]
+    fn hidden_minimized_or_cloaked_pin_is_restored_unless_closing() {
+        assert!(pin_needs_visibility_restore(false, false, false, false));
+        assert!(pin_needs_visibility_restore(true, true, false, false));
+        assert!(pin_needs_visibility_restore(true, false, true, false));
+        assert!(!pin_needs_visibility_restore(true, false, false, false));
+        assert!(!pin_needs_visibility_restore(false, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod pin_tools_layout_tests {
+    use super::calculate_pin_tools_bounds;
+    use super::calculate_pin_tools_rail_bounds;
+    use tauri::{PhysicalPosition, PhysicalSize};
+
+    #[test]
+    fn normal_toolbar_stays_right_of_pin_when_space_allows() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(200, 100),
+            PhysicalSize::new(500, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+            false,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(700, 100));
+        assert_eq!(size, PhysicalSize::new(160, 256));
+    }
+
+    #[test]
+    fn normal_toolbar_moves_left_of_pin_when_right_space_is_short() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(1500, 100),
+            PhysicalSize::new(400, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+            false,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(1340, 100));
+        assert_eq!(size, PhysicalSize::new(160, 256));
+    }
+
+    #[test]
+    fn normal_toolbar_uses_below_pin_when_both_sides_are_tight() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(0, 100),
+            PhysicalSize::new(1000, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1000, 1000),
+            1.0,
+            false,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(0, 500));
+        assert_eq!(size, PhysicalSize::new(160, 256));
+    }
+
+    #[test]
+    fn scale_menu_stays_right_of_pin() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(200, 100),
+            PhysicalSize::new(500, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+            true,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(700, 100));
+        assert_eq!(size, PhysicalSize::new(160, 472));
+    }
+
+    #[test]
+    fn scale_menu_keeps_below_pin_when_neither_side_has_space() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(0, 400),
+            PhysicalSize::new(1000, 300),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1000, 1000),
+            1.0,
+            true,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(0, 700));
+        assert_eq!(size, PhysicalSize::new(160, 300));
+    }
+
+    #[test]
+    fn annotation_toolbar_stays_left_aligned_below_pin() {
+        let (position, size) = calculate_pin_tools_bounds(
+            PhysicalPosition::new(200, 100),
+            PhysicalSize::new(500, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+            true,
+            false,
+        );
+
+        assert_eq!(position, PhysicalPosition::new(200, 500));
+        assert_eq!(size, PhysicalSize::new(640, 160));
+    }
+}
+
+const PIN_CONTEXT_MENU_ID_PREFIX: &str = "pin-context-menu:";
+const PIN_SIZE_PRESETS: [u32; 7] = [50, 75, 100, 125, 150, 200, 300];
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PinContextMenuActionPayload {
+    action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_name: Option<String>,
+}
+
+fn encode_context_menu_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+fn decode_context_menu_component(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    let decode_nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = decode_nibble(pair[0])?;
+        let low = decode_nibble(pair[1])?;
+        decoded.push((high << 4) | low);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn context_menu_item_id(pin_id: &str, action: &str, group_name: Option<&str>) -> String {
+    let mut id = format!(
+        "{PIN_CONTEXT_MENU_ID_PREFIX}{}:{}",
+        encode_context_menu_component(pin_id),
+        encode_context_menu_component(action),
+    );
+    if let Some(group_name) = group_name {
+        id.push(':');
+        id.push_str(&encode_context_menu_component(group_name));
+    }
+    id
+}
+
+fn format_menu_dimension(value: f64) -> String {
+    if value.fract().abs() < f64::EPSILON {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+/// 解析贴图右键菜单项 ID，并把动作定向发送回对应的贴图窗口。
+pub(crate) fn handle_pin_context_menu_event(app: &AppHandle, menu_id: &str) {
+    let Some(encoded) = menu_id.strip_prefix(PIN_CONTEXT_MENU_ID_PREFIX) else {
+        return;
+    };
+    let mut parts = encoded.splitn(3, ':');
+    let (Some(pin_id), Some(action)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let Some(pin_id) = decode_context_menu_component(pin_id) else {
+        return;
+    };
+    let Some(action) = decode_context_menu_component(action) else {
+        return;
+    };
+    let group_name = match parts.next() {
+        Some(value) => match decode_context_menu_component(value) {
+            Some(value) => Some(value),
+            None => return,
+        },
+        None => None,
+    };
+    let payload = PinContextMenuActionPayload { action, group_name };
+    let _ = app.emit_to(
+        format!("pin-{pin_id}"),
+        "pin:context-menu-action",
+        payload,
+    );
+}
+
+/// 在贴图窗口弹出系统原生右键菜单，避免菜单被图片尺寸的 WebView 视口裁剪。
+#[tauri::command]
+pub fn pin_show_context_menu(
+    app: AppHandle,
+    pin_id: String,
+    x: f64,
+    y: f64,
+    tools_visible: bool,
+    shadow_enabled: bool,
+    editing: bool,
+    can_undo: bool,
+    current_width: f64,
+    current_height: f64,
+    original_width: Option<f64>,
+    original_height: Option<f64>,
+    groups: Vec<String>,
+    current_group: String,
+) -> Result<(), String> {
+    use tauri::menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu};
+    use tauri::{LogicalPosition, Manager};
+
+    let window = app
+        .get_webview_window(&format!("pin-{pin_id}"))
+        .ok_or_else(|| "贴图窗口不存在".to_string())?;
+    let menu = Menu::new(&app).map_err(|error| format!("创建贴图菜单失败: {error}"))?;
+    let append = |item: &dyn tauri::menu::IsMenuItem<tauri::Wry>| -> Result<(), String> {
+        menu.append(item)
+            .map_err(|error| format!("添加贴图菜单项失败: {error}"))
+    };
+    let separator = || -> Result<PredefinedMenuItem<tauri::Wry>, String> {
+        PredefinedMenuItem::separator(&app)
+            .map_err(|error| format!("创建贴图菜单分隔线失败: {error}"))
+    };
+    let item =
+        |action: &str, label: &str, enabled: bool, group_name: Option<&str>| {
+            MenuItemBuilder::with_id(
+                context_menu_item_id(&pin_id, action, group_name),
+                label,
+            )
+            .enabled(enabled)
+            .build(&app)
+            .map_err(|error| format!("创建贴图菜单项失败: {error}"))
+        };
+    let check_item =
+        |action: &str, label: &str, checked: bool, group_name: Option<&str>| {
+            CheckMenuItemBuilder::with_id(
+                context_menu_item_id(&pin_id, action, group_name),
+                label,
+            )
+            .checked(checked)
+            .build(&app)
+            .map_err(|error| format!("创建贴图菜单项失败: {error}"))
+        };
+
+    append(&item("copy", "复制图像", true, None)?)?;
+    append(&item("save", "图像另存为…", true, None)?)?;
+    append(&separator()?)?;
+    append(&check_item("tools", "显示工具条", tools_visible, None)?)?;
+    append(&check_item("shadow", "窗口阴影", shadow_enabled, None)?)?;
+    append(&separator()?)?;
+
+    let scale_submenu = Submenu::with_items(
+        &app,
+        "缩放",
+        true,
+        &[
+            &item("scale:down", "缩小 10%", true, None)?,
+            &item("scale:up", "放大 10%", true, None)?,
+            &item("scale:100", "原始大小", true, None)?,
+        ],
+    )
+    .map_err(|error| format!("创建缩放子菜单失败: {error}"))?;
+    append(&scale_submenu)?;
+
+    let image_submenu = Submenu::with_items(
+        &app,
+        "图像处理",
+        true,
+        &[
+            &item("image:adjust", "图像调整…", true, None)?,
+            &item("image:grayscale", "转换为灰度", true, None)?,
+        ],
+    )
+    .map_err(|error| format!("创建图像处理子菜单失败: {error}"))?;
+    append(&image_submenu)?;
+    append(&separator()?)?;
+
+    append(&item("paste", "粘贴", true, None)?)?;
+    append(&item("replace", "替换为文件…", true, None)?)?;
+
+    let group_submenu = Submenu::new(&app, "移动到分组", true)
+        .map_err(|error| format!("创建分组子菜单失败: {error}"))?;
+    let append_group = |item: &dyn tauri::menu::IsMenuItem<tauri::Wry>| -> Result<(), String> {
+        group_submenu
+            .append(item)
+            .map_err(|error| format!("添加分组菜单项失败: {error}"))
+    };
+    let has_current_group = !current_group.trim().is_empty();
+    append_group(&item(
+        "group:none",
+        if has_current_group { "移出分组" } else { "未分组" },
+        has_current_group,
+        None,
+    )?)?;
+    for group_name in &groups {
+        if group_name.trim().is_empty() {
+            continue;
+        }
+        append_group(&check_item(
+            "group:assign",
+            group_name,
+            current_group == *group_name,
+            Some(group_name),
+        )?)?;
+    }
+    append_group(&separator()?)?;
+    append_group(&item("group:create", "新建分组…", true, None)?)?;
+    append(&group_submenu)?;
+
+    append(&item("folder", "在文件夹中查看", true, None)?)?;
+    append(&separator()?)?;
+    append(&item("close", "关闭", true, None)?)?;
+    append(&item("undo", "撤销", editing && can_undo, None)?)?;
+
+    let size_submenu = Submenu::new(
+        &app,
+        format!(
+            "{} × {}",
+            format_menu_dimension(current_width),
+            format_menu_dimension(current_height)
+        ),
+        true,
+    )
+    .map_err(|error| format!("创建尺寸子菜单失败: {error}"))?;
+    let append_size = |item: &dyn tauri::menu::IsMenuItem<tauri::Wry>| -> Result<(), String> {
+        size_submenu
+            .append(item)
+            .map_err(|error| format!("添加尺寸菜单项失败: {error}"))
+    };
+    for percent in PIN_SIZE_PRESETS {
+        let label = if percent == 100 {
+            match (original_width, original_height) {
+                (Some(width), Some(height)) => format!(
+                    "原始尺寸 {} × {}",
+                    format_menu_dimension(width),
+                    format_menu_dimension(height)
+                ),
+                _ => "100%".to_string(),
+            }
+        } else {
+            format!("{percent}%")
+        };
+        append_size(&item(
+            &format!("size:{percent}"),
+            &label,
+            true,
+            None,
+        )?)?;
+    }
+    append(&size_submenu)?;
+
+    let popup_result = window.popup_menu_at(&menu, LogicalPosition::new(x, y));
+    // 原生菜单关闭后显式恢复贴图窗口焦点，避免透明置顶窗口留在桌面后层。
+    let _ = window.set_focus();
+    popup_result.map_err(|error| format!("打开贴图菜单失败: {error}"))
 }
 
 /// 贴图图像调整:烘焙到原图(灰度/亮度/对比度/饱和度),标注层保留。
@@ -1995,11 +3939,27 @@ pub fn pin_apply_adjustments(
 #[tauri::command]
 pub fn pin_edit_state(app: AppHandle, pin_id: String, editing: bool) -> Result<(), String> {
     use tauri::Manager;
+    let state = {
+        let mut states = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner());
+        let state = states.entry(pin_id.clone()).or_default();
+        if state.editing != editing || (editing && !state.visible) {
+            state.editing = editing;
+            state.scale_menu_open = false;
+            state.visible |= editing;
+            state.revision += 1;
+        }
+        state.clone()
+    };
     if let Some(pin) = app.get_webview_window(&format!("pin-{pin_id}")) {
         let _ = pin.emit("pin:edit", serde_json::json!({ "pinId": pin_id, "editing": editing }));
     }
     if let Some(tools) = app.get_webview_window(&format!("pin-tools-{pin_id}")) {
-        let _ = tools.emit("pin:edit-state", editing);
+        app.emit_to(
+            tools.label(),
+            "pin:tools-state",
+            state,
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -2053,20 +4013,28 @@ pub fn pin_annotation_get(pin_id: String) -> Result<(Option<String>, Option<Stri
 #[tauri::command]
 pub fn pin_close(app: AppHandle, pin_id: String) -> Result<(), String> {
     use tauri::Manager;
+    mark_pin_close_requested(&pin_id);
+    forget_pin_tools(&pin_id);
     if let Some(w) = app.get_webview_window(&format!("pin-tools-{pin_id}")) {
         let _ = w.close();
     }
     let label = format!("pin-{pin_id}");
     if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.close();
+        if w.close().is_err() {
+            clear_pin_close_requested(&pin_id);
+        }
+    } else {
+        clear_pin_close_requested(&pin_id);
     }
     let _ = std::fs::remove_file(crate::screenshot::pin_path(&pin_id));
+    let _ = std::fs::remove_file(crate::screenshot::pin_text_path(&pin_id));
+    let _ = std::fs::remove_file(crate::screenshot::pin_text_path(&pin_id));
     let _ = std::fs::remove_file(crate::screenshot::pin_annotation_path(&pin_id));
     let _ = std::fs::remove_file(crate::screenshot::pin_annotation_json_path(&pin_id));
     Ok(())
 }
 
-/// 把工具条窗口对齐到贴图右侧(贴图移动/缩放后调用)。
+/// 同步贴图工具条位置，常规态靠图片右侧，编辑态优先在图片上下方左对齐。
 pub fn sync_pin_tools(app: &AppHandle, pin_id: &str) {
     use tauri::Manager;
     let (Some(pin), Some(tools)) = (
@@ -2075,17 +4043,10 @@ pub fn sync_pin_tools(app: &AppHandle, pin_id: &str) {
     ) else {
         return;
     };
-    let (Ok(pos), Ok(size)) = (pin.outer_position(), pin.inner_size()) else { return };
-    let sf = tools.scale_factor().unwrap_or(1.0);
-    // 工具条贴在贴图右侧,顶部对齐
-    let _ = tools.set_position(tauri::PhysicalPosition::new(
-        pos.x + size.width as i32,
-        pos.y,
-    ));
-    let _ = tools.set_size(tauri::PhysicalSize::new(
-        (160.0 * sf) as u32,
-        (240.0 * sf) as u32,
-    ));
+    let state = pin_tools_state(pin_id.to_string());
+    if state.presented_revision == Some(state.revision) {
+        position_pin_tools(&pin, &tools, state.editing, state.scale_menu_open);
+    }
 }
 
 /// 贴图缩放(滚轮):按比例调整贴图窗口大小(等比)。
@@ -2102,7 +4063,7 @@ pub fn pin_set_scale(app: AppHandle, pin_id: String, scale: f64) -> Result<(), S
     let nw = ((size.width as f64 * scale) as u32).clamp(80, 8000);
     let nh = ((size.height as f64 * scale) as u32).clamp(60, 8000);
     let _ = w.set_size(tauri::PhysicalSize::new(nw, nh));
-    // 工具条跟随贴图新位置(窗口变宽后贴在右侧)
+    // 工具条跟随贴图新位置并保持当前编辑态的停靠方式。
     sync_pin_tools(&app, &pin_id);
     Ok(())
 }
@@ -2114,10 +4075,21 @@ pub fn pin_set_scale_abs(app: AppHandle, pin_id: String, percent: u32) -> Result
     let Some(w) = app.get_webview_window(&format!("pin-{pin_id}")) else {
         return Err("贴图窗口不存在".into());
     };
+    let ratio = (percent as f64 / 100.0).clamp(0.05, 8.0);
+    let text_path = crate::screenshot::pin_text_path(&pin_id);
+    if text_path.exists() {
+        let text = std::fs::read_to_string(text_path)
+            .map_err(|error| format!("读取文本贴图失败: {error}"))?;
+        let (width, height) = text_pin_dimensions(&text);
+        let nw = ((width as f64 * ratio).round() as u32).clamp(20, 20000);
+        let nh = ((height as f64 * ratio).round() as u32).clamp(20, 20000);
+        let _ = w.set_size(tauri::PhysicalSize::new(nw, nh));
+        sync_pin_tools(&app, &pin_id);
+        return Ok(());
+    }
     // 原始图片尺寸
     let path = crate::screenshot::pin_path(&pin_id);
     let img = image::open(&path).map_err(|e| format!("读取贴图失败: {e}"))?;
-    let ratio = (percent as f64 / 100.0).clamp(0.05, 8.0);
     let nw = ((img.width() as f64 * ratio).round() as u32).clamp(20, 20000);
     let nh = ((img.height() as f64 * ratio).round() as u32).clamp(20, 20000);
     let _ = w.set_size(tauri::PhysicalSize::new(nw, nh));
@@ -2127,7 +4099,10 @@ pub fn pin_set_scale_abs(app: AppHandle, pin_id: String, percent: u32) -> Result
 
 /// 系统"另存为"对话框(IFileSaveDialog),`default_stem` 为默认文件名主干,`last_dir` 记忆目录。
 fn save_png_dialog(default_stem: &str, last_dir: &str) -> Result<Option<String>, String> {
-    use windows::core::w;
+    save_file_dialog(default_stem, last_dir, "png", "保存图像")
+}
+
+fn save_file_dialog(default_stem: &str, last_dir: &str, extension: &str, title: &str) -> Result<Option<String>, String> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
@@ -2137,8 +4112,9 @@ fn save_png_dialog(default_stem: &str, last_dir: &str) -> Result<Option<String>,
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("创建对话框失败: {e}"))?;
-        let _ = dialog.SetTitle(w!("保存截图"));
-        let name: Vec<u16> = format!("{default_stem}.png\0").encode_utf16().collect();
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = dialog.SetTitle(windows::core::PCWSTR(title.as_ptr()));
+        let name: Vec<u16> = format!("{default_stem}.{extension}\0").encode_utf16().collect();
         let _ = dialog.SetFileName(windows::core::PCWSTR(name.as_ptr()));
         // 记忆目录:上一次保存位置
         if !last_dir.trim().is_empty() {
@@ -2190,18 +4166,51 @@ pub fn pin_image_path(pin_id: String) -> Result<Option<String>, String> {
     }
 }
 
+#[tauri::command]
+pub fn pin_text_get(pin_id: String) -> Result<Option<String>, String> {
+    let path = crate::screenshot::pin_text_path(&pin_id);
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("读取文本贴图失败: {error}")),
+    }
+}
+
 /// 贴图窗口内容复制到剪贴板。
 #[tauri::command]
-pub fn pin_copy(pin_id: String) -> Result<(), String> {
-    // 输出 = 原图 + 标注层合成
-    let img = crate::screenshot::pin_composited(&pin_id)?;
-    let png = crate::screenshot::encode_png(&img)?;
-    crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)
+pub async fn pin_copy(pin_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let text_path = crate::screenshot::pin_text_path(&pin_id);
+        if text_path.exists() {
+            let text = std::fs::read_to_string(text_path)
+                .map_err(|error| format!("读取文本贴图失败: {error}"))?;
+            return crate::platform::writer::submit(
+                crate::platform::writer::WritePayload::Text { text, html: None },
+                5000,
+            );
+        }
+        // 输出 = 原图 + 标注层合成
+        let img = crate::screenshot::pin_composited(&pin_id)?;
+        let png = crate::screenshot::encode_png(&img)?;
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 贴图窗口内容另存为(系统保存对话框)。
 #[tauri::command]
 pub fn pin_save(pin_id: String) -> Result<Option<String>, String> {
+    let text_path = crate::screenshot::pin_text_path(&pin_id);
+    if text_path.exists() {
+        let text = std::fs::read_to_string(text_path)
+            .map_err(|error| format!("读取文本贴图失败: {error}"))?;
+        let Some(dest) = save_file_dialog("NexClip", "", "txt", "保存文本")? else {
+            return Ok(None);
+        };
+        std::fs::write(&dest, text).map_err(|error| format!("保存文本失败: {error}"))?;
+        return Ok(Some(dest));
+    }
     // 输出 = 原图 + 标注层合成
     let img = crate::screenshot::pin_composited(&pin_id)?;
     let Some(dest) = save_png_dialog("NexClip", "")? else {

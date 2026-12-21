@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   Layout, Menu, Switch, Input, InputNumber, Select, Button, Tooltip,
   Popconfirm, Checkbox, App as AntApp, Typography, Tag, Card, Modal, Progress,
 } from "antd";
+import { DownOutlined } from "@ant-design/icons";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Icon } from "../icons";
@@ -14,6 +15,7 @@ import {
   syncGetState, syncPairCreate, syncPairConfirm, syncTestConnection,
   syncRemoveDevice, syncRenameDevice, syncDevicesRefresh, syncPairRevoke,
   listUserProcesses, pickFolder,
+  remoteClients, remoteClipboardStatus, launchRemoteClient, type RemoteClient, type RemoteClipboardStatus,
   checkUpdate as checkUpdateApi, downloadUpdate, updateDownloadState,
   cancelUpdateDownload, runUpdateInstaller, updateCheckState,
   type SettingsDto, type SettingsPatch, type HistoryStats,
@@ -22,6 +24,11 @@ import {
 } from "../ipc/settings";
 import { QRCodeSVG } from "qrcode.react";
 import { subscribeEvent } from "../ipc/events";
+import { getNetdiskClients, type NetdiskClient } from "../ipc/chat";
+import { DEFAULT_QUICK_ACTIONS, QUICK_ACTIONS, type QuickActionId } from "../utils/entryQuickActions";
+import ToastDurations from "../components/ToastDurations";
+import ClipboardExtras from "../components/ClipboardExtras";
+import OcrEngines from "../components/OcrEngines";
 
 const { Sider, Content } = Layout;
 const { Text } = Typography;
@@ -47,6 +54,7 @@ const SECTIONS: { key: SectionKey; label: string; icon: ReactNode }[] = [
 
 export default function Settings() {
   const [s, setS] = useState<SettingsDto | null>(null);
+  const sRef = useRef<SettingsDto | null>(null);
   const [stats, setStats] = useState<HistoryStats | null>(null);
   const [info, setInfo] = useState<{ version: string; os: string } | null>(null);
   const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
@@ -60,6 +68,10 @@ export default function Settings() {
   const refreshCachedDevices = useCallback(async () => {
     setDevices(await devicesCached());
   }, []);
+
+  useEffect(() => {
+    sRef.current = s;
+  }, [s]);
 
   useEffect(() => {
     void refresh();
@@ -81,21 +93,40 @@ export default function Settings() {
   }, []);
 
   /// 更新一项设置并保存;本地状态乐观更新,失败回读
-  const patch = useCallback(
-    async (p: SettingsPatch) => {
+  const applyPatch = useCallback(
+    async (p: SettingsPatch): Promise<boolean> => {
+      const previous = sRef.current;
       setS((prev) => (prev ? { ...prev, ...p } : prev));
       try {
         await settingsSet(p);
-        if (p.maxHistory !== undefined || p.retentionDays !== undefined || p.storageDir !== undefined) {
-          setStats(await historyStats());
-        }
       } catch (e) {
+        if (previous) {
+          sRef.current = previous;
+          setS((prev) => {
+            if (!prev) return prev;
+            const restored = { ...prev };
+            for (const key of Object.keys(p) as (keyof SettingsDto)[]) {
+              (restored as Record<string, unknown>)[key] = previous[key];
+            }
+            return restored;
+          });
+        }
         void message.error(String(e));
-        await refresh();
+        await refresh().catch(() => {});
+        return false;
       }
+      if (p.maxHistory !== undefined || p.retentionDays !== undefined) {
+        try {
+          setStats(await historyStats());
+        } catch (e) {
+          void message.error(`刷新历史统计失败：${String(e)}`);
+        }
+      }
+      return true;
     },
     [message, refresh],
   );
+  const patch = useCallback(async (p: SettingsPatch) => { await applyPatch(p); }, [applyPatch]);
 
   if (!s) {
     return (
@@ -138,6 +169,7 @@ export default function Settings() {
             <ClipboardSection
               s={s}
               patch={patch}
+              applyPatch={applyPatch}
               stats={stats}
               onClear={async (keepStarred) => {
                 await historyClear(keepStarred);
@@ -147,7 +179,7 @@ export default function Settings() {
               onRefreshStats={async () => setStats(await historyStats())}
             />
           )}
-          {section === "screenshot" && <ScreenshotSection s={s} patch={patch} />}
+          {section === "screenshot" && <ScreenshotSection s={s} patch={patch} applyPatch={applyPatch} />}
           {section === "about" && <AboutSection s={s} info={info} />}
         </div>
       </Content>
@@ -313,7 +345,21 @@ function SyncSection({
         /* 浏览器环境 */
       }
     })();
-    return () => { disposed = true; stop(); };
+    const refreshStatus = async () => {
+      const version = statusVersion;
+      try {
+        const latest = await syncGetState();
+        if (!disposed && statusVersion === version) setSyncState(latest);
+      } catch {
+        // 实时事件继续提供状态更新，轮询失败时保留当前显示。
+      }
+    };
+    const timer = window.setInterval(() => void refreshStatus(), 2000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      stop();
+    };
   }, [onDevicesChanged]);
 
   const doTest = async () => {
@@ -387,11 +433,7 @@ function SyncSection({
       </Row>
       <Row
         title="推送状态"
-        desc={
-          testResult
-            ? `${syncState?.status ?? "…"} · 最近测试:${testResult}`
-            : (syncState?.status ?? "…")
-        }
+        desc={testResult ? `最近测试：${testResult}` : undefined}
       >
         {(() => {
           const st = SYNC_STATUS_LABEL[syncState?.status ?? "not_configured"] ?? SYNC_STATUS_LABEL.not_configured;
@@ -411,7 +453,13 @@ function SyncSection({
       </Row>
       <Row title="设备 ID">
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-          <Text code style={{ fontSize: 12 }}>{s.deviceId.slice(0, 8)}</Text>
+          <Text
+            code
+            className="settings-mono-code"
+            style={{ width: 88, justifyContent: "center" }}
+          >
+            {s.deviceId.slice(0, 8)}
+          </Text>
           <Tooltip title="复制完整设备 ID">
             <Button
               size="small"
@@ -440,15 +488,16 @@ function SyncSection({
       <Row title="输入配对码" desc="在下方输入另一台设备生成的 6 位配对码,完成本设备配对">
         <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
           <Input
+            className="settings-mono-input"
             size="small"
             placeholder="6 位数字"
             maxLength={6}
             value={codeInput}
             onChange={(e) => setCodeInput(e.target.value.replace(/[^0-9]/g, ""))}
             onPressEnter={() => void confirmPair()}
-            style={{ width: 120, fontFamily: "monospace" }}
+            style={{ width: 150 }}
           />
-          <Button size="small" type="primary" disabled={!/^\d{6}$/.test(codeInput)} onClick={() => void confirmPair()}>
+          <Button className="settings-pair-button" size="small" type="primary" disabled={!/^\d{6}$/.test(codeInput)} onClick={() => void confirmPair()}>
             配对
           </Button>
         </span>
@@ -563,6 +612,16 @@ function SyncSection({
                   }}
                 />
                 {d.name ?? (d.id ?? "").slice(0, 8)}
+                <Tooltip title="重命名设备">
+                  <Button
+                    size="small"
+                    type="text"
+                    aria-label={`重命名设备 ${d.name ?? ""}`}
+                    icon={<Icon name="pencil" size={13} />}
+                    style={{ width: 20, height: 20, padding: 0 }}
+                    onClick={() => setRenaming({ id: d.id ?? "", name: d.name ?? "" })}
+                  />
+                </Tooltip>
                 {d.isCurrent && <Tag style={{ marginInlineEnd: 0 }} color="blue">本机</Tag>}
               </span>
             }
@@ -578,14 +637,6 @@ function SyncSection({
               >
                 {lastSeenText(d.online, d.lastSeenAt)}
               </Text>
-              <Tooltip title="重命名设备">
-                <Button
-                  size="small"
-                  type="text"
-                  icon={<Icon name="pencil" size={13} />}
-                  onClick={() => setRenaming({ id: d.id ?? "", name: d.name ?? "" })}
-                />
-              </Tooltip>
               {!d.isCurrent && (
                 <Popconfirm
                   title={`移除设备「${d.name ?? d.id}」?`}
@@ -743,17 +794,475 @@ function GeneralSection({
 
 // ---- 剪贴板 ----
 
+function QuickActionSettings({ actions, onSave }: {
+  actions: QuickActionId[];
+  onSave: (actions: QuickActionId[]) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [order, setOrder] = useState(DEFAULT_QUICK_ACTIONS);
+  const [enabled, setEnabled] = useState(actions);
+  const [saving, setSaving] = useState(false);
+
+  function customize() {
+    setOrder([...actions, ...DEFAULT_QUICK_ACTIONS.filter((id) => !actions.includes(id))]);
+    setEnabled(actions);
+    setOpen(true);
+  }
+
+  function move(index: number, offset: number) {
+    const next = [...order];
+    const target = index + offset;
+    [next[index], next[target]] = [next[target], next[index]];
+    setOrder(next);
+  }
+
+  return (
+    <Row title="条目快捷按钮" desc="选中或悬停条目时，在卡片右上角显示">
+      <div className="quick-action-preview">
+        {actions.length === 0 && <Text type="secondary">已隐藏</Text>}
+        {actions.map((id) => (
+          <Tooltip key={id} title={QUICK_ACTIONS[id].label}>
+            <span><Icon name={QUICK_ACTIONS[id].icon} size={14} /></span>
+          </Tooltip>
+        ))}
+        <Button size="small" onClick={customize}>自定义</Button>
+      </div>
+      <Modal
+        title="自定义快捷按钮"
+        centered
+        width={380}
+        open={open}
+        onCancel={() => setOpen(false)}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={saving}
+        onOk={async () => {
+          setSaving(true);
+          try {
+            await onSave(order.filter((id) => enabled.includes(id)));
+            setOpen(false);
+          } finally {
+            setSaving(false);
+          }
+        }}
+        footer={(_, { OkBtn, CancelBtn }) => (
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Button type="link" style={{ marginRight: "auto", padding: 0 }} onClick={() => {
+              setOrder(DEFAULT_QUICK_ACTIONS);
+              setEnabled(DEFAULT_QUICK_ACTIONS);
+            }}>恢复默认</Button>
+            <CancelBtn />
+            <OkBtn />
+          </div>
+        )}
+      >
+        <Text type="secondary">顺序从左到右，编辑和备注仅适用于文本。</Text>
+        <div className="quick-action-options">
+          {order.map((id, index) => {
+            const { label, icon } = QUICK_ACTIONS[id];
+            const checked = enabled.includes(id);
+            return (
+              <div className="quick-action-option" key={id}>
+                <span style={{ color: checked ? undefined : "var(--ant-color-text-disabled)" }}>
+                  <Icon name={icon} size={15} />{label}
+                </span>
+                <Button type="text" size="small" aria-label={"上移" + label} title="上移"
+                  disabled={index === 0} onClick={() => move(index, -1)} icon={<Icon name="arrowUp" size={14} />} />
+                <Button type="text" size="small" aria-label={"下移" + label} title="下移"
+                  disabled={index === order.length - 1} onClick={() => move(index, 1)}
+                  icon={<Icon name="arrowUp" size={14} style={{ transform: "rotate(180deg)" }} />} />
+                <Switch size="small" aria-label={label} checked={checked} onChange={(show) => {
+                  setEnabled(show ? [...enabled, id] : enabled.filter((action) => action !== id));
+                }} />
+              </div>
+            );
+          })}
+        </div>
+      </Modal>
+    </Row>
+  );
+}
+
+function RemoteClipboardRow({ client, name, isolated, onChange }: {
+  client: RemoteClient;
+  name: string;
+  isolated: boolean;
+  onChange: (checked: boolean) => Promise<void>;
+}) {
+  const [status, setStatus] = useState<RemoteClipboardStatus | "checking">("checking");
+  const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef(0);
+  const launching = useRef(false);
+
+  const update = useCallback(async (start: boolean, manual = false) => {
+    if (launching.current) return;
+    const id = ++request.current;
+    setRefreshing(manual);
+    if (start) {
+      launching.current = true;
+      setStatus("starting");
+    }
+    if (start) setError("");
+    try {
+      let result = start ? await launchRemoteClient(client) : await remoteClipboardStatus(client);
+      // A concurrent tray launch owns the native lock. A status read waits for its result.
+      if (result === "starting") result = await remoteClipboardStatus(client);
+      if (request.current === id) {
+        setStatus(result);
+        setError("");
+      }
+    } catch (e) {
+      // A late handoff can finish after the native observation window.
+      const observed = start ? await remoteClipboardStatus(client).catch(() => null) : null;
+      if (request.current === id) {
+        setStatus(observed ?? "checking");
+        setError(!observed || observed === "ready" ? String(e) : "");
+      }
+    } finally {
+      if (start) launching.current = false;
+      if (request.current === id && manual) setRefreshing(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    const refresh = () => void update(false);
+    const stop = subscribeEvent<RemoteClient>("remote-clipboard-changed", ({ payload }) => {
+      if (payload === client) refresh();
+    });
+    window.addEventListener("focus", refresh);
+    refresh();
+    return () => {
+      ++request.current;
+      window.removeEventListener("focus", refresh);
+      stop();
+    };
+  }, [client, update]);
+
+  const descriptions = {
+    checking: "正在检测主控端…",
+    missing: "默认安装目录中未找到主控端",
+    ready: isolated ? "受限启动后会检查主控端的剪贴板权限" : "从 NexClip 启动时保留剪贴板权限",
+    running: "正在运行，暂时读不到主控端的剪贴板权限，请稍后刷新",
+    starting: isolated ? "正在验证剪贴板权限并启动主控端…" : "正在启动主控端…",
+    restricted: isolated ? "已确认：主控端无本机剪贴板访问权限" : "本次仍受限，下次从 NexClip 启动时恢复普通权限",
+    unrestricted: isolated ? "隔离未生效：主控端仍有本机剪贴板访问权限" : "主控端有本机剪贴板访问权限",
+  };
+  const canStart = status === "ready" || status === "starting";
+  const action = isolated ? "受限启动" : "普通启动";
+  const busy = status === "starting" || saving || refreshing;
+  const refreshLabel = "刷新 " + name + " 客户端状态";
+  return (
+    <Row
+      title={<><span>{name}</span>{canStart && (
+        <Button type="link" size="small" aria-label={action + " " + name} disabled={busy}
+          style={{ height: "auto", fontSize: 12, marginLeft: 4 }} onClick={() => void update(true)}>
+          {action}
+        </Button>
+      )}</>}
+      desc={<span role="status">{error ? <Text type="danger">{error}</Text>
+        : status === "unrestricted" && isolated ? <Text type="warning">{descriptions[status]}</Text>
+        : descriptions[status]}</span>}
+    >
+      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+        <Tooltip title={refreshLabel}>
+          <Button type="text" size="small" aria-label={refreshLabel} disabled={busy}
+            loading={refreshing} icon={<Icon name="refresh" size={14} style={{ opacity: 0.7 }} />}
+            onClick={() => void update(false, true)} />
+        </Tooltip>
+        <Switch size="small" aria-label={"禁用 " + name + " 的本机剪贴板"} checked={isolated}
+          disabled={busy} onChange={async (checked) => {
+            setSaving(true);
+            if (status === "ready") setError("");
+            try { await onChange(checked); } finally { setSaving(false); }
+          }} />
+      </div>
+    </Row>
+  );
+}
+
+function NetdiskClientsSection() {
+  const [open, setOpen] = useState(false);
+  const [clients, setClients] = useState<NetdiskClient[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const request = useRef(0);
+
+  const load = useCallback(async () => {
+    const id = ++request.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await getNetdiskClients();
+      if (request.current !== id) return;
+      setClients(Array.isArray(next) ? next : []);
+    } catch (e) {
+      if (request.current !== id) return;
+      setError(String(e));
+      setClients((prev) => prev ?? []);
+    } finally {
+      if (request.current === id) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void load();
+    return () => { request.current++; };
+  }, [load, open]);
+
+  return (
+    <>
+      <Button
+        type="link"
+        size="small"
+        aria-label="查看支持的网盘"
+        style={{ paddingInline: 0, height: 24 }}
+        onClick={() => setOpen(true)}
+      >
+        支持列表
+      </Button>
+      <Modal
+        title={
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            支持的网盘
+            <Tooltip title="重新检测网盘客户端">
+              <Button
+                size="small"
+                type="text"
+                aria-label="刷新网盘客户端"
+                loading={loading}
+                icon={!loading ? <Icon name="refresh" size={13} style={{ opacity: 0.65 }} /> : undefined}
+                onClick={() => void load()}
+              />
+            </Tooltip>
+          </span>
+        }
+        open={open}
+        onCancel={() => setOpen(false)}
+        footer={null}
+        centered
+        width={440}
+        destroyOnClose
+      >
+      <div className="settings-group" aria-label="支持的网盘" style={{ marginTop: 8 }}>
+        {clients == null && !error ? (
+          <Row title="正在检测网盘客户端" desc="检查本机已安装的受支持网盘客户端">
+            <Text type="secondary" style={{ fontSize: 12 }}>加载中…</Text>
+          </Row>
+        ) : error ? (
+          <Row title="网盘客户端检测失败" desc={<span role="status"><Text type="danger">{error}</Text></span>}>
+            <Button size="small" onClick={() => void load()}>重试</Button>
+          </Row>
+        ) : clients && clients.length > 0 ? (
+          clients.map((client) => (
+            <Row
+              key={client.id}
+              title={client.name}
+              desc={client.installed ? "已检测到本机客户端" : "未检测到本机客户端"}
+            >
+              <Tag color={client.installed ? "green" : "default"}>
+                {client.installed ? "已安装" : "未安装"}
+              </Tag>
+            </Row>
+          ))
+        ) : (
+          <Row title="暂无支持的网盘" desc="当前没有可检测的网盘客户端">
+            <span />
+          </Row>
+        )}
+      </div>
+      </Modal>
+    </>
+  );
+}
+
+type HistoryLimitField = "maxHistory" | "retentionDays";
+
+function HistoryLimits({
+  s, applyPatch,
+}: {
+  s: SettingsDto;
+  applyPatch: (p: SettingsPatch) => Promise<boolean>;
+}) {
+  const { message } = AntApp.useApp();
+  const [maxHistoryDraft, setMaxHistoryDraft] = useState<number | null>(s.maxHistory);
+  const [retentionDaysDraft, setRetentionDaysDraft] = useState<number | null>(s.retentionDays);
+  const [busy, setBusy] = useState<HistoryLimitField | null>(null);
+  const [pendingCleanup, setPendingCleanup] = useState<{
+    field: HistoryLimitField;
+    value: number;
+    count: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setMaxHistoryDraft(s.maxHistory);
+  }, [s.maxHistory]);
+
+  useEffect(() => {
+    setRetentionDaysDraft(s.retentionDays);
+  }, [s.retentionDays]);
+
+  const submit = async (field: HistoryLimitField, value: number) => {
+    setBusy(field);
+    try {
+      return await applyPatch(field === "maxHistory" ? { maxHistory: value } : { retentionDays: value });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const requestApply = async (field: HistoryLimitField) => {
+    const value = field === "maxHistory" ? maxHistoryDraft : retentionDaysDraft;
+    const current = s[field];
+    if (value == null) return;
+    if (field === "maxHistory" && (value < 10 || value > 10000)) {
+      void message.warning("历史条数上限范围为 10–10000");
+      return;
+    }
+    if (field === "retentionDays" && (value < 0 || value > 3650)) {
+      void message.warning("历史保留天数范围为 0–3650");
+      return;
+    }
+    if (value === current) return;
+
+    const shrinks = field === "maxHistory"
+      ? value < current
+      : current === 0 || (value > 0 && value < current);
+    if (!shrinks) {
+      await submit(field, value);
+      return;
+    }
+
+    setBusy(field);
+    try {
+      const count = await invoke<number>("history_cleanup_count", {
+        maxHistory: field === "maxHistory" ? value : null,
+        retentionDays: field === "retentionDays" ? value : null,
+      });
+      if (!Number.isFinite(count) || count < 0) {
+        throw new Error(`返回的清理条数无效：${String(count)}`);
+      }
+      setPendingCleanup({ field, value, count: Math.trunc(count) });
+    } catch (e) {
+      void message.error(`计算预计清理条数失败：${String(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const retentionLabel = (days: number) => (days === 0 ? "不限" : `${days} 天`);
+
+  return (
+    <>
+      <Row title="历史条数上限" desc="缩减时确认预计清理数量">
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <InputNumber
+            size="small"
+            min={10}
+            max={10000}
+            step={50}
+            precision={0}
+            value={maxHistoryDraft}
+            onChange={setMaxHistoryDraft}
+          />
+          <Button
+            size="small"
+            loading={busy === "maxHistory"}
+            disabled={
+              maxHistoryDraft == null
+              || maxHistoryDraft < 10
+              || maxHistoryDraft > 10000
+              || maxHistoryDraft === s.maxHistory
+              || busy != null
+              || pendingCleanup != null
+            }
+            onClick={() => void requestApply("maxHistory")}
+          >
+            应用
+          </Button>
+        </span>
+      </Row>
+      <Row title="历史保留天数" desc="0 不限；缩减时确认预计清理数量">
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <InputNumber
+            size="small"
+            min={0}
+            max={3650}
+            precision={0}
+            value={retentionDaysDraft}
+            onChange={setRetentionDaysDraft}
+          />
+          <Button
+            size="small"
+            loading={busy === "retentionDays"}
+            disabled={
+              retentionDaysDraft == null
+              || retentionDaysDraft < 0
+              || retentionDaysDraft > 3650
+              || retentionDaysDraft === s.retentionDays
+              || busy != null
+              || pendingCleanup != null
+            }
+            onClick={() => void requestApply("retentionDays")}
+          >
+            应用
+          </Button>
+        </span>
+      </Row>
+      <Modal
+        open={pendingCleanup != null}
+        title="确认缩减历史保留范围"
+        okText={pendingCleanup ? (pendingCleanup.count > 0 ? `清理 ${pendingCleanup.count} 条` : "确认应用") : "确认"}
+        okButtonProps={{ danger: (pendingCleanup?.count ?? 0) > 0 }}
+        cancelText="取消"
+        confirmLoading={pendingCleanup != null && busy === pendingCleanup.field}
+        onCancel={() => {
+          if (busy == null) setPendingCleanup(null);
+        }}
+        onOk={async () => {
+          if (!pendingCleanup) return;
+          const ok = await submit(pendingCleanup.field, pendingCleanup.value);
+          if (ok) setPendingCleanup(null);
+        }}
+        destroyOnClose
+      >
+        {pendingCleanup && (
+          <div style={{ lineHeight: 1.8 }}>
+            {pendingCleanup.field === "maxHistory" ? (
+              <>
+                历史条数上限将从 <strong>{s.maxHistory}</strong> 调低至{" "}
+                <strong>{pendingCleanup.value}</strong>。
+              </>
+            ) : (
+              <>
+                历史保留天数将从 <strong>{retentionLabel(s.retentionDays)}</strong> 调低至{" "}
+                <strong>{retentionLabel(pendingCleanup.value)}</strong>。
+              </>
+            )}
+            <br />
+            预计立即清理 <strong>{pendingCleanup.count}</strong> 条未收藏历史，操作完成后保留条目数为准。
+          </div>
+        )}
+      </Modal>
+    </>
+  );
+}
+
 function ClipboardSection({
-  s, patch, stats, onClear, onRefreshStats,
+  s, patch, applyPatch, stats, onClear, onRefreshStats,
 }: {
   s: SettingsDto;
   patch: (p: SettingsPatch) => Promise<void>;
+  applyPatch: (p: SettingsPatch) => Promise<boolean>;
   stats: HistoryStats | null;
   onClear: (keepStarred: boolean) => Promise<void>;
   onRefreshStats: () => Promise<void>;
 }) {
   const [keepStarred, setKeepStarred] = useState(true);
   const [dirDraft, setDirDraft] = useState<string | null>(null);
+  const { message } = AntApp.useApp();
   // 进程候选:下拉展开时才加载(枚举有可见窗口的用户进程,排除系统进程)
   const [procOptions, setProcOptions] = useState<{ value: string; label: string; icon?: string }[]>([]);
   const [procLoading, setProcLoading] = useState(false);
@@ -769,12 +1278,24 @@ function ClipboardSection({
     }
   };
   // 数据目录:系统文件夹选择对话框
+  const commitDataDir = async (value: string) => {
+    const ok = value.trim() === s.storageDir ? true : await applyPatch({ storageDir: value });
+    setDirDraft(null);
+    if (ok && value.trim() !== s.storageDir) {
+      try {
+        await onRefreshStats();
+      } catch (e) {
+        void message.error(`刷新历史统计失败：${String(e)}`);
+      }
+    }
+  };
   const browseDataDir = async () => {
-    const dir = await pickFolder();
-    if (dir) {
-      setDirDraft(dir);
-      await patch({ storageDir: dir });
-      await onRefreshStats();
+    try {
+      const dir = await pickFolder();
+      if (dir) await commitDataDir(dir);
+    } catch (e) {
+      setDirDraft(null);
+      void message.error(`选择数据目录失败：${String(e)}`);
     }
   };
   return (
@@ -784,21 +1305,24 @@ function ClipboardSection({
       <Row title="启用剪贴板监听" desc="关闭后不再捕获新的复制内容">
         <Toggle checked={s.monitorEnabled} onChange={(v) => void patch({ monitorEnabled: v })} />
       </Row>
-      <Row title="过滤远程控制应用" desc="忽略 AnyDesk / ToDesk / mstsc 等写入的内容">
+      <Row title="过滤远程控制应用" desc="不记录 UU 远程、向日葵、ToDesk 等写入的内容，不限制其剪贴板权限">
         <Toggle checked={s.appFilterEnabled} onChange={(v) => void patch({ appFilterEnabled: v })} />
       </Row>
-      <Row
-        title="自定义过滤进程"
-        desc="附加要忽略的进程名或可执行文件名;下拉列出当前活跃应用,也可直接输入回车添加"
-      >
+      <div className="settings-row custom-filter-row">
+        <div className="custom-filter-heading">
+          <div className="custom-filter-title">自定义过滤进程</div>
+          <div className="custom-filter-description">附加要忽略的进程名或可执行文件名。下拉列出当前活跃应用，也可直接输入后按回车添加。</div>
+        </div>
         <Select
+          className="custom-filter-select"
           mode="tags"
           size="small"
-          style={{ width: 240 }}
+          style={{ width: "100%" }}
+          suffixIcon={<DownOutlined className="custom-filter-select-arrow" />}
           value={s.customFilteredProcesses}
           placeholder="如 vmware-hostd"
           onChange={(v) => void patch({ customFilteredProcesses: v })}
-          onDropdownVisibleChange={(open) => {
+          onOpenChange={(open) => {
             if (open) void loadProcesses();
           }}
           loading={procLoading}
@@ -824,11 +1348,18 @@ function ClipboardSection({
             </div>
           )}
         />
-      </Row>
-
+      </div>
+      </div>
+      <SectionTitle>远控软件 · 禁用本机剪贴板</SectionTitle>
+      <div className="settings-group">
+        {remoteClients.map(({ id, name }) => (
+          <RemoteClipboardRow key={id} client={id} name={name} isolated={s.remoteClipboardIsolation[id]}
+            onChange={(checked) => patch({ remoteClipboardIsolation: { ...s.remoteClipboardIsolation, [id]: checked } })} />
+        ))}
       </div>
       <SectionTitle>行为</SectionTitle>
       <div className="settings-group">
+      <QuickActionSettings actions={s.entryQuickActions} onSave={(entryQuickActions) => patch({ entryQuickActions })} />
       <Row title="自动写回剪贴板" desc="其他设备同步的内容到达时,自动写入本机剪贴板(5 分钟内的推送)">
         <Toggle checked={s.autoPaste} onChange={(v) => void patch({ autoPaste: v })} />
       </Row>
@@ -850,30 +1381,11 @@ function ClipboardSection({
           ]}
         />
       </Row>
-
+      <ClipboardExtras />
       </div>
       <SectionTitle>容量</SectionTitle>
       <div className="settings-group">
-      <Row title="历史条数上限" desc="超出的最旧未收藏条目会被自动淘汰">
-        <InputNumber
-          size="small"
-          min={10}
-          max={10000}
-          step={50}
-          value={s.maxHistory}
-          onChange={(v) => v && void patch({ maxHistory: v })}
-        />
-      </Row>
-      <Row title="历史保留天数" desc="超过天数的条目自动删除;0 = 不限制">
-        <InputNumber
-          size="small"
-          min={0}
-          max={3650}
-          value={s.retentionDays}
-          onChange={(v) => v !== null && void patch({ retentionDays: v })}
-        />
-      </Row>
-
+        <HistoryLimits s={s} applyPatch={applyPatch} />
       </div>
       <SectionTitle>数据</SectionTitle>
       <div className="settings-group">
@@ -888,23 +1400,21 @@ function ClipboardSection({
           </Button>
         </Tooltip>
       </Row>
-      <Row title="修改数据目录" desc="留空恢复默认(%LOCALAPPDATA%/NexClip);切换后立即生效">
-        <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
-          <Button size="small" icon={<Icon name="folderOpen" size={13} />} onClick={() => void browseDataDir()}>
+      <Row title="修改数据目录" desc="默认位置：%LOCALAPPDATA%/NexClip">
+        <span className="settings-data-dir-control">
+          <Button className="settings-data-dir-browse" size="small" icon={<Icon name="folderOpen" size={13} />} onClick={() => void browseDataDir()}>
             浏览
           </Button>
           <Input
+            className="settings-data-dir-input"
             size="small"
-            style={{ width: 220, fontFamily: "monospace", fontSize: 11 }}
+            style={{ width: 220 }}
             placeholder="默认目录"
             value={dirDraft ?? s.storageDir}
             onChange={(e) => setDirDraft(e.target.value)}
             onBlur={() => {
               const v = dirDraft;
-              setDirDraft(null);
-              if (v != null && v.trim() !== s.storageDir) {
-                void patch({ storageDir: v }).then(onRefreshStats);
-              }
+              if (v != null) void commitDataDir(v);
             }}
             onPressEnter={(e) => (e.target as HTMLInputElement).blur()}
           />
@@ -947,6 +1457,7 @@ function ClipboardSection({
       >
         <Toggle large checked={s.copyDirectEnabled} onChange={(v) => void patch({ copyDirectEnabled: v })} />
       </Row>
+      <ToastDurations />
       <div
         style={{
           height: 1,
@@ -957,18 +1468,14 @@ function ClipboardSection({
       <Row title="颜色代码" desc="色值微预览与格式转换">
         <Toggle checked={s.smartColorEnabled} disabled={!s.copyDirectEnabled} onChange={(v) => void patch({ smartColorEnabled: v })} />
       </Row>
-      <Row title="本地路径" desc="文件与目录路径直达资源管理器">
+      <Row title="本地路径" desc="文件与目录路径一键打开所在位置">
         <Toggle checked={s.smartPathEnabled} disabled={!s.copyDirectEnabled} onChange={(v) => void patch({ smartPathEnabled: v })} />
       </Row>
-      <Row title="GitHub 深链" desc="仓库 / Issue / PR 深度识别">
-        <Toggle
-          checked={s.smartDeepLinkEnabled}
-          disabled={!s.copyDirectEnabled}
-          onChange={(v) => void patch({ smartDeepLinkEnabled: v })}
-        />
-      </Row>
-      <Row title="网盘链接" desc="网盘链接与提取码识别">
-        <Toggle checked={s.smartNetdiskEnabled} disabled={!s.copyDirectEnabled} onChange={(v) => void patch({ smartNetdiskEnabled: v })} />
+      <Row title="网盘链接" desc="检测已安装客户端，有客户端时快捷打开分享链接">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <NetdiskClientsSection />
+          <Toggle checked={s.smartNetdiskEnabled} disabled={!s.copyDirectEnabled} onChange={(v) => void patch({ smartNetdiskEnabled: v })} />
+        </div>
       </Row>
       <Row title="网页链接" desc="通用 URL 直达浏览器">
         <Toggle checked={s.smartUrlEnabled} disabled={!s.copyDirectEnabled} onChange={(v) => void patch({ smartUrlEnabled: v })} />
@@ -976,25 +1483,28 @@ function ClipboardSection({
       </div>
       <SectionTitle>快捷键</SectionTitle>
       <div className="settings-group">
-        <Row title="呼出剪贴板" desc="全局快捷键,默认 Alt+V">
-          <HotkeyInput value={s.hotkey} onCommit={(v) => void patch({ hotkey: v })} />
+        <Row title="呼出剪贴板" desc="全局快捷键">
+          <HotkeyInput value={s.hotkey} defaultValue="Alt+V" onCommit={(v) => applyPatch({ hotkey: v })} />
         </Row>
-        <Row title="置顶开关" desc="全局快捷键,默认 Ctrl+Alt+T">
+        <Row title="置顶开关" desc="全局快捷键">
           <HotkeyInput
             value={s.hotkeyTopmost}
-            onCommit={(v) => void patch({ hotkeyTopmost: v })}
+            defaultValue="Ctrl+Alt+T"
+            onCommit={(v) => applyPatch({ hotkeyTopmost: v })}
           />
         </Row>
         <Row title="打开复制的链接" desc="直达卡片显示时执行卡片主操作;否则打开剪贴板最近的链接">
           <HotkeyInput
             value={s.hotkeyOpenUrl}
-            onCommit={(v) => void patch({ hotkeyOpenUrl: v })}
+            defaultValue="Ctrl+Alt+O"
+            onCommit={(v) => applyPatch({ hotkeyOpenUrl: v })}
           />
         </Row>
-        <Row title="打开设置" desc="全局快捷键,默认 Alt+X">
+        <Row title="打开设置" desc="全局快捷键">
           <HotkeyInput
             value={s.hotkeySettings}
-            onCommit={(v) => void patch({ hotkeySettings: v })}
+            defaultValue="Alt+X"
+            onCommit={(v) => applyPatch({ hotkeySettings: v })}
           />
         </Row>
       </div>
@@ -1005,10 +1515,11 @@ function ClipboardSection({
 // ---- 截图(独立分区) ----
 
 function ScreenshotSection({
-  s, patch,
+  s, patch, applyPatch,
 }: {
   s: SettingsDto;
   patch: (p: SettingsPatch) => Promise<void>;
+  applyPatch: (p: SettingsPatch) => Promise<boolean>;
 }) {
   return (
     <>
@@ -1018,46 +1529,54 @@ function ScreenshotSection({
           <Toggle checked={s.screenshotEnabled} onChange={(v) => void patch({ screenshotEnabled: v })} />
         </Row>
       </div>
+      <OcrEngines
+        value={s.ocrEngine}
+        onChange={(engineId) => applyPatch({ ocrEngine: engineId })}
+      />
       <SectionTitle>全局快捷键</SectionTitle>
       <div className="settings-group">
-        <Row title="截图(选区)" desc="默认 F1;拖拽选区后可标注/复制/保存/贴图/长图">
+        <Row title="截图(选区)" desc="拖拽选区后可标注、复制、保存、贴图或长图">
           <HotkeyInput
             value={s.hotkeyScreenshot}
-            onCommit={(v) => void patch({ hotkeyScreenshot: v })}
+            defaultValue="F1"
+            onCommit={(v) => applyPatch({ hotkeyScreenshot: v })}
           />
         </Row>
-        <Row title="截取光标所在屏幕" desc="默认 Ctrl+Shift+F;整屏直接复制,无选区">
+        <Row title="截取光标所在屏幕" desc="整屏直接复制，不进入选区">
           <HotkeyInput
             value={s.hotkeyScreenshotScreen}
-            onCommit={(v) => void patch({ hotkeyScreenshotScreen: v })}
+            defaultValue="Ctrl+Shift+F"
+            onCommit={(v) => applyPatch({ hotkeyScreenshotScreen: v })}
           />
         </Row>
-        <Row title="截取活动窗口" desc="默认 Ctrl+Shift+W;前台窗口直接复制,无选区">
+        <Row title="截取活动窗口" desc="截取前台窗口并直接复制，不进入选区">
           <HotkeyInput
             value={s.hotkeyScreenshotWindow}
-            onCommit={(v) => void patch({ hotkeyScreenshotWindow: v })}
+            defaultValue="Ctrl+Shift+W"
+            onCommit={(v) => applyPatch({ hotkeyScreenshotWindow: v })}
           />
         </Row>
-        <Row title="剪贴板贴图" desc="默认 F3;把剪贴板里的图片贴到屏幕(不截图,直接贴)">
+        <Row title="剪贴板贴图" desc="把剪贴板里的图片贴到屏幕">
           <HotkeyInput
             value={s.hotkeyPin}
-            onCommit={(v) => void patch({ hotkeyPin: v })}
+            defaultValue="F3"
+            onCommit={(v) => applyPatch({ hotkeyPin: v })}
           />
         </Row>
       </div>
       <SectionTitle>操作快捷键(选区确认后)</SectionTitle>
       <div className="settings-group">
         <Row title="复制选区" desc="Enter 或 Ctrl+C,结果自动入剪贴板历史">
-          <span style={hintStyle}>Enter / Ctrl+C</span>
+          <span className="settings-shortcut-hint" style={hintStyle}>Enter / Ctrl+C</span>
         </Row>
         <Row title="另存为" desc="Ctrl+S 打开保存对话框(记忆上次目录)">
-          <span style={hintStyle}>Ctrl+S</span>
+          <span className="settings-shortcut-hint" style={hintStyle}>Ctrl+S</span>
         </Row>
         <Row title="取消截图" desc="Esc 或右键;会话中再按截图快捷键也可强制取消">
-          <span style={hintStyle}>Esc</span>
+          <span className="settings-shortcut-hint" style={hintStyle}>Esc</span>
         </Row>
         <Row title="移动/调整选区" desc="拖动选区边缘移动;拖四角/四边手柄调整大小">
-          <span style={hintStyle}>边缘拖动 / 手柄</span>
+          <span className="settings-shortcut-hint" style={hintStyle}>边缘拖动 / 手柄</span>
         </Row>
       </div>
     </>
@@ -1065,20 +1584,23 @@ function ScreenshotSection({
 }
 
 const hintStyle: React.CSSProperties = {
-  fontSize: 12,
   color: "var(--ant-color-text-tertiary, #999)",
-  fontFamily: "ui-monospace, monospace",
 };
 
 /// 快捷键捕获输入框:聚焦后按组合键即捕获,Esc 放弃
 function HotkeyInput({
-  value, onCommit,
+  value, defaultValue, onCommit,
 }: {
   value: string;
-  onCommit: (v: string) => void;
+  defaultValue: string;
+  onCommit: (v: string) => Promise<boolean>;
 }) {
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState(value);
+
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
 
   const format = (e: React.KeyboardEvent<HTMLInputElement>): string | null => {
     const { key, ctrlKey, altKey, shiftKey, metaKey } = e;
@@ -1093,34 +1615,55 @@ function HotkeyInput({
     return parts.join("+");
   };
 
+  const commit = async (combo: string) => {
+    setDraft(combo);
+    const ok = await onCommit(combo);
+    setDraft(ok ? combo : value);
+  };
+
   return (
-    <Input
-      size="small"
-      readOnly
-      style={{ width: 150, cursor: "pointer", textAlign: "center", fontFamily: "monospace" }}
-      value={capturing ? "按下组合键…" : draft}
-      onFocus={() => {
-        setCapturing(true);
-        setDraft(value);
-      }}
-      onBlur={() => {
-        setCapturing(false);
-        setDraft(value);
-      }}
-      onKeyDown={(e) => {
-        e.preventDefault();
-        if (e.key === "Escape") {
-          (e.target as HTMLInputElement).blur();
-          return;
-        }
-        const combo = format(e);
-        if (combo) {
-          setDraft(combo);
-          onCommit(combo);
-          (e.target as HTMLInputElement).blur();
-        }
-      }}
-    />
+    <div className="settings-hotkey-control" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      <Input
+        className="settings-mono-input"
+        size="small"
+        readOnly
+        style={{ width: 150, cursor: "pointer", textAlign: "center" }}
+        value={capturing ? "按下组合键…" : draft}
+        onFocus={() => {
+          setCapturing(true);
+          setDraft(value);
+        }}
+        onBlur={() => {
+          setCapturing(false);
+        }}
+        onKeyDown={(e) => {
+          e.preventDefault();
+          if (e.key === "Escape") {
+            (e.target as HTMLInputElement).blur();
+            return;
+          }
+          const combo = format(e);
+          if (combo) {
+            (e.target as HTMLInputElement).blur();
+            void commit(combo);
+          }
+        }}
+      />
+      <Tooltip title="恢复默认快捷键">
+        <Button
+          type="text"
+          size="small"
+          aria-label={"恢复默认快捷键 " + defaultValue}
+          title="恢复默认"
+          disabled={value === defaultValue}
+          icon={<Icon name="refresh" size={14} />}
+          onClick={() => {
+            setCapturing(false);
+            void commit(defaultValue);
+          }}
+        />
+      </Tooltip>
+    </div>
   );
 }
 
@@ -1306,7 +1849,7 @@ function AboutSection({
                 立即安装
               </Button>
               <Button size="small" onClick={() => void openInExplorer(dlPath ?? "")}>
-                打开所在文件夹
+                打开所在位置
               </Button>
               <span style={{ fontSize: 11, color: "var(--ant-color-text-tertiary, #999)" }}>
                 安装前建议退出 NexClip

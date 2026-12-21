@@ -4,19 +4,19 @@
 //! 线程模型:RegisterHotKey 必须在接收消息的线程上调用,
 //! 因此重注册通过 WM_APP_RELOAD 投递回热键线程执行,不跨线程拿 HWND。
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, HOT_KEY_MODIFIERS, VK_CONTROL, VK_MENU, VK_SHIFT,
+    RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassW,
-    TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY,
-    WNDCLASSW,
+    TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WNDCLASSW,
 };
 
 /// 热键动作(与旧版四个热键一一对应)。
@@ -119,16 +119,88 @@ fn spec_id(spec: &HotkeySpec) -> i32 {
     }
 }
 
+fn action_label(action: HotkeyAction) -> &'static str {
+    match action {
+        HotkeyAction::Main => "呼出剪贴板",
+        HotkeyAction::Settings => "打开设置",
+        HotkeyAction::OpenUrl => "打开复制的链接",
+        HotkeyAction::Topmost => "置顶开关",
+        HotkeyAction::Screenshot => "截图",
+        HotkeyAction::ScreenshotScreen => "截取光标所在屏幕",
+        HotkeyAction::ScreenshotWindow => "截取活动窗口",
+        HotkeyAction::PinFromClipboard => "剪贴板贴图",
+    }
+}
+
+fn key_label(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(vk).unwrap_or('?').to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => format!("VK_{vk:02X}"),
+    }
+}
+
+fn combo_label(spec: &HotkeySpec) -> String {
+    let mut parts = Vec::new();
+    if spec.modifiers & 0x0002 != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if spec.modifiers & 0x0001 != 0 {
+        parts.push("Alt".to_string());
+    }
+    if spec.modifiers & 0x0004 != 0 {
+        parts.push("Shift".to_string());
+    }
+    if spec.modifiers & 0x0008 != 0 {
+        parts.push("Win".to_string());
+    }
+    parts.push(key_label(spec.vk));
+    parts.join("+")
+}
+
+fn validate_specs(specs: &[HotkeySpec]) -> Result<(), String> {
+    for (index, spec) in specs.iter().enumerate() {
+        if spec.vk == 0 || spec.modifiers & !0x000Fu32 != 0 {
+            return Err(format!("“{}”热键键值无效", action_label(spec.action)));
+        }
+        if let Some(other) = specs[..index].iter().find(|other| {
+            other.modifiers == spec.modifiers && other.vk == spec.vk
+        }) {
+            return Err(format!(
+                "热键冲突：“{}”与“{}”都设置为 {}",
+                action_label(other.action),
+                action_label(spec.action),
+                combo_label(spec),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_hotkey_conflict(error: &windows::core::Error) -> bool {
+    error.code().0 & 0xFFFF == 1409
+}
+
 static SPECS: Mutex<Vec<HotkeySpec>> = Mutex::new(Vec::new());
 static HANDLER: OnceLock<Box<dyn Fn(HotkeyAction) + Send + Sync>> = OnceLock::new();
 static HOTKEY_HWND: OnceLock<usize> = OnceLock::new();
 /// 待重注册的热键集合(reload → 消息循环线程取出执行)
-static PENDING_RELOAD: Mutex<Option<Vec<HotkeySpec>>> = Mutex::new(None);
+static PENDING_RELOAD: Mutex<
+    Option<(Vec<HotkeySpec>, mpsc::SyncSender<Result<(), String>>)>,
+> = Mutex::new(None);
 const WM_APP_RELOAD: u32 = WM_APP + 1;
 
 const CLASS_NAME: &[u16] = &[
-    b'N' as u16, b'e' as u16, b'x' as u16, b'C' as u16, b'l' as u16, b'i' as u16, b'p' as u16,
-    b'H' as u16, b'K' as u16, 0,
+    b'N' as u16,
+    b'e' as u16,
+    b'x' as u16,
+    b'C' as u16,
+    b'l' as u16,
+    b'i' as u16,
+    b'p' as u16,
+    b'H' as u16,
+    b'K' as u16,
+    0,
 ];
 
 /// 启动热键线程并注册初始热键集合。`handler` 在热键触发时被调用(热键线程内)。
@@ -178,8 +250,8 @@ unsafe fn run_thread(specs: Vec<HotkeySpec>) {
         return;
     }
 
-    register_all(hwnd, &specs);
     let _ = HOTKEY_HWND.set(hwnd.0 as usize);
+    register_initial(hwnd, &specs);
 
     // 阻塞消息循环
     let mut msg = MSG::default();
@@ -189,24 +261,94 @@ unsafe fn run_thread(specs: Vec<HotkeySpec>) {
     }
 }
 
-unsafe fn register_all(hwnd: HWND, specs: &[HotkeySpec]) {
-    // 先注销全部再注册(设置页可能改了同一个键)
+unsafe fn register_all(hwnd: HWND, specs: &[HotkeySpec]) -> Result<(), String> {
+    validate_specs(specs)?;
+    const MOD_NOREPEAT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0x4000);
+    let previous = SPECS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+
+    // 先注销旧注册，再原子地尝试整套新热键；任一项失败就恢复旧注册。
     for id in 1..=8 {
         let _ = UnregisterHotKey(hwnd, id);
     }
-    let mut guard = SPECS.lock().unwrap_or_else(|p| p.into_inner());
-    *guard = Vec::new();
+    let mut registered = Vec::with_capacity(specs.len());
     for spec in specs {
         let id = spec_id(spec);
-        const MOD_NOREPEAT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0x4000);
-        match RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(spec.modifiers) | MOD_NOREPEAT, spec.vk) {
+        match RegisterHotKey(
+            hwnd,
+            id,
+            HOT_KEY_MODIFIERS(spec.modifiers) | MOD_NOREPEAT,
+            spec.vk,
+        ) {
             Ok(()) => {
                 log::info!("热键注册成功: {:?}", spec.action);
-                guard.push(spec.clone());
+                registered.push(spec.clone());
             }
-            Err(e) => log::warn!("热键注册失败({:?}): {e}", spec.action),
+            Err(error) => {
+                for done in &registered {
+                    let _ = UnregisterHotKey(hwnd, spec_id(done));
+                }
+                let mut restored = Vec::with_capacity(previous.len());
+                for old in &previous {
+                    match RegisterHotKey(
+                        hwnd,
+                        spec_id(old),
+                        HOT_KEY_MODIFIERS(old.modifiers) | MOD_NOREPEAT,
+                        old.vk,
+                    ) {
+                        Ok(()) => restored.push(old.clone()),
+                        Err(restore_error) => {
+                            log::error!("恢复热键失败({:?}): {restore_error}", old.action);
+                        }
+                    }
+                }
+                *SPECS.lock().unwrap_or_else(|p| p.into_inner()) = restored;
+                let combo = combo_label(spec);
+                let message = if is_hotkey_conflict(&error) {
+                    format!(
+                        "热键冲突：{} 已被其他程序占用（{}）",
+                        combo,
+                        action_label(spec.action)
+                    )
+                } else {
+                    format!(
+                        "热键注册失败：{}（{}，{error}）",
+                        combo,
+                        action_label(spec.action)
+                    )
+                };
+                log::warn!("{message}");
+                return Err(message);
+            }
         }
     }
+    *SPECS.lock().unwrap_or_else(|p| p.into_inner()) = registered;
+    Ok(())
+}
+
+unsafe fn register_initial(hwnd: HWND, specs: &[HotkeySpec]) {
+    const MOD_NOREPEAT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0x4000);
+    let mut registered = Vec::new();
+    for spec in specs {
+        match RegisterHotKey(
+            hwnd,
+            spec_id(spec),
+            HOT_KEY_MODIFIERS(spec.modifiers) | MOD_NOREPEAT,
+            spec.vk,
+        ) {
+            Ok(()) => registered.push(spec.clone()),
+            Err(error) => {
+                log::warn!(
+                    "初始热键注册失败({}: {}): {error}",
+                    action_label(spec.action),
+                    combo_label(spec)
+                );
+            }
+        }
+    }
+    *SPECS.lock().unwrap_or_else(|p| p.into_inner()) = registered;
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -216,8 +358,13 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_APP_RELOAD {
-        if let Some(new_specs) = PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            register_all(hwnd, &new_specs);
+        if let Some((new_specs, reply)) = PENDING_RELOAD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let result = register_all(hwnd, &new_specs);
+            let _ = reply.send(result);
         }
         return LRESULT(0);
     }
@@ -239,17 +386,42 @@ unsafe extern "system" fn wnd_proc(
 }
 
 /// 设置变更后重注册热键(向热键线程投递 WM_APP_RELOAD;注册必须在该线程执行)。
-pub fn reload(specs: Vec<HotkeySpec>) {
-    *PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()) = Some(specs);
-    if let Some(&hwnd) = HOTKEY_HWND.get() {
-        unsafe {
-            let _ = PostMessageW(
-                HWND(hwnd as *mut core::ffi::c_void),
-                WM_APP_RELOAD,
-                WPARAM(0),
-                LPARAM(0),
-            );
+pub fn reload(specs: Vec<HotkeySpec>) -> Result<(), String> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    *PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()) = Some((specs, reply_tx));
+
+    let mut hwnd = HOTKEY_HWND.get().copied();
+    for _ in 0..100 {
+        if hwnd.is_some() {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
+        hwnd = HOTKEY_HWND.get().copied();
+    }
+    let Some(hwnd) = hwnd else {
+        let _ = PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()).take();
+        return Err("热键服务尚未就绪，请稍后重试".into());
+    };
+
+    if let Err(error) = unsafe {
+        PostMessageW(
+            HWND(hwnd as *mut core::ffi::c_void),
+            WM_APP_RELOAD,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    } {
+        let _ = PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()).take();
+        return Err(format!("投递热键更新失败：{error}"));
+    }
+
+    match reply_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = PENDING_RELOAD.lock().unwrap_or_else(|p| p.into_inner()).take();
+            Err("热键更新超时，请重试".into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("热键线程已停止".into()),
     }
 }
 
@@ -263,7 +435,10 @@ pub unsafe fn all_keys_up() {
     SendInput(&mut inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
-unsafe fn key_input(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+unsafe fn key_input(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    flags: KEYBD_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
@@ -289,22 +464,52 @@ mod tests {
 
         unsafe {
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE::default(), w!("STATIC"), PCWSTR::null(),
-                WINDOW_STYLE::default(), 0, 0, 0, 0, HWND_MESSAGE, None, None, None,
-            ).unwrap();
-            let actions = [HotkeyAction::Screenshot, HotkeyAction::ScreenshotScreen,
-                HotkeyAction::ScreenshotWindow, HotkeyAction::PinFromClipboard];
-            let specs: Vec<_> = actions.into_iter().enumerate().map(|(index, action)| HotkeySpec {
-                action, modifiers: 0x0007, vk: 0x7C + index as u32,
-            }).collect();
-            register_all(hwnd, &specs);
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let actions = [
+                HotkeyAction::Screenshot,
+                HotkeyAction::ScreenshotScreen,
+                HotkeyAction::ScreenshotWindow,
+                HotkeyAction::PinFromClipboard,
+            ];
+            let specs: Vec<_> = actions
+                .into_iter()
+                .enumerate()
+                .map(|(index, action)| HotkeySpec {
+                    action,
+                    modifiers: 0x0007,
+                    vk: 0x7C + index as u32,
+                })
+                .collect();
+            register_all(hwnd, &specs).unwrap();
             assert_eq!(SPECS.lock().unwrap().len(), specs.len());
-            register_all(hwnd, &specs);
+            register_all(hwnd, &specs).unwrap();
             assert_eq!(SPECS.lock().unwrap().len(), specs.len());
-            register_all(hwnd, &[]);
+            register_all(hwnd, &[]).unwrap();
             for spec in &specs {
-                assert!(RegisterHotKey(None, spec_id(spec), HOT_KEY_MODIFIERS(spec.modifiers), spec.vk).is_ok(),
-                    "old shortcut is still registered: {:?}", spec.action);
+                assert!(
+                    RegisterHotKey(
+                        None,
+                        spec_id(spec),
+                        HOT_KEY_MODIFIERS(spec.modifiers),
+                        spec.vk
+                    )
+                    .is_ok(),
+                    "old shortcut is still registered: {:?}",
+                    spec.action
+                );
                 UnregisterHotKey(None, spec_id(spec)).unwrap();
             }
             DestroyWindow(hwnd).unwrap();
@@ -333,5 +538,23 @@ mod tests {
         assert_eq!(parse_hotkey("Alt+V+X"), None);
         assert_eq!(parse_hotkey("Alt+F99"), None);
         assert_eq!(parse_hotkey("Ctrl+中"), None);
+    }
+
+    #[test]
+    fn validate_rejects_internal_conflict() {
+        let specs = [
+            HotkeySpec {
+                action: HotkeyAction::Main,
+                modifiers: 0x0003,
+                vk: 0x41,
+            },
+            HotkeySpec {
+                action: HotkeyAction::Settings,
+                modifiers: 0x0003,
+                vk: 0x41,
+            },
+        ];
+        let error = validate_specs(&specs).unwrap_err();
+        assert!(error.contains("热键冲突"));
     }
 }

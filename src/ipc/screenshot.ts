@@ -99,14 +99,19 @@ export async function screenshotPin(
   monitorId: number,
   rect: ScreenshotRect,
   annotationPng: string | null,
-  cornerRadius?: number,
 ): Promise<void> {
   await invoke("screenshot_pin", {
     monitorId,
     rect,
     annotationPng,
-    cornerRadius: cornerRadius ?? 0,
   });
+}
+
+export async function screenshotOcr(
+  monitorId: number,
+  rect: ScreenshotRect,
+): Promise<string> {
+  return invoke<string>("screenshot_ocr", { monitorId, rect });
 }
 
 /// 长截图(选区固定滚动拼接,结果入剪贴板)

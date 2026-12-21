@@ -1,5 +1,6 @@
 // IPC 封装:settings 相关命令(src-tauri/src/commands/mod.rs 的 camelCase Dto)
 import { invoke } from "@tauri-apps/api/core";
+import { DEFAULT_QUICK_ACTIONS, type QuickActionId } from "../utils/entryQuickActions";
 
 export interface SettingsDto {
   serverUrl: string;
@@ -17,10 +18,12 @@ export interface SettingsDto {
   hotkeyPin: string;
   screenshotEnabled: boolean;
   screenshotSaveDir: string;
+  ocrEngine: string;
   themeMode: "light" | "dark" | "system";
   iconLibrary: "lucide" | "tabler" | "phosphor" | "remix";
   monitorEnabled: boolean;
   appFilterEnabled: boolean;
+  remoteClipboardIsolation: Record<RemoteClient, boolean>;
   customFilteredProcesses: string[];
   autoPaste: boolean;
   notifyEnabled: boolean;
@@ -30,6 +33,7 @@ export interface SettingsDto {
   smartDeepLinkEnabled: boolean;
   smartNetdiskEnabled: boolean;
   smartUrlEnabled: boolean;
+  entryQuickActions: QuickActionId[];
   maxHistory: number;
   rememberScrollPosition: boolean;
   richTextEnabled: boolean;
@@ -49,11 +53,33 @@ export interface SettingsDto {
 export type SettingsPatch = Partial<Omit<SettingsDto, "isPaired" | "deviceId" | "resolvedStorageDir">>;
 
 export async function settingsGet(): Promise<SettingsDto> {
-  return invoke<SettingsDto>("settings_get");
+  const settings = await invoke<SettingsDto>("settings_get");
+  const actions = settings.entryQuickActions ?? DEFAULT_QUICK_ACTIONS;
+  return {
+    ...settings,
+    ocrEngine: settings.ocrEngine ?? "windows",
+    entryQuickActions: [...new Set(actions)].filter((id) => DEFAULT_QUICK_ACTIONS.includes(id)),
+  };
 }
 
 export async function settingsSet(patch: SettingsPatch): Promise<void> {
   await invoke("settings_set", { patch });
+}
+
+export const remoteClients = [
+  { id: "uu", name: "UU 远程" },
+  { id: "sunlogin", name: "向日葵" },
+  { id: "todesk", name: "ToDesk" },
+] as const;
+export type RemoteClient = (typeof remoteClients)[number]["id"];
+export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted";
+
+export function remoteClipboardStatus(client: RemoteClient) {
+  return invoke<RemoteClipboardStatus>("remote_clipboard_status", { client });
+}
+
+export function launchRemoteClient(client: RemoteClient) {
+  return invoke<RemoteClipboardStatus>("launch_remote_client", { client });
 }
 
 export interface HistoryStats {
@@ -88,6 +114,7 @@ export interface DeviceInfo {
   name?: string | null;
   platform?: string | null;
   ip?: string | null;
+  transferPort?: number | null;
   version?: string | null;
   online?: boolean;
   lastSeenAt?: string | null;

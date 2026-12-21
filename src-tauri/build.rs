@@ -6,6 +6,16 @@ fn main() {
         _ => internal,
     };
     println!("cargo:rustc-env=NEXCLIP_VERSION={public}");
+    println!("cargo:rerun-if-changed=src/platform/remote_clipboard.hpp");
+    println!("cargo:rerun-if-changed=src/platform/station_access.hpp");
+    println!("cargo:rerun-if-changed=src/platform/remote_clipboard.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag_if_supported("/utf-8")
+        .flag_if_supported("/EHsc")
+        .file("src/platform/remote_clipboard.cpp")
+        .compile("remote_clipboard");
     tauri_build::build();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // Native UI examples need the same Common Controls v6 activation as the app.

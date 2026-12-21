@@ -10,8 +10,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 const PASTE_KEY_VERSION: i64 = 1;
+const DEFAULT_ENTRY_QUICK_ACTIONS: &[&str] = &["copy", "edit", "remark", "star", "paste"];
+pub const SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS: u64 = 30;
+pub const SENSITIVE_CLEAR_MIN_DELAY_SECONDS: u64 = 5;
+pub const SENSITIVE_CLEAR_MAX_DELAY_SECONDS: u64 = 600;
+
+pub(crate) fn normalize_sensitive_clear_delay_seconds(value: u64) -> u64 {
+    value.clamp(
+        SENSITIVE_CLEAR_MIN_DELAY_SECONDS,
+        SENSITIVE_CLEAR_MAX_DELAY_SECONDS,
+    )
+}
+
+pub(crate) fn normalize_entry_quick_actions(actions: Vec<String>) -> Vec<String> {
+    let mut result = Vec::new();
+    for action in actions {
+        let action = action.trim().to_ascii_lowercase();
+        if DEFAULT_ENTRY_QUICK_ACTIONS.contains(&action.as_str()) && !result.contains(&action) {
+            result.push(action);
+        }
+    }
+    result
+}
 
 // ---- 设置项(默认值与旧版一致) ----
+
+/// Applies only to launches from NexClip. Older versions always used isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteClipboardIsolation {
+    pub uu: bool,
+    pub sunlogin: bool,
+    pub todesk: bool,
+}
+
+impl Default for RemoteClipboardIsolation {
+    fn default() -> Self {
+        Self { uu: true, sunlogin: true, todesk: true }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -45,8 +82,12 @@ pub struct Settings {
     /// github | direct
     pub update_source: String,
     pub monitor_enabled: bool,
+    /// 命中明确验证码/密码上下文后，定时清空系统剪贴板（默认关闭）
+    pub sensitive_clear_enabled: bool,
+    pub sensitive_clear_delay_seconds: u64,
     /// 自动监听时忽略远程控制/远程桌面应用写入的剪贴板内容
     pub app_filter_enabled: bool,
+    pub remote_clipboard_isolation: RemoteClipboardIsolation,
     /// 用户自定义的过滤进程名或可执行文件名
     pub custom_filtered_processes: Vec<String>,
     pub auto_paste: bool,
@@ -63,6 +104,8 @@ pub struct Settings {
     pub smart_netdisk_enabled: bool,
     /// 智能识别:通用网页链接直达
     pub smart_url_enabled: bool,
+    /// 条目卡片右上角显示的快捷操作,按用户配置顺序保存。
+    pub entry_quick_actions: Vec<String>,
     pub max_history: i64,
     /// 重新打开剪贴板时保持关闭前的位置(默认关闭,回到顶部)
     pub remember_scroll_position: bool,
@@ -91,6 +134,8 @@ pub struct Settings {
     pub hotkey_pin: String,
     /// 截图另存为的最近目录(空=默认)
     pub screenshot_save_dir: String,
+    /// windows | rapidocr | paddleocr
+    pub ocr_engine: String,
 }
 
 impl Default for Settings {
@@ -115,7 +160,10 @@ impl Default for Settings {
             auto_check_update: true,
             update_source: "github".into(),
             monitor_enabled: true,
+            sensitive_clear_enabled: false,
+            sensitive_clear_delay_seconds: SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS,
             app_filter_enabled: true,
+            remote_clipboard_isolation: RemoteClipboardIsolation::default(),
             custom_filtered_processes: Vec::new(),
             auto_paste: true,
             notify_enabled: true,
@@ -125,6 +173,10 @@ impl Default for Settings {
             smart_deep_link_enabled: true,
             smart_netdisk_enabled: true,
             smart_url_enabled: true,
+            entry_quick_actions: DEFAULT_ENTRY_QUICK_ACTIONS
+                .iter()
+                .map(|action| action.to_string())
+                .collect(),
             max_history: 200,
             remember_scroll_position: false,
             rich_text_enabled: true,
@@ -140,6 +192,7 @@ impl Default for Settings {
             hotkey_screenshot_window: "Ctrl+Shift+W".into(),
             hotkey_pin: "F3".into(),
             screenshot_save_dir: String::new(),
+            ocr_engine: "windows".into(),
         }
     }
 }
@@ -258,8 +311,14 @@ pub struct SettingsDto {
     update_source: Option<String>,
     #[serde(rename = "MonitorEnabled")]
     monitor_enabled: Option<bool>,
+    #[serde(rename = "SensitiveClearEnabled")]
+    sensitive_clear_enabled: Option<bool>,
+    #[serde(rename = "SensitiveClearDelaySeconds")]
+    sensitive_clear_delay_seconds: Option<u64>,
     #[serde(rename = "AppFilterEnabled")]
     app_filter_enabled: Option<bool>,
+    #[serde(rename = "RemoteClipboardIsolation")]
+    remote_clipboard_isolation: Option<RemoteClipboardIsolation>,
     #[serde(rename = "CustomFilteredProcesses")]
     custom_filtered_processes: Option<Vec<String>>,
     #[serde(rename = "AutoPaste")]
@@ -278,6 +337,8 @@ pub struct SettingsDto {
     smart_netdisk_enabled: Option<bool>,
     #[serde(rename = "SmartUrlEnabled")]
     smart_url_enabled: Option<bool>,
+    #[serde(rename = "EntryQuickActions")]
+    entry_quick_actions: Option<Vec<String>>,
     #[serde(rename = "MaxHistory")]
     max_history: Option<i64>,
     #[serde(rename = "RememberScrollPosition")]
@@ -310,6 +371,8 @@ pub struct SettingsDto {
     hotkey_pin: Option<String>,
     #[serde(rename = "ScreenshotSaveDir")]
     screenshot_save_dir: Option<String>,
+    #[serde(rename = "OcrEngine")]
+    ocr_engine: Option<String>,
 }
 
 fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
@@ -340,7 +403,15 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.auto_check_update = dto.auto_check_update.unwrap_or(s.auto_check_update);
     s.update_source = dto.update_source.unwrap_or(s.update_source);
     s.monitor_enabled = dto.monitor_enabled.unwrap_or(s.monitor_enabled);
+    s.sensitive_clear_enabled = dto
+        .sensitive_clear_enabled
+        .unwrap_or(s.sensitive_clear_enabled);
+    s.sensitive_clear_delay_seconds = dto
+        .sensitive_clear_delay_seconds
+        .map(normalize_sensitive_clear_delay_seconds)
+        .unwrap_or(s.sensitive_clear_delay_seconds);
     s.app_filter_enabled = dto.app_filter_enabled.unwrap_or(s.app_filter_enabled);
+    s.remote_clipboard_isolation = dto.remote_clipboard_isolation.unwrap_or(s.remote_clipboard_isolation);
     s.custom_filtered_processes = {
         let raw: Vec<String> = dto
             .custom_filtered_processes
@@ -369,6 +440,9 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.smart_deep_link_enabled = dto.smart_deep_link_enabled.unwrap_or(s.smart_deep_link_enabled);
     s.smart_netdisk_enabled = dto.smart_netdisk_enabled.unwrap_or(s.smart_netdisk_enabled);
     s.smart_url_enabled = dto.smart_url_enabled.unwrap_or(s.smart_url_enabled);
+    if let Some(actions) = dto.entry_quick_actions {
+        s.entry_quick_actions = normalize_entry_quick_actions(actions);
+    }
     s.max_history = dto.max_history.unwrap_or(s.max_history);
     s.remember_scroll_position = dto.remember_scroll_position.unwrap_or(s.remember_scroll_position);
     s.rich_text_enabled = dto.rich_text_enabled.unwrap_or(s.rich_text_enabled);
@@ -393,6 +467,11 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
         .unwrap_or(s.hotkey_screenshot_window);
     s.hotkey_pin = dto.hotkey_pin.unwrap_or(s.hotkey_pin);
     s.screenshot_save_dir = dto.screenshot_save_dir.unwrap_or(s.screenshot_save_dir);
+    if let Some(engine) = dto.ocr_engine {
+        if ["windows", "rapidocr", "paddleocr"].contains(&engine.as_str()) {
+            s.ocr_engine = engine;
+        }
+    }
     s
 }
 
@@ -426,7 +505,12 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         auto_check_update: Some(s.auto_check_update),
         update_source: Some(s.update_source.clone()),
         monitor_enabled: Some(s.monitor_enabled),
+        sensitive_clear_enabled: Some(s.sensitive_clear_enabled),
+        sensitive_clear_delay_seconds: Some(normalize_sensitive_clear_delay_seconds(
+            s.sensitive_clear_delay_seconds,
+        )),
         app_filter_enabled: Some(s.app_filter_enabled),
+        remote_clipboard_isolation: Some(s.remote_clipboard_isolation),
         custom_filtered_processes: Some(s.custom_filtered_processes.clone()),
         auto_paste: Some(s.auto_paste),
         notify_enabled: Some(s.notify_enabled),
@@ -436,6 +520,7 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         smart_deep_link_enabled: Some(s.smart_deep_link_enabled),
         smart_netdisk_enabled: Some(s.smart_netdisk_enabled),
         smart_url_enabled: Some(s.smart_url_enabled),
+        entry_quick_actions: Some(s.entry_quick_actions.clone()),
         max_history: Some(s.max_history),
         remember_scroll_position: Some(s.remember_scroll_position),
         rich_text_enabled: Some(s.rich_text_enabled),
@@ -452,6 +537,7 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         hotkey_screenshot_window: Some(s.hotkey_screenshot_window.clone()),
         hotkey_pin: Some(s.hotkey_pin.clone()),
         screenshot_save_dir: Some(s.screenshot_save_dir.clone()),
+        ocr_engine: Some(s.ocr_engine.clone()),
     }
 }
 
@@ -564,7 +650,86 @@ mod tests {
         assert_eq!(s.server_url, "http://127.0.0.1:5033");
         assert_eq!(s.hotkey, "Alt+V");
         assert_eq!(s.max_history, 200);
+        assert_eq!(s.ocr_engine, "windows");
+        assert_eq!(s.entry_quick_actions, ["copy", "edit", "remark", "star", "paste"]);
+        assert!(!s.sensitive_clear_enabled);
+        assert_eq!(
+            s.sensitive_clear_delay_seconds,
+            SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS
+        );
         assert!(!s.is_paired, "无令牌且无 IsPaired 标记 → 未配对");
+    }
+
+    #[test]
+    fn ocr_engine_selection_roundtrips_and_unknown_ids_use_windows() {
+        for engine in ["windows", "rapidocr", "paddleocr", "unknown"] {
+            let json = serde_json::json!({ "OcrEngine": engine });
+            let loaded = settings_from_dto(serde_json::from_value(json).unwrap());
+            let expected = if engine == "unknown" { "windows" } else { engine };
+            assert_eq!(loaded.ocr_engine, expected);
+            let saved = serde_json::to_value(settings_to_dto(&loaded)).unwrap();
+            assert_eq!(saved["OcrEngine"], expected);
+            let restored = settings_from_dto(serde_json::from_value(saved).unwrap());
+            assert_eq!(restored.ocr_engine, expected);
+        }
+    }
+
+    #[test]
+    fn sensitive_clear_preferences_roundtrip_and_clamp_delay() {
+        let loaded = settings_from_dto(
+            serde_json::from_str(
+                r#"{"SensitiveClearEnabled":true,"SensitiveClearDelaySeconds":9999}"#,
+            )
+            .unwrap(),
+        );
+        assert!(loaded.sensitive_clear_enabled);
+        assert_eq!(
+            loaded.sensitive_clear_delay_seconds,
+            SENSITIVE_CLEAR_MAX_DELAY_SECONDS
+        );
+
+        let saved = serde_json::to_string(&settings_to_dto(&loaded)).unwrap();
+        let restored = settings_from_dto(serde_json::from_str(&saved).unwrap());
+        assert!(restored.sensitive_clear_enabled);
+        assert_eq!(
+            restored.sensitive_clear_delay_seconds,
+            SENSITIVE_CLEAR_MAX_DELAY_SECONDS
+        );
+        assert_eq!(
+            normalize_sensitive_clear_delay_seconds(0),
+            SENSITIVE_CLEAR_MIN_DELAY_SECONDS
+        );
+    }
+
+    #[test]
+    fn remote_clipboard_preferences_preserve_existing_restrictions_and_explicit_off() {
+        let old = settings_from_dto(serde_json::from_str(r#"{"AppFilterEnabled":false}"#).unwrap());
+        assert!(old.remote_clipboard_isolation.uu);
+        assert!(old.remote_clipboard_isolation.sunlogin);
+        assert!(old.remote_clipboard_isolation.todesk);
+
+        let partial = r#"{"RemoteClipboardIsolation":{"sunlogin":false}}"#;
+        let loaded = settings_from_dto(serde_json::from_str(partial).unwrap());
+        let saved = serde_json::to_string(&settings_to_dto(&loaded)).unwrap();
+        let restored = settings_from_dto(serde_json::from_str(&saved).unwrap());
+        assert_eq!(restored.remote_clipboard_isolation, RemoteClipboardIsolation {
+            uu: true, sunlogin: false, todesk: true,
+        });
+        assert!(restored.app_filter_enabled);
+    }
+
+    #[test]
+    fn entry_quick_actions_preserve_custom_order_and_empty_selection() {
+        for (json, expected) in [
+            (r#"{"EntryQuickActions":[" Paste ","unknown","star","paste"]}"#, vec!["paste", "star"]),
+            (r#"{"EntryQuickActions":[]}"#, vec![]),
+        ] {
+            let settings = settings_from_dto(serde_json::from_str(json).unwrap());
+            assert_eq!(settings.entry_quick_actions, expected);
+            let saved = serde_json::to_string(&settings_to_dto(&settings)).unwrap();
+            let loaded = settings_from_dto(serde_json::from_str(&saved).unwrap());
+            assert_eq!(loaded.entry_quick_actions, expected);
+        }
     }
 
     #[test]

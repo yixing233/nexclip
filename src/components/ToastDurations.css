@@ -1,0 +1,31 @@
+.toast-duration-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 2px 0 8px;
+  padding: 4px 0;
+}
+
+.toast-duration-title {
+  flex-shrink: 0;
+  color: var(--ant-color-text, #333);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.toast-duration-input.ant-input-number-group-wrapper {
+  flex: 0 0 112px;
+  width: 112px;
+  margin-left: auto;
+}
+
+.toast-duration-input .ant-input-number {
+  width: 100%;
+  background: var(--ant-color-bg-container, #fff);
+}
+
+.toast-duration-input .ant-input-number-input {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}

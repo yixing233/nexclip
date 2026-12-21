@@ -1,0 +1,265 @@
+.link-toast {
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  height: 100vh;
+  padding: 11px 12px 14px;
+  overflow: hidden;
+  border: 1px solid var(--ant-color-border-secondary, rgba(128, 128, 128, 0.22));
+  border-radius: 10px;
+  background: var(--ant-color-bg-elevated, var(--ant-color-bg-container, #fff));
+  color: var(--ant-color-text, #262b33);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.link-toast-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.link-toast-color-dot {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  border-radius: 6px;
+}
+
+.link-toast-title {
+  display: -webkit-box;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ant-color-text, #262b33);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  word-break: break-all;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.link-toast-countdown {
+  flex: 0 0 auto;
+  min-width: 23px;
+  color: var(--ant-color-text-tertiary, #999);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  text-align: right;
+  transition: color 140ms ease;
+}
+
+.link-toast-countdown.is-paused {
+  color: var(--ant-color-primary, #2563eb);
+}
+
+.link-toast-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ant-color-text-tertiary, #999);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.link-toast-close:hover,
+.link-toast-close:focus-visible {
+  background: var(--ant-color-fill-tertiary, rgba(128, 128, 128, 0.12));
+  color: var(--ant-color-text, #333);
+}
+
+.link-toast-close:focus-visible,
+.link-toast-action:focus-visible {
+  outline: 1px solid var(--ant-color-primary, #2563eb);
+  outline-offset: 1px;
+}
+
+.link-toast-subtitle {
+  display: -webkit-box;
+  min-height: 0;
+  overflow: hidden;
+  color: var(--ant-color-text-tertiary, #888);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-all;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.link-toast-color-formats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10px;
+}
+
+.link-toast-color-formats span {
+  overflow: hidden;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--ant-color-fill-tertiary, rgba(128, 128, 128, 0.1));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-toast-extraction {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--ant-color-text-secondary, #666);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.link-toast-extraction strong {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--ant-color-primary-bg, rgba(37, 99, 235, 0.1));
+  color: var(--ant-color-primary, #2563eb);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 13px;
+}
+
+.link-toast-error {
+  flex-shrink: 0;
+  overflow: hidden;
+  padding: 3px 6px;
+  border: 1px solid var(--ant-color-error-border, rgba(255, 77, 79, 0.28));
+  border-radius: 5px;
+  background: var(--ant-color-error-bg, rgba(255, 77, 79, 0.09));
+  color: var(--ant-color-error-text, #cf1322);
+  font-size: 10.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-toast-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 7px;
+  min-width: 0;
+  margin-top: auto;
+}
+
+.link-toast-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 29px;
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.link-toast-action:disabled {
+  cursor: default;
+  opacity: 0.68;
+}
+
+.link-toast-action-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-toast-primary {
+  flex: 1 1 auto;
+  border: 0;
+  background: var(--ant-color-primary, #2563eb);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.link-toast-primary:not(:disabled):hover {
+  background: var(--ant-color-primary-hover, #1d4ed8);
+}
+
+.link-toast-secondary {
+  flex: 0 1 auto;
+  max-width: 46%;
+  border: 1px solid var(--ant-color-border, rgba(128, 128, 128, 0.3));
+  background: transparent;
+  color: var(--ant-color-text, #333);
+}
+
+.link-toast-secondary:not(:disabled):hover {
+  background: var(--ant-color-fill-tertiary, rgba(128, 128, 128, 0.1));
+}
+
+.link-toast-action > svg {
+  flex: 0 0 auto;
+}
+
+.link-toast-spin {
+  animation: link-toast-spin 0.8s linear infinite;
+}
+
+.link-toast-progress {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 3px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.link-toast-progress > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 0 10px 10px 0;
+  background: var(--ant-color-primary, #2563eb);
+  transform-origin: left center;
+  will-change: transform;
+}
+
+.link-toast.is-paused .link-toast-progress > span {
+  opacity: 0.72;
+}
+
+html[color-scheme="dark"] .link-toast {
+  border-color: var(--ant-color-border-secondary, rgba(255, 255, 255, 0.12));
+  background: var(--ant-color-bg-elevated, var(--ant-color-bg-container, #1f1f1f));
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48);
+}
+
+html[color-scheme="dark"] .link-toast-error {
+  color: var(--ant-color-error-text, #ff7875);
+  background: var(--ant-color-error-bg, rgba(255, 77, 79, 0.14));
+}
+
+html[color-scheme="light"] .link-toast {
+  background: var(--ant-color-bg-elevated, var(--ant-color-bg-container, #fff));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+@keyframes link-toast-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

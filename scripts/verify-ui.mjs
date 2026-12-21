@@ -10,11 +10,13 @@ const results = [];
 const output = new URL("../.zcode/ui-regression/", import.meta.url);
 await mkdir(output, { recursive: true });
 
-async function openPage(label = "main", width = 420) {
+async function openPage(label = "main", width = 420, rememberScrollPosition = true) {
   const page = await browser.newPage({ viewport: { width, height: 560 } });
-  await page.addInitScript(({ label }) => {
+  await page.addInitScript(({ label, rememberScrollPosition }) => {
     const state = window.fixture = { calls: [], listeners: new Map(), callbacks: new Map(), next: 1, delay: {}, label,
-      smartActions: {}, smartExecError: null };
+      smartActions: {}, smartExecError: null, clipboardError: null,
+      remoteStatus: { uu: "missing", sunlogin: "missing", todesk: "missing" }, remoteError: {}, completeLaunch: {},
+      remoteHandoff: {}, remoteQueryError: {} };
     const now = Date.now();
     state.history = Array.from({ length: 160 }, (_, index) => ({
       id: 160 - index, entryType: "Text", text: `history-${160 - index} sample`,
@@ -27,11 +29,18 @@ async function openPage(label = "main", width = 420) {
     }));
     state.files = [{ fileId: "file-a", fileName: "before-last.bin", size: 120, deviceId: "self",
       deviceName: "Desktop", isFromSelf: true, createdAt: new Date(now - 1500).toISOString(), receivedAt: now }];
+    state.pickImages = ["C:/fixture/photo.png"];
+    state.tags = {};
+    state.deleted = new Map();
     state.settings = {
-      themeMode: "light", iconLibrary: "lucide", rememberScrollPosition: true, isPaired: true,
+      themeMode: "light", iconLibrary: "lucide", rememberScrollPosition, isPaired: true,
       serverUrl: "http://fixture", deviceId: "self", deviceName: "Desktop", customFilteredProcesses: [],
+      remoteClipboardIsolation: { uu: true, sunlogin: true, todesk: true },
       richTextEnabled: true, hotkeys: {}, maxHistory: 1000, storageDir: "", pasteKey: "CtrlV",
+      hotkeyScreenshot: "F1", retentionDays: 0,
     };
+    window.isTauri = true;
+    state.view = { filters: { source: "Legacy missing source" }, category: "all", search: "", selectedId: null, scroll: { top: 0, count: 50 } };
     window.__TAURI_INTERNALS__ = {
       metadata: { currentWindow: { label }, currentWebview: { label } },
       transformCallback(fn) { const id = state.next++; state.callbacks.set(id, fn); return id; },
@@ -46,16 +55,73 @@ async function openPage(label = "main", width = 420) {
           return id;
         }
         if (cmd === "plugin:event|unlisten") { state.listeners.delete(args.eventId); return; }
+        if (cmd === "main_ui_state") return { visible: true, pinned: false, view: state.view };
+        if (cmd === "main_ui_save") { state.view = args.view; return; }
         if (cmd === "settings_get") return state.settings;
-        if (cmd === "settings_set") { Object.assign(state.settings, args.patch); return; }
+        if (cmd === "settings_set") {
+          if (state.settingsError) throw state.settingsError;
+          Object.assign(state.settings, args.patch);
+          return;
+        }
+        if (cmd === "history_cleanup_count") return 17;
+        if (cmd === "privacy_status") return { monitorEnabled: true, captureEnabled: true, temporarilyPaused: false,
+          remainingPauseSeconds: 0, sensitiveClearEnabled: false, sensitiveClearDelaySeconds: 30,
+          sensitiveClearMinDelaySeconds: 5, sensitiveClearMaxDelaySeconds: 600 };
+        if (cmd === "remote_clipboard_status") {
+          if (state.remoteQueryError[args.client]) throw state.remoteQueryError[args.client];
+          return state.remoteStatus[args.client];
+        }
+        if (cmd === "launch_remote_client") {
+          const { client } = args;
+          const isolated = state.settings.remoteClipboardIsolation[client];
+          if (state.remoteError[client]) throw state.remoteError[client];
+          if (state.remoteStatus[client] !== "ready") return state.remoteStatus[client];
+          await new Promise((resolve) => { state.completeLaunch[client] = resolve; });
+          state.remoteStatus[client] = state.remoteHandoff[client] ?? (isolated ? "restricted" : "unrestricted");
+          return state.remoteStatus[client];
+        }
         if (cmd === "history_query") {
+          if (state.searchError && args.search) throw state.searchError;
           let rows = state.history.filter((row) => (!args.entryType || row.entryType === args.entryType)
             && (!args.search || row.text?.includes(args.search) || row.remark?.includes(args.search))
             && (!args.starredOnly || row.starred) && (!args.urlOnly || row.isLink));
+          const filters = args.filters ?? {};
+          rows = rows.filter((row) => (!filters.source || row.sourceAppName === filters.source)
+            && (!filters.device || row.deviceId === filters.device) && (!filters.excludeManual || !row.isManual)
+            && (!filters.tag || state.tags[row.id]?.includes(filters.tag)));
           rows = rows.slice(args.offset, args.offset + args.limit);
           if (state.delay[args.search]) await new Promise((resolve) => setTimeout(resolve, state.delay[args.search]));
-          return rows;
+          return structuredClone(rows).map((row) => {
+            if (args.summaries && row.text?.length > 512) {
+              row.text = row.text.slice(0, 512);
+              row.textTruncated = true;
+            }
+            return row;
+          });
         }
+        if (cmd === "history_detail") return structuredClone(state.history.find((row) => row.id === args.id));
+        if (cmd === "history_known_tags") return [...new Set(Object.values(state.tags).flat())];
+        if (cmd === "history_entry_tags") return state.tags[args.id] ?? [];
+        if (cmd === "history_set_tags") {
+          state.tags[args.id] = args.tags;
+          if (args.tags.length) state.history.find((row) => row.id === args.id).starred = true;
+          return;
+        }
+        if (cmd === "history_delete_batch") {
+          const token = 'undo-' + state.deleted.size;
+          state.deleted.set(token, state.history.filter((row) => args.ids.includes(row.id)));
+          state.history = state.history.filter((row) => !args.ids.includes(row.id));
+          return token;
+        }
+        if (cmd === "history_undo_delete") {
+          state.history.push(...state.deleted.get(args.token));
+          state.history.sort((a,b) => b.createdAt - a.createdAt);
+          state.deleted.delete(args.token);
+          return;
+        }
+        if (cmd === "history_ocr") return "OCR fixture result";
+        if (cmd === "history_update_text") { state.history.find((row) => row.id === args.id).text = args.text; return; }
+        if ((cmd === "copy_item" || cmd === "paste_item") && state.clipboardError) throw state.clipboardError;
         if (cmd === "history_delete") { state.history = state.history.filter((row) => row.id !== args.id); return; }
         if (cmd === "history_toggle_star") { state.history.find((row) => row.id === args.id).starred = args.starred; return; }
         if (cmd === "history_update_remark") {
@@ -72,8 +138,20 @@ async function openPage(label = "main", width = 420) {
         if (cmd === "app_info") return { version: "fixture", os: "Windows" };
         if (cmd === "update_check_state") return null;
         if (cmd === "smart_detect") return state.smartActions[args.text] ?? null;
+        if (cmd === "smart_exec" && state.delaySmartExec) {
+          await new Promise((resolve) => { state.finishSmartExec = resolve; });
+        }
         if (cmd === "smart_exec" && state.smartExecError) throw state.smartExecError;
-        if (cmd === "pick_images" || cmd === "pick_files") return [];
+        if (cmd === "pick_images") return [...state.pickImages];
+        if (cmd === "pick_files") return [];
+        if (cmd === "sync_send_file") {
+          const fileName = args.filePath.substring(args.filePath.lastIndexOf("/") + 1);
+          const file = { fileId: `file-${state.files.length + 1}`, fileName, size: 1234, deviceId: "self",
+            deviceName: "Desktop", isFromSelf: true, createdAt: new Date().toISOString(), receivedAt: Date.now() };
+          state.files.push(file);
+          state.emit("file-transferred", file);
+          return file;
+        }
         if (cmd === "sync_send_text") {
           state.messages.push({ id: 99, text: args.text, entryType: "Text", isFromSelf: true, createdAt: Date.now() });
         }
@@ -87,16 +165,475 @@ async function openPage(label = "main", width = 420) {
         if (listener.event === event) state.callbacks.get(listener.handler)?.({ event, id, payload });
       }
     };
-  }, { label });
+  }, { label, rememberScrollPosition });
   await page.goto(baseUrl);
   return page;
 }
 
 const count = (page, name) => page.evaluate((event) => [...fixture.listeners.values()].filter((item) => item.event === event).length, name);
-const chatTab = (page) => page.locator('.ant-segmented-item').nth(5);
+const chatTab = (page) => page.locator('.ant-segmented-item').nth(6);
 const allTab = (page) => page.locator('.ant-segmented-item').first();
 
+async function verifyQuickActions() {
+  const page = await openPage("main", 320);
+  await page.setViewportSize({ width: 320, height: 420 });
+  const first = page.locator('.entry-card[data-id="160"]');
+  const second = page.locator('.entry-card[data-id="159"]');
+  const buttons = (card) => card.locator('.entry-quick-action').evaluateAll((nodes) => nodes.map((n) => n.ariaLabel));
+  const action = (card, name) => card.getByRole("button", { name, exact: true });
+  const save = (dialog) => dialog.getByRole("button", { name: /^保\s*存$/ }).click();
+  await first.waitFor();
+  await page.evaluate(() => {
+    fixture.history[0].sourceAppName = "Microsoft Visual Studio Code";
+    fixture.history[1].text = "history-159 sample".repeat(40);
+    Object.assign(fixture.history[2], { entryType: "Image", oversized: true, text: null });
+    Object.assign(fixture.history[3], { entryType: "File", files: [{ name: "demo.txt", path: "demo.txt" }] });
+    fixture.emit("history-refresh", null);
+  });
+  await first.getByText("Microsoft Visual Studio Code").waitFor();
+  const height = (await first.boundingBox()).height;
+  assert.deepEqual(await buttons(first), []);
+  await first.hover();
+  assert.deepEqual(await buttons(first), ["复制", "编辑文本", "备注", "收藏", "粘贴到目标"]);
+  assert.equal((await first.boundingBox()).height, height);
+  assert.ok(await first.locator('.entry-header').evaluate((header) => {
+    const bar = header.querySelector('.entry-quick-actions').getBoundingClientRect();
+    const card = header.parentElement.getBoundingClientRect();
+    return bar.right < card.right && bar.bottom <= header.nextElementSibling.getBoundingClientRect().top;
+  }));
+  await first.locator('.entry-text').click();
+  await second.hover();
+  await action(second, "复制").dblclick();
+  await page.mouse.move(1, 1);
+  assert.deepEqual(await buttons(second), []);
+  await action(first, "复制").press("Enter");
+  await page.keyboard.press("ArrowDown");
+  await action(second, "收藏").click();
+  await action(second, "取消收藏").waitFor();
+  assert.deepEqual(await buttons(first), []);
+  await action(second, "粘贴到目标").click();
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter(({ cmd }) => ["paste_item", "copy_item"].includes(cmd))
+    .map(({ cmd, args }) => [cmd, args.id])), [["copy_item", 159], ["copy_item", 160], ["paste_item", 159]]);
+  results.push("Selected and hovered cards dispatch only their own actions, including keyboard and double-click");
+
+  await action(second, "编辑文本").click();
+  const edit = page.getByRole("dialog", { name: "编辑文本" });
+  assert.equal(await edit.getByRole("textbox").inputValue(), "history-159 sample".repeat(40));
+  await edit.getByRole("textbox").fill("edited text");
+  await save(edit);
+  await second.getByText("edited text").waitFor();
+  await action(second, "备注").click();
+  const remark = page.getByRole("dialog", { name: "备注" });
+  await remark.getByRole("textbox").fill("新备注");
+  await save(remark);
+  await page.mouse.move(1, 1);
+  await second.getByText("新备注").waitFor();
+  for (const id of [158, 157]) {
+    const card = page.locator('.entry-card[data-id="' + id + '"]');
+    await card.hover();
+    assert.deepEqual(await buttons(card), ["复制", "收藏", "粘贴到目标"]);
+  }
+  results.push("Quick editing, remarks and item-specific controls in a 320 px window");
+
+  const settings = await openPage("settings", 700);
+  await settings.getByText("剪贴板", { exact: true }).click();
+  const customize = settings.getByRole("button", { name: "自定义", exact: true });
+  await customize.click();
+  const dialog = settings.getByRole("dialog", { name: "自定义快捷按钮" });
+  await action(dialog, "下移复制").click();
+  await dialog.getByRole("switch", { name: "备注" }).click();
+  await save(dialog);
+  await dialog.waitFor({ state: "hidden" });
+  const saved = await settings.evaluate(() => fixture.settings.entryQuickActions);
+  assert.deepEqual(saved, ["edit", "copy", "star", "paste"]);
+  await page.evaluate((actions) => {
+    fixture.settings.entryQuickActions = actions;
+    fixture.emit("settings-changed", null);
+  }, saved);
+  await page.mouse.move(1, 1);
+  await action(second, "备注").waitFor({ state: "detached" });
+  assert.deepEqual(await buttons(second), ["编辑文本", "复制", "取消收藏", "粘贴到目标"]);
+  await customize.click();
+  await dialog.getByRole("switch").first().waitFor();
+  for (const toggle of await dialog.getByRole("switch").all()) {
+    if (await toggle.isChecked()) await toggle.click();
+  }
+  await save(dialog);
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(await settings.evaluate(() => fixture.settings.entryQuickActions), []);
+  await page.evaluate(() => {
+    fixture.settings.entryQuickActions = [];
+    fixture.emit("main-visibility", false);
+  });
+  await second.waitFor({ state: "detached" });
+  await page.evaluate(() => fixture.emit("main-visibility", true));
+  await second.hover();
+  assert.deepEqual(await buttons(second), []);
+  await customize.click();
+  await action(dialog, "恢复默认").click();
+  await save(dialog);
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(await settings.evaluate(() => fixture.settings.entryQuickActions), ["copy", "edit", "remark", "star", "paste"]);
+  await settings.close();
+  await page.close();
+  results.push("Settings reorder, hide, reload and restore entry actions");
+}
+
+async function verifyHistoryTools() {
+  const page = await openPage("main", 320);
+  const card = (id) => page.locator('.entry-card[data-id="' + id + '"]');
+  await card(160).waitFor();
+  await page.evaluate(() => {
+    fixture.history[0].isManual = true;
+    fixture.history[2].entryType = "Image";
+    fixture.history[2].imagePath = "fixture.png";
+    fixture.emit("history-refresh", null);
+  });
+  await page.getByRole("button", { name: "批量", exact: true }).click();
+  const bar = page.getByRole("group", { name: "批量操作" });
+  assert.equal(await bar.getByRole("button").count(), 0);
+  const emptyBar = await bar.boundingBox();
+  assert.ok(emptyBar && emptyBar.x >= -0.5 && emptyBar.x + emptyBar.width <= 320.5,
+    `320px batch bar exceeds viewport: ${JSON.stringify(emptyBar)}`);
+  await bar.getByRole("checkbox", { name: "选择已加载" }).check();
+  await bar.getByRole("checkbox", { name: "取消全选" }).uncheck();
+  await page.getByRole("checkbox", { name: "选择条目 159" }).check();
+  await page.getByRole("checkbox", { name: "选择条目 160" }).check();
+  const selectedBar = await bar.boundingBox();
+  assert.ok(selectedBar && selectedBar.x >= -0.5 && selectedBar.x + selectedBar.width <= 320.5,
+    `320px selected batch bar exceeds viewport: ${JSON.stringify(selectedBar)}`);
+  assert.equal(emptyBar.height, selectedBar.height);
+  assert.ok(selectedBar.height <= 30);
+  const actions = await bar.getByRole("button").evaluateAll(buttons => buttons.map(button => {
+    const { left, top, right, bottom } = button.getBoundingClientRect();
+    return { left, top, right, bottom };
+  }));
+  assert.equal(actions.length, 3);
+  assert.ok(actions.every(action => action.top === actions[0].top
+    && action.left >= selectedBar.x - 0.5
+    && action.right <= selectedBar.x + selectedBar.width + 0.5
+    && action.bottom <= selectedBar.y + selectedBar.height + 0.5),
+  `320px batch actions should stay on one row inside the bar: ${JSON.stringify(actions)}`);
+  assert.ok(actions.every((action, index) => index === 0 || action.left >= actions[index - 1].right - 0.5),
+    "320px batch actions should not overlap");
+  await page.getByRole("button", { name: "比较", exact: true }).click();
+  const comparison = page.getByRole("dialog", { name: "文本比较" });
+  await comparison.getByRole("radio", { name: "原文 1" }).press("Space");
+  assert.equal(await comparison.getByRole("textbox").inputValue(), "history-159 sample");
+  await page.keyboard.press("Escape");
+  await comparison.waitFor({ state: "hidden" });
+  await page.getByRole("button", { name: "合并复制" }).click();
+  assert.match(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "smart_exec").at(-1).args.action.arg), /^history-159 sample\s+history-160 sample$/);
+  await page.getByRole("button", { name: "批量删除" }).click();
+  await card(159).waitFor({ state: "detached" });
+  await card(160).waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await card(160).waitFor();
+  await card(159).waitFor();
+  await page.getByRole("button", { name: "批量", exact: true, pressed: true }).click();
+  await bar.waitFor({ state: "hidden" });
+  await card(159).click();
+  await page.keyboard.press("Control+Shift+V");
+  await page.keyboard.press("Alt+1");
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "paste_item").map(({args}) => [args.id, !!args.plainText])), [[159,true],[160,false]]);
+  await card(158).click({ button: "right" });
+  await page.getByRole("menuitem", { name: /识别图片文字/ }).click();
+  const ocr = page.getByRole("dialog", { name: "OCR 识别结果" });
+  await ocr.getByText("OCR fixture result").waitFor();
+  await ocr.getByRole("button", { name: /^关\s*闭$/ }).click();
+  await ocr.waitFor({ state: "hidden" });
+  await page.evaluate(() => { fixture.searchError = "模拟读取失败"; });
+  await page.keyboard.press("Control+f");
+  const search = page.getByRole("textbox", { name: "搜索剪贴板历史" });
+  await search.fill("history-159");
+  await page.getByText("搜索失败", { exact: true }).waitFor();
+  assert.equal(await page.locator('.entry-card[data-id]').count(), 0);
+  await page.evaluate(() => { fixture.searchError = null; });
+  await page.getByRole("button", { name: "重试" }).click();
+  await card(159).waitFor();
+  assert.equal(await page.locator('.entry-card[data-id]').count(), 1);
+  await page.close();
+  results.push("Failed searches, batch comparison and merge order, delete/undo, plain-text and numbered paste, and image OCR entry point");
+}
+
+async function verifyToastReplacement() {
+  const page = await openPage("toast", 360);
+  await page.waitForFunction(() => [...fixture.listeners.values()].some((listener) => listener.event === "smart-action"));
+  const announce = (revision) => page.evaluate((revision) => {
+    fixture.emit("smart-action", { kind: "url", toastRevision: revision, title: "链接 " + revision,
+      subtitle: "https://example.test/", primary: { kind: "open_url", arg: "https://example.test/" } });
+  }, revision);
+  await announce(1);
+  await page.getByText("链接 1", { exact: true }).hover();
+  await page.evaluate(() => { fixture.delaySmartExec = true; });
+  await page.getByRole("button", { name: "打开链接" }).click();
+  await page.waitForFunction(() => !!fixture.finishSmartExec);
+  await announce(2);
+  await page.evaluate(() => {
+    fixture.finishSmartExec();
+    fixture.delaySmartExec = false;
+    window.dispatchEvent(new CustomEvent("nexclip-toast-durations-changed", { detail: { url: 1 } }));
+  });
+  await page.waitForTimeout(1250);
+  assert.ok(await page.getByText("链接 2", { exact: true }).isVisible());
+  assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "hide_toast").length), 0);
+  await page.locator('.link-toast').dispatchEvent('mouseout', { relatedTarget: null });
+  await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "hide_toast" && call.args.revision === 2));
+  await page.close();
+  results.push("A hovered replacement toast pauses, survives the old action finishing, and closes with its own revision after the configured duration");
+}
+
+async function verifySettingsEdits() {
+  const page = await openPage("settings", 760);
+  await page.getByRole("menuitem", { name: "剪贴板", exact: true }).click();
+  const writes = () => page.evaluate(() => fixture.calls.filter((call) => call.cmd === "settings_set").map((call) => call.args.patch));
+  for (const [label, field, value] of [["历史条数上限", "maxHistory", "100"], ["历史保留天数", "retentionDays", "30"]]) {
+    const row = page.locator('.settings-row').filter({ has: page.getByText(label, { exact: true }) });
+    const input = row.getByRole("spinbutton");
+    const before = await writes();
+    await input.fill("");
+    await input.pressSequentially(value);
+    await input.press("Tab");
+    assert.deepEqual(await writes(), before);
+    await row.getByRole("button", { name: /^应\s*用$/ }).click();
+    const dialog = page.getByRole("dialog", { name: "确认缩减历史保留范围" });
+    await dialog.getByRole("button", { name: "清理 17 条" }).waitFor();
+    assert.deepEqual(await writes(), before);
+    await dialog.getByRole("button", { name: /^取\s*消$/ }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await writes(), before);
+    await row.getByRole("button", { name: /^应\s*用$/ }).click();
+    await dialog.getByRole("button", { name: "清理 17 条" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(await writes(), [...before, { [field]: Number(value) }]);
+  }
+  await page.getByRole("menuitem", { name: "截图", exact: true }).click();
+  const row = page.locator('.settings-row').filter({ has: page.getByText("截图(选区)", { exact: true }) });
+  const recorder = row.getByRole("textbox");
+  await recorder.click();
+  await recorder.press("F7");
+  assert.equal(await recorder.inputValue(), "F7");
+  await page.evaluate(() => { fixture.settingsError = "快捷键已被占用"; });
+  await recorder.click();
+  await recorder.press("F8");
+  await page.getByText("快捷键已被占用", { exact: true }).waitFor();
+  assert.equal(await recorder.inputValue(), "F7");
+  await page.evaluate(() => { fixture.settingsError = null; });
+  await row.getByRole("button", { name: "恢复默认快捷键 F1" }).click();
+  assert.equal(await recorder.inputValue(), "F1");
+  await page.close();
+  results.push("Capacity and retention wait for Apply and cleanup confirmation, while recording, rejection and reset update shortcuts immediately");
+}
+
+async function verifyRemoteClipboard() {
+  const page = await openPage("settings", 700);
+  await page.getByText("剪贴板", { exact: true }).click();
+  const clientRow = (name) => page.locator(".settings-row").filter({ has: page.getByText(name, { exact: true }) });
+  const launch = (name) => page.getByRole("button", { name: "受限启动 " + name, exact: true });
+  const uu = clientRow("UU 远程");
+  const sun = clientRow("向日葵");
+  const desk = clientRow("ToDesk");
+  const toggle = (name) => page.getByRole("switch", { name: "禁用 " + name + " 的本机剪贴板", exact: true });
+  const refresh = (name) => page.getByRole("button", { name: "刷新 " + name + " 客户端状态", exact: true });
+  const launches = () => page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "launch_remote_client")
+    .map(({ args }) => args));
+  for (const row of [uu, sun, desk]) await row.getByText(/未找到主控端/).waitFor();
+  for (const name of ["UU 远程", "向日葵", "ToDesk"]) assert.ok(await refresh(name).isEnabled());
+  await page.evaluate(() => { fixture.remoteStatus.uu = "running"; window.dispatchEvent(new Event("focus")); });
+  await uu.getByText(/暂时读不到/).waitFor();
+  assert.equal(await launch("UU 远程").count(), 0);
+  assert.deepEqual(await launches(), []);
+  await page.evaluate(() => {
+    fixture.remoteStatus = { uu: "ready", sunlogin: "ready", todesk: "ready" };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await launch("UU 远程").waitFor();
+  await page.evaluate(() => { fixture.remoteStatus.uu = "running"; });
+  await launch("UU 远程").click();
+  await uu.getByText(/暂时读不到/).waitFor();
+  await toggle("ToDesk").click();
+  assert.equal(await toggle("ToDesk").isChecked(), false);
+  assert.equal(await toggle("UU 远程").isChecked(), true);
+  assert.equal(await toggle("向日葵").isChecked(), true);
+  assert.deepEqual(await launches(), [{ client: "uu" }]);
+  await page.getByText("通用", { exact: true }).click();
+  await page.getByText("剪贴板", { exact: true }).click();
+  await desk.getByText(/保留剪贴板权限/).waitFor();
+  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-switches.png" });
+  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: true, todesk: false });
+  results.push("Remote switches: change just one saved launch preference without starting a process");
+  results.push("Remote clients: missing installations, focus refresh and a UU instance starting just before launch");
+
+  await page.evaluate(() => { fixture.remoteError.sunlogin = "剪贴板权限自检失败，已取消启动"; });
+  await launch("向日葵").click();
+  await sun.getByText(/自检失败/).waitFor();
+  await page.evaluate(() => { fixture.remoteError.sunlogin = null; });
+  await launch("向日葵").click();
+  await sun.getByText(/正在验证剪贴板权限/).waitFor();
+  assert.ok(await launch("向日葵").isDisabled());
+  assert.ok(await refresh("向日葵").isDisabled());
+  assert.ok(await toggle("向日葵").isDisabled());
+  await desk.getByRole("button", { name: "普通启动 ToDesk" }).click();
+  await desk.getByText(/正在启动主控端/).waitFor();
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); fixture.completeLaunch.todesk(); });
+  await desk.getByText(/主控端有本机剪贴板访问权限/).waitFor();
+  assert.equal(await desk.getByText(/隔离未生效/).count(), 0);
+  assert.ok(await launch("向日葵").isDisabled());
+  await page.evaluate(() => fixture.completeLaunch.sunlogin());
+  await sun.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
+  await toggle("向日葵").click();
+  await sun.getByText(/本次仍受限/).waitFor();
+  await toggle("ToDesk").click();
+  await desk.getByText(/隔离未生效/).waitFor();
+  await uu.getByText(/暂时读不到/).waitFor();
+  assert.deepEqual(await launches(), ["uu", "sunlogin", "sunlogin", "todesk"].map((client) => ({ client })));
+  results.push("Sunlogin and ToDesk: failed self-test, retry, concurrent launches and independent status");
+
+  await page.evaluate(() => {
+    fixture.remoteStatus.todesk = "ready";
+    fixture.remoteStatus.uu = "ready";
+    fixture.emit("remote-clipboard-changed", "todesk");
+  });
+  await launch("ToDesk").waitFor();
+  assert.equal(await launch("UU 远程").count(), 0);
+  await page.evaluate(() => fixture.emit("remote-clipboard-changed", "uu"));
+  await page.evaluate(() => { fixture.remoteHandoff.uu = "unrestricted"; });
+  await launch("UU 远程").click();
+  await page.evaluate(() => fixture.completeLaunch.uu());
+  await uu.getByText(/隔离未生效：主控端仍有本机剪贴板访问权限/).waitFor();
+  assert.equal(await launch("UU 远程").count(), 0);
+  assert.equal(await uu.getByText(/已确认/).count(), 0);
+  const beforeRefresh = await launches();
+  await page.mouse.move(0, 0);
+  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-permissions.png" });
+  await page.evaluate(() => { fixture.remoteStatus.uu = "running"; });
+  await refresh("UU 远程").click();
+  await uu.getByText(/暂时读不到/).waitFor();
+  assert.equal(await uu.getByText(/隔离未生效/).count(), 0);
+  results.push("UU handoff reports an actual permission grant even when isolation is enabled; unknown readings clear stale results");
+  await page.evaluate(() => {
+    fixture.remoteQueryError.uu = "检查主控端运行状态失败";
+    fixture.remoteStatus.todesk = "running";
+  });
+  await refresh("UU 远程").click();
+  await uu.getByText(/检查主控端运行状态失败/).waitFor();
+  await page.evaluate(() => { fixture.remoteQueryError.uu = null; fixture.remoteStatus.uu = "restricted"; });
+  await refresh("UU 远程").click();
+  await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
+  assert.equal(await uu.getByText(/检查主控端运行状态失败/).count(), 0);
+  assert.ok(await launch("ToDesk").isVisible());
+  await page.mouse.move(0, 0);
+  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-refresh.png" });
+  await page.evaluate(() => { fixture.remoteStatus.uu = "ready"; delete fixture.remoteHandoff.uu; });
+  await refresh("UU 远程").click();
+  await launch("UU 远程").waitFor();
+  assert.deepEqual(await launches(), beforeRefresh);
+  results.push("UU manual refresh rechecks permissions and clears stale errors without relaunching or refreshing other rows");
+  await launch("UU 远程").click();
+  await page.evaluate(() => fixture.completeLaunch.uu());
+  await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
+  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: false, todesk: true });
+  assert.equal(await page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "settings_set").length), 3);
+  await page.close();
+  results.push("Remote tray events preserve the next-launch switches and update only their own client");
+}
+
+async function verifyHistoryWithoutFilters() {
+  const page = await openPage("main", 320);
+  await page.locator('.entry-card[data-id="160"]').waitFor();
+  for (const width of [320, 460]) {
+    await page.setViewportSize({ width, height: 560 });
+    assert.equal(await page.getByRole("button", { name: "筛选", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("group", { name: "历史筛选条件" }).count(), 0);
+    assert.ok(await page.getByRole("button", { name: "批量", exact: true }).isVisible());
+  }
+  assert.ok(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "history_query").every(c => !("filters" in c.args))));
+  await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "main_ui_save" && !("filters" in c.args.view)));
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "history_filter_options").length), 0);
+
+  const search = page.getByRole("textbox", { name: "搜索剪贴板历史" });
+  await search.fill("history-159");
+  await page.locator('.entry-card[data-id="159"]').waitFor();
+  await page.waitForFunction(() => fixture.calls.filter(c => c.cmd === "history_query").at(-1)?.args.search === "history-159");
+  assert.ok(await page.evaluate(() => !("filters" in fixture.calls.filter(c => c.cmd === "history_query").at(-1).args)));
+  await search.fill("");
+  await page.locator('.entry-card[data-id="160"]').waitFor();
+
+  await page.locator('.ant-segmented-item').nth(1).click();
+  await page.waitForFunction(() => fixture.calls.filter(c => c.cmd === "history_query").at(-1)?.args.entryType === "Text");
+  assert.ok(await page.evaluate(() => !("filters" in fixture.calls.filter(c => c.cmd === "history_query").at(-1).args)));
+  const batch = page.getByRole("button", { name: "批量", exact: true });
+  await batch.click();
+  assert.equal(await batch.getAttribute("aria-pressed"), "true");
+  await page.getByRole("group", { name: "批量操作" }).waitFor();
+  await batch.click();
+  await page.getByRole("group", { name: "批量操作" }).waitFor({ state: "hidden" });
+  await page.close();
+  results.push("Legacy filters are ignored on restore and removed on save; search, categories and batch remain available");
+}
+
+async function verifyCategoryTabPositions() {
+  const page = await openPage("main", 420);
+  await page.locator(".cat-seg .ant-segmented-item").first().waitFor();
+  const positions = async () => page.locator(".cat-seg .ant-segmented-item").evaluateAll(items =>
+    items.map(item => {
+      const rect = item.getBoundingClientRect();
+      return { x: rect.x, width: rect.width };
+    }));
+  const beforeBar = await page.locator(".history-category-bar").boundingBox();
+  const beforeSegment = await page.locator(".cat-seg").boundingBox();
+  const before = await positions();
+  await chatTab(page).click();
+  await page.waitForFunction(() => document.querySelectorAll(".chat-scroll").length > 0);
+  const during = await positions();
+  const duringBar = await page.locator(".history-category-bar").boundingBox();
+  const duringSegment = await page.locator(".cat-seg").boundingBox();
+  assert.equal(duringBar.height, beforeBar.height);
+  assert.equal(duringSegment.y, beforeSegment.y);
+  assert.equal(during.length, before.length);
+  for (let index = 0; index < before.length; index++) {
+    assert.ok(Math.abs(during[index].x - before[index].x) <= 1,
+      `category ${index} shifted horizontally by ${during[index].x - before[index].x}px`);
+    assert.ok(Math.abs(during[index].width - before[index].width) <= 1,
+      `category ${index} changed width`);
+  }
+  await page.close();
+  results.push("Category tab positions stay fixed when switching to transfer");
+}
+
+async function verifyHistoryRefreshKeepsScroll() {
+  const page = await openPage("main", 420, false);
+  const list = page.locator(".scroll-area").first();
+  await page.locator('.entry-card[data-id="160"]').waitFor();
+  await page.waitForTimeout(350);
+  await page.mouse.move(200, 300);
+  await page.mouse.wheel(0, 540);
+  await page.waitForTimeout(100);
+  const anchor = await list.locator(".entry-card").first().evaluate(element => ({
+    id: element.dataset.id,
+    top: element.getBoundingClientRect().top,
+  }));
+  assert.ok(Number(anchor.id) < 160, "fixture should have scrolled down the history list");
+  const beforeQueries = await page.evaluate(() => fixture.calls.filter(c => c.cmd === "history_query").length);
+  await page.evaluate(() => fixture.emit("clipboard-changed", null));
+  await page.waitForFunction(before => fixture.calls.filter(c => c.cmd === "history_query").length > before, beforeQueries);
+  await page.waitForTimeout(80);
+  const after = await list.locator('.entry-card[data-id="' + anchor.id + '"]')
+    .evaluate(element => element.getBoundingClientRect().top);
+  assert.ok(Math.abs(after - anchor.top) <= 3, "history refresh moved the visible row");
+  await page.close();
+  results.push("Clipboard updates preserve the visible history position even when reopen-scroll is disabled");
+}
+
 try {
+  await verifyToastReplacement();
+  await verifyHistoryTools();
+  await verifyHistoryWithoutFilters();
+  await verifyCategoryTabPositions();
+  await verifyHistoryRefreshKeepsScroll();
+  await verifySettingsEdits();
+  await verifyQuickActions();
+  await verifyRemoteClipboard();
   const page = await openPage();
   await page.locator('.entry-card').first().waitFor();
   await page.waitForTimeout(150);
@@ -104,24 +641,38 @@ try {
   results.push("StrictMode history subscription cleanup");
 
   const scroll = page.locator('.scroll-area').first();
+  const firstPageHeight = await scroll.evaluate((el) => el.scrollHeight);
   await scroll.evaluate((el) => { el.scrollTop = el.scrollHeight; });
-  await page.waitForFunction(() => document.querySelectorAll('.entry-card').length >= 100);
+  await page.waitForFunction((initial) => document.querySelector('.scroll-area').scrollHeight > initial * 1.5, firstPageHeight);
+  assert.ok(await page.locator('.entry-card').count() < 50, "Only the visible history range and overscan should mount");
   await scroll.evaluate((el) => { el.scrollTop = 4200; });
   await page.waitForTimeout(150);
   const top = await scroll.evaluate((el) => el.scrollTop);
   await chatTab(page).click();
   await page.locator('.chat-scroll').waitFor();
   await page.waitForTimeout(750);
+  await page.getByRole("button", { name: "清空记录" }).hover();
+  const clearTooltip = page.locator('.ant-tooltip').filter({ hasText: "清空记录" }).last();
+  await clearTooltip.waitFor();
+  const tooltipBounds = await clearTooltip.boundingBox();
+  const viewportWidth = await page.evaluate(() => window.innerWidth);
+  assert.ok(tooltipBounds && tooltipBounds.x >= 0 && tooltipBounds.x + tooltipBounds.width <= viewportWidth,
+    `clear-history tooltip exceeds the viewport: ${JSON.stringify(tooltipBounds)}`);
+  await page.mouse.move(0, 0);
   const ids = await page.locator('[data-chat-id]').evaluateAll((nodes) => nodes.map((node) => node.dataset.chatId));
   assert.deepEqual(ids.slice(-3), ["t-29", "f-file-a", "t-30"]);
   const ownFile = page.locator('[data-chat-id="f-file-a"]');
   assert.equal(await ownFile.locator('div').nth(0).evaluate((el) => el.style.alignItems), "flex-end");
   assert.match(await ownFile.innerText(), /\d{2}:\d{2}:\d{2}/);
+  assert.equal(await ownFile.locator('svg.lucide-file').count(), 1, "unknown extension uses fallback icon");
   results.push("Mixed timeline, self file alignment and timestamps");
 
   const chatScroll = page.locator('.chat-scroll');
   assert.ok(await chatScroll.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 3));
-  await chatScroll.evaluate((el) => { el.scrollTop = 0; });
+  await chatScroll.evaluate((el) => new Promise((resolve) => {
+    el.addEventListener("scroll", () => resolve(), { once: true });
+    el.scrollTop = 0;
+  }));
   await page.evaluate(() => {
     fixture.messages.push({ id: 31, text: "incoming", entryType: "Text", createdAt: Date.now(), isFromSelf: false });
     fixture.emit("clipboard-changed", null);
@@ -131,14 +682,15 @@ try {
   assert.equal(await chatScroll.evaluate((el) => el.scrollTop), 0);
   results.push("Initial bottom position and incoming messages preserve history position");
 
-  await page.locator('.chat-composer input').fill("typed message");
-  await page.locator('.chat-composer input').press("Enter");
+  await page.getByRole("button", { name: "Phone · 在线" }).click();
+  await page.locator('.chat-composer textarea').fill("typed message");
+  await page.locator('.chat-composer textarea').press("Enter");
   await page.locator('[data-chat-id="t-99"]').waitFor();
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "paste_item").length), 0);
   results.push("Chat Enter sends without pasting history");
 
   await allTab(page).click();
-  await page.waitForFunction(() => document.querySelectorAll('.entry-card').length >= 100);
+  await page.waitForFunction((initial) => document.querySelector('.scroll-area')?.scrollHeight > initial * 1.5, firstPageHeight);
   await page.waitForTimeout(150);
   const restoredTop = await scroll.evaluate((el) => el.scrollTop);
   assert.ok(Math.abs(restoredTop - top) < 3, `category scroll restoration: expected ${top}, received ${restoredTop}`);
@@ -160,10 +712,20 @@ try {
   await ownFile.waitFor();
   results.push("Rapid chat remount keeps one drag listener and one upload, files persist");
 
+  await page.getByRole("button", { name: "添加图片" }).click();
+  await page.locator('[data-chat-id="f-file-3"] svg.lucide-file-image').waitFor();
+  assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "sync_send_file").length), 2);
+  results.push("Picked images upload as files and render the image type icon");
+
+  await page.evaluate(() => fixture.emit("tauri://drag-drop", { paths: ["C:/fixture/diagram.svg"], position: { x: 0, y: 0 } }));
+  await page.locator('[data-chat-id="f-file-4"] svg.lucide-file-svg').waitFor();
+  assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "sync_send_file").length), 3);
+  results.push("Dropped files render their matching type icons");
+
   await page.screenshot({ path: new URL("chat-desktop.png", output).pathname.replace(/^\/(\w:)/, "$1") });
   await page.setViewportSize({ width: 320, height: 420 });
   await page.waitForTimeout(150);
-  assert.ok(await page.locator('.chat-composer input').evaluate((el) => el.getBoundingClientRect().width > 25));
+  assert.ok(await page.locator('.chat-composer textarea').evaluate((el) => el.getBoundingClientRect().width > 25));
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: new URL("chat-narrow.png", output).pathname.replace(/^\/(\w:)/, "$1") });
   results.push("Desktop and narrow composer layout");
@@ -256,7 +818,7 @@ try {
     fixture.settings.themeMode = "light";
     fixture.emit("settings-changed", null);
   });
-  await history.locator('.ant-segmented-item').nth(6).click();
+  await history.locator('.ant-segmented-item').nth(5).click();
   await history.mouse.move(2, 2);
   await remark.waitFor();
   assert.equal(await history.locator('.entry-card[data-id]').count(), 1);
@@ -311,46 +873,28 @@ try {
 
   const github = await openPage("main", 320);
   await github.locator('.entry-card').first().waitFor();
-  await github.evaluate(() => {
-    const url = "https://github.com/anywhere-labs/Agents-Anywhere";
+  const repositoryUrl = "https://github.com/anywhere-labs/Agents-Anywhere";
+  await github.evaluate((url) => {
     Object.assign(fixture.history[0], { text: url, isLink: true });
-    fixture.smartActions[url] = {
-      kind: "github", title: "GitHub 仓库 · anywhere-labs/Agents-Anywhere", subtitle: url,
-      primary: { kind: "open_url", arg: url },
-      secondary: { kind: "copy_text", arg: `git clone ${url}.git` },
-    };
+    fixture.smartActions[url] = { kind: "url", title: "访问 github.com", subtitle: url,
+      primary: { kind: "open_url", arg: url }, secondary: null };
     fixture.emit("history-refresh", null);
-  });
-  const githubCard = github.locator('.entry-card[data-id="160"]');
-  await githubCard.getByText("https://github.com/anywhere-labs/Agents-Anywhere", { exact: true }).waitFor();
-  await githubCard.click({ button: "right" });
-  const cloneCommand = github.getByRole("menuitem", { name: "复制克隆命令", exact: true });
-  await cloneCommand.waitFor();
-  const openRepository = github.getByRole("menuitem", { name: "打开仓库", exact: true });
+  }, repositoryUrl);
+  await github.getByText(repositoryUrl, { exact: true }).first().click({ button: "right" });
+  const openRepository = github.getByRole("menuitem", { name: "在浏览器中打开", exact: true });
   await openRepository.waitFor();
-  await github.waitForTimeout(250);
-  for (const command of [openRepository, cloneCommand]) {
-    assert.equal(await command.locator('.ant-dropdown-menu-title-content').evaluate((element) =>
-      element.getBoundingClientRect().height <= parseFloat(getComputedStyle(element).lineHeight) + 1), true);
-  }
-  assert.equal(await cloneCommand.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
-  await github.screenshot({ path: new URL("github-menu-narrow.png", output).pathname.replace(/^\/(\w:)/, "$1") });
-  await cloneCommand.click();
-  await cloneCommand.waitFor({ state: "hidden" });
-  await githubCard.click({ button: "right" });
-  await github.getByRole("menuitem", { name: "打开仓库", exact: true }).click();
+  assert.equal(await github.getByRole("menuitem", { name: "复制克隆命令" }).count(), 0);
+  await openRepository.click();
   assert.deepEqual(await github.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "smart_exec")
-    .map(({ args }) => args.action)), [
-    { kind: "copy_text", arg: "git clone https://github.com/anywhere-labs/Agents-Anywhere.git" },
-    { kind: "open_url", arg: "https://github.com/anywhere-labs/Agents-Anywhere" },
-  ]);
+    .map(({ args }) => args.action)), [{ kind: "open_url", arg: repositoryUrl }]);
   await github.close();
-  results.push("GitHub menu uses concise action labels and dispatches the full repository URL and clone command");
+  results.push("Repository addresses use the regular web link action");
 
   const previews = await openPage();
   await previews.locator('.entry-card').first().waitFor();
   await previews.evaluate(() => {
     fixture.history[0].text = "Long clipboard content ".repeat(30);
+    fixture.history[5].text = "Lower row preview ".repeat(20);
     fixture.history[1].text = "first line\nsecond line";
     fixture.history[2].text = "Resizing content ".repeat(7);
     fixture.emit("history-refresh", null);
@@ -360,11 +904,25 @@ try {
   await previews.waitForTimeout(600);
   assert.equal(await previews.getByRole("tooltip").count(), 0);
   const longPreview = previews.locator('.entry-card[data-id="160"] .entry-text-value');
-  await longPreview.hover();
+  await longPreview.click();
   await previews.getByRole("tooltip").getByText("Long clipboard content ".repeat(30), { exact: true }).waitFor();
   await previews.mouse.move(2, 2);
   await previews.getByRole("tooltip").waitFor({ state: "hidden" });
-  await previews.locator('.entry-card[data-id="159"] .entry-text-value').hover();
+  const lowerCard = previews.locator('.entry-card[data-id="155"]');
+  await lowerCard.locator('.entry-text-value').hover();
+  await previews.getByRole("tooltip").getByText("Lower row preview ".repeat(20), { exact: true }).waitFor();
+  await previews.waitForTimeout(250);
+  assert.ok(await lowerCard.locator('.entry-quick-action').evaluateAll((buttons) => {
+    return buttons.length === 5 && buttons.every((button) => {
+      const { x, y, width, height } = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    });
+  }), "The upward preview should leave every quick action clickable");
+  await previews.mouse.move(2, 2);
+  await previews.getByRole("tooltip").waitFor({ state: "hidden" });
+  const multilinePreview = previews.locator('.entry-card[data-id="159"] .entry-text-value');
+  assert.equal(await multilinePreview.textContent(), "first line…");
+  await multilinePreview.hover();
   await previews.getByRole("tooltip").getByText("first line\nsecond line", { exact: true }).waitFor();
   await previews.mouse.move(2, 2);
   await previews.getByRole("tooltip").waitFor({ state: "hidden" });
@@ -393,6 +951,15 @@ try {
   assert.equal(await sources.locator('.entry-card[data-id]').first().getAttribute('data-id'), "160");
   assert.deepEqual(await sources.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "copy_item").map(({ args }) => args.id)), [159]);
   results.push("Internal copy and double-click paste leave the current history order unchanged");
+
+  await sources.evaluate(() => { fixture.clipboardError = "系统剪贴板正被「UU 远程」占用"; });
+  await sourceCard.click({ button: "right" });
+  await sources.getByRole("menuitem", { name: "复制", exact: true }).click();
+  await sources.getByText("复制失败，系统剪贴板正被「UU 远程」占用", { exact: true }).waitFor();
+  await sourceCard.locator('.entry-text-value').dblclick();
+  await sources.getByText("粘贴失败，系统剪贴板正被「UU 远程」占用", { exact: true }).waitFor();
+  await sources.evaluate(() => { fixture.clipboardError = null; });
+  results.push("The clipboard popup identifies the program blocking a copy or paste");
 
   await sources.route("**/missing-source-icon.png", (route) => route.abort());
   await sources.evaluate(() => {

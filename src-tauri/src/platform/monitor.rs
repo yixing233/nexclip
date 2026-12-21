@@ -4,40 +4,36 @@
 //! - WM_CLIPBOARDUPDATE 触发 → 记录序列号 → 150ms 后序列号未变才捕获(去抖);
 //! - 2s 轮询兜底(GetClipboardSequenceNumber 短路,零开销检查);
 //! - 防回环:跳过历史条目回写的序列号;
-//! - 熔断:OpenClipboard 连续失败(剪贴板被独占)时退避;
+//! - 遇到独占时由看门狗探测，释放后重新检查最新序列号;
 //! - 过滤:远程控制应用 + 用户自定义进程名。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
+use super::ClipboardGuard;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW,
+    AddClipboardFormatListener, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    GetOpenClipboardWindow, IsClipboardFormatAvailable, RegisterClipboardFormatW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowThreadProcessId, GetMessageW,
-    RegisterClassW, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
-    WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, GetMessageW, GetWindowThreadProcessId, RegisterClassW, MSG,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
-
 
 /// 150ms 去抖(与旧版一致:等序列号稳定再捕获)。
 const DEBOUNCE_MS: u64 = 150;
 /// 轮询兜底间隔(序列号短路,零开销检查)。
 const POLL_MS: u64 = 2000;
-/// OpenClipboard 连续失败上限,超过后进入熔断退避。
-const OPEN_FAIL_CIRCUIT: usize = 6;
+/// 进入暂停状态后只做低频健康检查，不重复重放失败的访问请求。
+const RECOVERY_POLL_MS: u64 = 2_000;
 
 /// 在途捕获数上限:GetClipboardData 是跨进程调用,剪贴板 owner(如远控软件)
 /// 延迟渲染挂起时会永久阻塞执行线程。卡死的线程无法安全强杀(会带着已打开的
@@ -49,11 +45,44 @@ const HELD_BLOCK_THRESHOLD_MS: u128 = 10_000;
 const WATCHDOG_INTERVAL_MS: u64 = 5_000;
 /// 单次捕获超过该时长视为卡死(秒)。
 const CAPTURE_STUCK_SECS: u64 = 15;
+/// 读取 helper 的最长存活时间。超时后杀掉 helper，让 Windows 自动释放它持有的剪贴板句柄。
+const CLIPBOARD_RETRY_DELAY_MS: u64 = 300;
+const MAX_CLIPBOARD_RETRIES: u8 = 5;
+const CLIPBOARD_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const CLIPBOARD_HELPER_ARG: &str = "--nexclip-clipboard-read";
+const CLIPBOARD_HELPER_MAGIC: &[u8; 4] = b"NXC1";
+const MAX_CLIPBOARD_HELPER_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 
-static MONITOR_TX: OnceLock<Sender<u32>> = OnceLock::new();
+static MONITOR_TX: OnceLock<SyncSender<()>> = OnceLock::new();
+static LISTENER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LAST_CAPTURED_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Only timed-out work may overlap with a newer clipboard sequence.
 static CAPTURES: Mutex<Vec<CaptureTask>> = Mutex::new(Vec::new());
+static CAPTURE_RETRIES: LazyLock<Mutex<std::collections::HashMap<u32, RetryState>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Default)]
+struct RetryState {
+    attempts: u8,
+    exhausted_until: Option<Instant>,
+}
+
+fn record_retry_attempt(
+    retries: &mut std::collections::HashMap<u32, RetryState>,
+    seq: u32,
+) -> Option<u8> {
+    let retry = retries.entry(seq).or_default();
+    if retry.exhausted_until.is_some() {
+        return None;
+    }
+    retry.attempts = retry.attempts.saturating_add(1);
+    if retry.attempts > MAX_CLIPBOARD_RETRIES {
+        retry.exhausted_until = Some(Instant::now() + CLIPBOARD_RETRY_COOLDOWN);
+        None
+    } else {
+        Some(retry.attempts)
+    }
+}
 
 struct CaptureTask {
     seq: u32,
@@ -64,29 +93,58 @@ struct CaptureTask {
 
 fn reserve_capture(tasks: &mut Vec<CaptureTask>, seq: u32, now: Instant) -> bool {
     if tasks.len() >= MAX_CONCURRENT_CAPTURES
-        || tasks.iter().any(|t| t.seq == seq || now.duration_since(t.started).as_secs() < CAPTURE_STUCK_SECS)
+        || tasks
+            .iter()
+            .any(|t| t.seq == seq || now.duration_since(t.started).as_secs() < CAPTURE_STUCK_SECS)
     {
         return false;
     }
-    tasks.push(CaptureTask { seq, started: now, stage: "starting", warned: false });
+    tasks.push(CaptureTask {
+        seq,
+        started: now,
+        stage: "starting",
+        warned: false,
+    });
     true
 }
 
 pub fn capture_stage(seq: u32, stage: &'static str) {
-    if let Some(task) = CAPTURES.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().find(|t| t.seq == seq) {
+    if let Some(task) = CAPTURES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter_mut()
+        .find(|t| t.seq == seq)
+    {
         task.stage = stage;
     }
 }
-/// 熔断标志:连续失败后暂停捕获,直到下一次序列号变化
-static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
-/// 熔断解除时刻:到期后允许探测一次。不能只靠序列号变化解除——
-/// 熔断时 capture() 直接返回,读剪贴板成功路径永远走不到。
-static CIRCUIT_RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
-static OPEN_FAILS: AtomicU32 = AtomicU32::new(0);
-/// 当前是否有人长期持有剪贴板锁。
-static HELD_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
-/// 本次"被独占"是否已经提示过(仅在状态翻转时通知一次)。
-static HELD_ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+static WATCHDOG: OnceLock<std::thread::Thread> = OnceLock::new();
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_busy() {
+    let was_busy = BUSY.swap(true, Ordering::SeqCst);
+    if !was_busy {
+        if let Some(watchdog) = WATCHDOG.get() {
+            watchdog.unpark();
+        }
+    }
+}
+
+pub(super) fn is_busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
+pub(super) fn listener_window() -> HWND {
+    HWND(LISTENER_WINDOW.load(Ordering::SeqCst) as *mut _)
+}
+
+fn request_capture() {
+    // 远控端可能连续发送大量通知。只保留一次唤醒，消费时再取最新序列号。
+    if let Some(tx) = MONITOR_TX.get() {
+        let _ = tx.try_send(());
+    }
+}
 
 /// 剪贴板健康告警(由平台层推给 UI/托盘)。
 pub enum ClipboardAlert {
@@ -102,8 +160,17 @@ type AlertHook = Arc<dyn Fn(ClipboardAlert) + Send + Sync + 'static>;
 static ALERT_HOOK: OnceLock<AlertHook> = OnceLock::new();
 
 const CLASS_NAME: &[u16] = &[
-    b'N' as u16, b'e' as u16, b'x' as u16, b'C' as u16, b'l' as u16, b'i' as u16, b'p' as u16,
-    b'M' as u16, b'o' as u16, b'n' as u16, 0,
+    b'N' as u16,
+    b'e' as u16,
+    b'x' as u16,
+    b'C' as u16,
+    b'l' as u16,
+    b'i' as u16,
+    b'p' as u16,
+    b'M' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    0,
 ];
 
 /// 启动监听线程 + 捕获工作线程。`capture(seq)` 在序列号稳定后被调用
@@ -114,9 +181,8 @@ where
     A: Fn(ClipboardAlert) + Send + Sync + 'static,
 {
     let _ = ALERT_HOOK.set(Arc::new(alert));
-    LAST_CAPTURED_SEQ
-        .store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
-    let (tx, rx) = std::sync::mpsc::channel::<u32>();
+    LAST_CAPTURED_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let _ = MONITOR_TX.set(tx);
     let capture = std::sync::Arc::new(capture);
 
@@ -125,23 +191,19 @@ where
         .spawn(move || unsafe { run_listener_thread() })
         .map_err(|e| e.to_string())?;
 
-    let capture2 = capture.clone();
     std::thread::Builder::new()
         .name("clipboard-capture".into())
-        .spawn(move || run_capture_worker(rx, capture2))
+        .spawn(move || run_capture_worker(rx, capture))
         .map_err(|e| e.to_string())?;
 
     // 轮询兜底:ContentChanged 在某些宿主上会丢消息
-    let _capture3 = capture;
     std::thread::Builder::new()
         .name("clipboard-poll".into())
         .spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             let seq = unsafe { GetClipboardSequenceNumber() };
-            if seq != LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
-                if let Some(tx) = MONITOR_TX.get() {
-                    let _ = tx.send(seq);
-                }
+            if !BUSY.load(Ordering::SeqCst) && seq != LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
+                request_capture();
             }
         })
         .map_err(|e| e.to_string())?;
@@ -150,10 +212,7 @@ where
     // 这里仍能检测到并提示"谁在占用剪贴板"。
     std::thread::Builder::new()
         .name("clipboard-watchdog".into())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(WATCHDOG_INTERVAL_MS));
-            run_watchdog_tick();
-        })
+        .spawn(run_watchdog)
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -162,78 +221,83 @@ fn notify_alert(alert: ClipboardAlert) {
     if let Some(hook) = ALERT_HOOK.get() {
         let hook = hook.clone();
         // Notification delivery may wait on application state; keep the watchdog independent.
-        let _ = std::thread::Builder::new().name("clipboard-alert".into()).spawn(move || hook(alert));
+        let _ = std::thread::Builder::new()
+            .name("clipboard-alert".into())
+            .spawn(move || hook(alert));
     }
 }
 
-/// 看门狗单次检查:
-/// Probe lock availability and report each overdue capture with its current stage.
-fn run_watchdog_tick() {
-    // ---- 剪贴板持锁检测 ----
-    // 用"试开一次"判断是否被独占(与旧版 TryProbeClipboard 一致)。
-    // 注意不能只看 GetOpenClipboardWindow:无窗口进程(控制台/服务)持锁时它返回 NULL。
-    let held = unsafe {
-        if OpenClipboard(None).is_ok() {
-            let _ = CloseClipboard();
-            false
+fn run_watchdog() {
+    let _ = WATCHDOG.set(std::thread::current());
+    let mut held_since = None;
+    let mut announced = false;
+    loop {
+        let interval = if BUSY.load(Ordering::SeqCst) {
+            RECOVERY_POLL_MS
         } else {
-            true
-        }
-    };
-    if held {
-        let mut since = HELD_SINCE.lock().unwrap_or_else(|p| p.into_inner());
-        if since.is_none() {
-            log::info!("剪贴板暂时不可打开(可能被其他程序占用),开始计时");
-        }
-        let started = *since.get_or_insert_with(Instant::now);
-        let held_ms = started.elapsed().as_millis();
-        drop(since);
-        if held_ms >= HELD_BLOCK_THRESHOLD_MS && !HELD_ANNOUNCED.swap(true, Ordering::SeqCst) {
-            // 打开熔断,让 capture() 暂时跳过跨进程读取;3 秒后自动探测恢复。
-            CIRCUIT_OPEN.store(true, Ordering::SeqCst);
-            *CIRCUIT_RETRY_AT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + Duration::from_secs(3));
-            let holder = unsafe { clipboard_owner_name() };
-            log::warn!(
-                "剪贴板被持续独占 {held_ms}ms,暂停捕获;持锁者={}",
-                holder.as_deref().unwrap_or("未知进程")
-            );
-            notify_alert(ClipboardAlert::Blocked { holder });
-        }
-    } else {
-        let was_held = HELD_SINCE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .is_some();
-        if HELD_ANNOUNCED.swap(false, Ordering::SeqCst) {
-            log::info!("剪贴板已恢复可用,重新开始监听");
-            notify_alert(ClipboardAlert::Recovered);
-        } else if was_held {
-            log::debug!("剪贴板短暂争用已解除");
-        }
-    }
+            WATCHDOG_INTERVAL_MS
+        };
+        std::thread::park_timeout(Duration::from_millis(interval));
 
+        // 有窗口持锁时只查询句柄。无窗口进程也可以占用，须试开并立即关闭。
+        let opened_by = unsafe { GetOpenClipboardWindow() };
+        let held = match opened_by {
+            Ok(window) if window != listener_window() => true,
+            Ok(_) => false,
+            Err(_) => ClipboardGuard::is_held_externally(),
+        };
+        let was_busy = BUSY.swap(held, Ordering::SeqCst);
+        if held {
+            let held_ms = held_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                .as_millis();
+            if held_ms >= HELD_BLOCK_THRESHOLD_MS && !announced {
+                announced = true;
+                let holder = unsafe { clipboard_owner_name() };
+                log::warn!(
+                    "剪贴板被持续独占 {held_ms}ms,暂停捕获;持锁者={}",
+                    holder.as_deref().unwrap_or("未知进程")
+                );
+                notify_alert(ClipboardAlert::Blocked { holder });
+            }
+        } else if was_busy {
+            // 仅关闭剪贴板不会触发 WM_CLIPBOARDUPDATE。主动补读，沿用原来的去重和过滤。
+            held_since = None;
+            request_capture();
+            if announced {
+                announced = false;
+                log::info!("剪贴板已恢复可用,重新开始监听");
+                notify_alert(ClipboardAlert::Recovered);
+            }
+        }
+        check_stuck_captures();
+    }
+}
+
+fn check_stuck_captures() {
     // ---- 捕获卡死检测 ----
     let alerts: Vec<_> = {
         let mut tasks = CAPTURES.lock().unwrap_or_else(|p| p.into_inner());
-        tasks.iter_mut().filter_map(|task| {
-            let secs = task.started.elapsed().as_secs();
-            if secs < CAPTURE_STUCK_SECS || task.warned { return None; }
-            task.warned = true;
-            Some((secs, task.stage))
-        }).collect()
+        tasks
+            .iter_mut()
+            .filter_map(|task| {
+                let secs = task.started.elapsed().as_secs();
+                if secs < CAPTURE_STUCK_SECS || task.warned {
+                    return None;
+                }
+                task.warned = true;
+                Some((secs, task.stage))
+            })
+            .collect()
     };
     for (secs, stage) in alerts {
-            let holder = unsafe { clipboard_owner_name() };
-            log::warn!(
-                "剪贴板看门狗触发: 阶段={stage}, 持续={secs}s, 持锁者={}",
-                holder.as_deref().unwrap_or("无")
-            );
-            notify_alert(ClipboardAlert::CaptureStuck {
-                secs,
-            });
+        let holder = unsafe { clipboard_owner_name() };
+        log::warn!(
+            "剪贴板看门狗触发: 阶段={stage}, 持续={secs}s, 持锁者={}",
+            holder.as_deref().unwrap_or("无")
+        );
+        notify_alert(ClipboardAlert::CaptureStuck { secs });
     }
 }
 
@@ -270,11 +334,13 @@ unsafe fn run_listener_thread() {
         log::error!("AddClipboardFormatListener 失败: {e}");
         return;
     }
+    LISTENER_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
         let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
         windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
     }
+    LISTENER_WINDOW.store(0, Ordering::SeqCst);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -284,25 +350,31 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        let seq = GetClipboardSequenceNumber();
-        if let Some(tx) = MONITOR_TX.get() {
-            let _ = tx.send(seq);
-        }
+        request_capture();
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 fn run_capture_worker(
-    rx: std::sync::mpsc::Receiver<u32>,
+    rx: std::sync::mpsc::Receiver<()>,
     capture: std::sync::Arc<impl Fn(u32) + Send + Sync + 'static>,
 ) {
-    loop {
-        let seq = match rx.recv() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        if seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
+    while rx.recv().is_ok() {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        {
+            let mut retries = CAPTURE_RETRIES.lock().unwrap_or_else(|p| p.into_inner());
+            retries.retain(|retry_seq, _| *retry_seq == seq);
+            if let Some(retry) = retries.get_mut(&seq) {
+                if retry.exhausted_until.is_some_and(|until| Instant::now() < until) {
+                    continue;
+                }
+                if retry.exhausted_until.take().is_some() {
+                    retry.attempts = 0;
+                }
+            }
+        }
+        if BUSY.load(Ordering::SeqCst) || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
             continue;
         }
         // 去抖:等待 150ms 后序列号未变才捕获(连续复制时只取最后一次)
@@ -319,7 +391,11 @@ fn run_capture_worker(
         // 捕获放短命线程执行:GetClipboardData 可能被挂起的延迟渲染 owner
         // (远控软件)永久卡死,主循环绝不能被拖死。卡死线程留在内核等 owner
         // 唤醒(强杀会泄漏已打开的剪贴板句柄),并发超限时跳过本次序列号。
-        if !reserve_capture(&mut CAPTURES.lock().unwrap_or_else(|p| p.into_inner()), seq, Instant::now()) {
+        if !reserve_capture(
+            &mut CAPTURES.lock().unwrap_or_else(|p| p.into_inner()),
+            seq,
+            Instant::now(),
+        ) {
             continue;
         }
         let shot = capture.clone();
@@ -331,7 +407,10 @@ fn run_capture_worker(
                 struct ActiveGuard(u32);
                 impl Drop for ActiveGuard {
                     fn drop(&mut self) {
-                        CAPTURES.lock().unwrap_or_else(|p| p.into_inner()).retain(|t| t.seq != self.0);
+                        CAPTURES
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|t| t.seq != self.0);
                     }
                 }
                 let _guard = ActiveGuard(seq);
@@ -341,7 +420,10 @@ fn run_capture_worker(
                 }
             });
         if spawn_result.is_err() {
-            CAPTURES.lock().unwrap_or_else(|p| p.into_inner()).retain(|t| t.seq != seq);
+            CAPTURES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|t| t.seq != seq);
             log::error!("剪贴板捕获线程创建失败,跳过序列号 {seq}");
         }
     }
@@ -351,39 +433,252 @@ fn run_capture_worker(
 pub fn mark_captured(seq: u32) {
     if seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq {
         LAST_CAPTURED_SEQ.store(seq, Ordering::SeqCst);
+        CAPTURE_RETRIES.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
     }
+}
+
+/// Retry a transient read failure while the clipboard sequence stays unchanged.
+/// The worker mailbox coalesces these nudges while a previous helper is still running.
+pub fn retry_capture(seq: u32) {
+    if seq == 0 || unsafe { GetClipboardSequenceNumber() } != seq {
+        return;
+    }
+    let attempt = {
+        let mut retries = CAPTURE_RETRIES.lock().unwrap_or_else(|p| p.into_inner());
+        record_retry_attempt(&mut retries, seq)
+    };
+    let Some(attempt) = attempt else {
+        log::warn!("剪贴板读取连续失败 {MAX_CLIPBOARD_RETRIES} 次，30 秒后低频重试(seq={seq})");
+        return;
+    };
+    let delay_ms = CLIPBOARD_RETRY_DELAY_MS.saturating_mul(1u64 << (attempt - 1));
+    let _ = std::thread::Builder::new()
+        .name("clipboard-retry".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            if unsafe { GetClipboardSequenceNumber() } != seq
+                || LAST_CAPTURED_SEQ.load(Ordering::SeqCst) == seq
+            {
+                return;
+            }
+            request_capture();
+        });
 }
 
 // ---- 捕获实现(工作线程内调用) ----
 
-/// 从剪贴板读取全部内容(调用线程必须允许阻塞;失败返回 Err,熔断计数由调用方处理)。
-///
-/// 返回:(文本, HTML 片段, 文件路径列表, PNG 字节)
-pub unsafe fn read_clipboard() -> Result<(Option<String>, Option<String>, Vec<String>, Option<Vec<u8>>), ()> {
-    read_clipboard_with_status().0
+/// 文本、HTML 片段、文件路径列表、PNG 字节。
+type ClipboardContent = (Option<String>, Option<String>, Vec<String>, Option<Vec<u8>>);
+
+enum HelperRead {
+    Content(ClipboardContent),
+    Ignored,
+    Retry,
 }
 
-/// 读取剪贴板,同时区分「打开失败」和「打开成功但没有可用格式」。
-/// 只有前者应计入熔断;空内容/未知格式是正常状态,不能连续六次就暂停监听。
-pub unsafe fn read_clipboard_with_status(
-) -> (
-    Result<(Option<String>, Option<String>, Vec<String>, Option<Vec<u8>>), ()>,
-    bool,
-) {
-    let mut opened = false;
-    for _ in 0..OPEN_FAIL_CIRCUIT {
-        if OpenClipboard(None).is_ok() {
-            opened = true;
-            break;
+/// 由 main.rs 在独立子进程中调用。若某个剪贴板 owner 卡在延迟渲染，父进程
+/// 会终止这个子进程，系统随之释放它持有的剪贴板句柄。
+pub fn run_clipboard_helper(rich_text: bool) -> i32 {
+    let result = match ClipboardGuard::try_open() {
+        Some(guard) => {
+            let snapshot = unsafe { read_locked(rich_text) };
+            drop(guard);
+            match snapshot.for_capture(None) {
+                CaptureRead::Content { data, .. } => HelperRead::Content(data),
+                CaptureRead::Ignored => HelperRead::Ignored,
+                CaptureRead::Retry => HelperRead::Retry,
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        None => HelperRead::Retry,
+    };
+    match write_helper_result(&result) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("clipboard helper output failed: {error}");
+            1
+        }
     }
-    if !opened {
-        return (Err(()), false);
+}
+
+/// 读取剪贴板的所有跨进程调用都在 helper 中完成。主进程不会因为延迟渲染
+/// owner 卡住而长期持有 OpenClipboard。
+fn read_clipboard_via_helper(rich_text: bool) -> Result<HelperRead, ()> {
+    let bytes = super::run_clipboard_child(
+        &[CLIPBOARD_HELPER_ARG, if rich_text { "1" } else { "0" }],
+        None,
+        MAX_CLIPBOARD_HELPER_RESPONSE_BYTES,
+    )
+    .map_err(|_| ())?;
+    decode_helper_result(&bytes)
+}
+
+fn write_helper_result(result: &HelperRead) -> std::io::Result<()> {
+    let bytes = encode_helper_result(result)?;
+    let stdout = std::io::stdout();
+    stdout.lock().write_all(&bytes)
+}
+
+fn encode_helper_result(result: &HelperRead) -> std::io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    output.write_all(CLIPBOARD_HELPER_MAGIC)?;
+    match result {
+        HelperRead::Ignored => output.write_all(&[0])?,
+        HelperRead::Retry => output.write_all(&[2])?,
+        HelperRead::Content((text, html, files, png)) => {
+            output.write_all(&[1])?;
+            write_optional_string(&mut output, text.as_deref())?;
+            write_optional_string(&mut output, html.as_deref())?;
+            let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
+            output.write_all(&count.to_le_bytes())?;
+            for path in files.iter().take(count as usize) {
+                write_blob(&mut output, path.as_bytes())?;
+            }
+            write_optional_blob(&mut output, png.as_deref())?;
+        }
     }
-    let result = read_locked();
-    let _ = CloseClipboard();
-    (result.decode(), true)
+    Ok(output)
+}
+
+fn write_optional_string(output: &mut impl Write, value: Option<&str>) -> std::io::Result<()> {
+    match value {
+        Some(value) => {
+            output.write_all(&[1])?;
+            write_blob(output, value.as_bytes())
+        }
+        None => output.write_all(&[0]),
+    }
+}
+
+fn write_optional_blob(output: &mut impl Write, value: Option<&[u8]>) -> std::io::Result<()> {
+    match value {
+        Some(value) => {
+            output.write_all(&[1])?;
+            write_blob(output, value)
+        }
+        None => output.write_all(&[0]),
+    }
+}
+
+fn write_blob(output: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    let length = u64::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "clipboard data too large")
+    })?;
+    output.write_all(&length.to_le_bytes())?;
+    output.write_all(bytes)
+}
+
+fn decode_helper_result(mut bytes: &[u8]) -> Result<HelperRead, ()> {
+    if take_helper_bytes(&mut bytes, CLIPBOARD_HELPER_MAGIC.len())? != CLIPBOARD_HELPER_MAGIC {
+        return Err(());
+    }
+    let status = take_helper_bytes(&mut bytes, 1)?[0];
+    match status {
+        0 => Ok(HelperRead::Ignored),
+        2 => Ok(HelperRead::Retry),
+        1 => {
+            let text = read_optional_string(&mut bytes)?;
+            let html = read_optional_string(&mut bytes)?;
+            let count = read_helper_u32(&mut bytes)? as usize;
+            if count > crate::clipboard::files_meta::MAX_FILES {
+                return Err(());
+            }
+            let mut files = Vec::with_capacity(count);
+            for _ in 0..count {
+                let value = take_helper_blob(&mut bytes)?;
+                files.push(String::from_utf8(value).map_err(|_| ())?);
+            }
+            let png = read_optional_blob(&mut bytes)?;
+            if !bytes.is_empty() {
+                return Err(());
+            }
+            Ok(HelperRead::Content((text, html, files, png)))
+        }
+        _ => Err(()),
+    }
+}
+
+fn read_optional_string(bytes: &mut &[u8]) -> Result<Option<String>, ()> {
+    Ok(read_optional_blob(bytes)?
+        .map(|value| String::from_utf8(value).map_err(|_| ()))
+        .transpose()?)
+}
+
+fn read_optional_blob(bytes: &mut &[u8]) -> Result<Option<Vec<u8>>, ()> {
+    let present = take_helper_bytes(bytes, 1)?[0];
+    match present {
+        0 => Ok(None),
+        1 => Ok(Some(take_helper_blob(bytes)?)),
+        _ => Err(()),
+    }
+}
+
+fn read_helper_u32(bytes: &mut &[u8]) -> Result<u32, ()> {
+    let raw = take_helper_bytes(bytes, 4)?;
+    Ok(u32::from_le_bytes(raw.try_into().map_err(|_| ())?))
+}
+
+fn take_helper_blob(bytes: &mut &[u8]) -> Result<Vec<u8>, ()> {
+    let raw = take_helper_bytes(bytes, 8)?;
+    let length = u64::from_le_bytes(raw.try_into().map_err(|_| ())?);
+    let length = usize::try_from(length).map_err(|_| ())?;
+    Ok(take_helper_bytes(bytes, length)?.to_vec())
+}
+
+fn take_helper_bytes<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8], ()> {
+    if bytes.len() < length {
+        return Err(());
+    }
+    let (head, tail) = bytes.split_at(length);
+    *bytes = tail;
+    Ok(head)
+}
+
+/// 用户主动读取（例如 F3 贴图）。解码期间释放系统剪贴板。
+pub unsafe fn read_clipboard() -> Result<ClipboardContent, ()> {
+    match read_clipboard_via_helper(true)? {
+        HelperRead::Content(data) => Ok(data),
+        HelperRead::Ignored | HelperRead::Retry => Err(()),
+    }
+}
+
+pub(crate) enum CaptureRead {
+    Content {
+        owner_path: Option<String>,
+        data: ClipboardContent,
+    },
+    Ignored,
+    Retry,
+}
+
+/// 过滤发生在读取之前，避免请求远程应用通过网络延迟渲染剪贴板内容。
+pub(crate) fn read_for_capture(
+    seq: u32,
+    filter: Option<&[String]>,
+    rich_text: bool,
+) -> CaptureRead {
+    let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
+    let owner_path = window_process_path(owner);
+    if filter.is_some_and(|custom| should_filter_process(owner_path.as_deref(), custom)) {
+        return CaptureRead::Ignored;
+    }
+    if super::writer::marked_history_playback(owner) {
+        return CaptureRead::Ignored;
+    }
+    let data = match read_clipboard_via_helper(rich_text) {
+        Ok(HelperRead::Content(data)) => data,
+        Ok(HelperRead::Ignored) => return CaptureRead::Ignored,
+        Ok(HelperRead::Retry) | Err(()) => return CaptureRead::Retry,
+    };
+    // helper 读取期间可能已换成另一份剪贴板内容，必须丢弃旧快照并等待最新序列号。
+    if unsafe { GetClipboardSequenceNumber() } != seq
+        || unsafe { GetClipboardOwner() }.unwrap_or_default() != owner
+    {
+        return CaptureRead::Retry;
+    }
+    CaptureRead::Content {
+        owner_path,
+        data,
+    }
 }
 
 #[derive(Default)]
@@ -393,11 +688,23 @@ struct ClipboardSnapshot {
     dib: Option<Vec<u8>>,
     text: Option<Vec<u8>>,
     html: Option<Vec<u8>>,
+    read_failed: bool,
 }
 
 impl ClipboardSnapshot {
-    fn decode(self) -> Result<(Option<String>, Option<String>, Vec<String>, Option<Vec<u8>>), ()> {
-        if !self.files.is_empty() { return Ok((None, None, self.files, None)); }
+    fn for_capture(self, owner_path: Option<String>) -> CaptureRead {
+        let read_failed = self.read_failed;
+        match self.decode() {
+            Ok(data) => CaptureRead::Content { owner_path, data },
+            Err(()) if read_failed => CaptureRead::Retry,
+            Err(()) => CaptureRead::Ignored,
+        }
+    }
+
+    fn decode(self) -> Result<ClipboardContent, ()> {
+        if !self.files.is_empty() {
+            return Ok((None, None, self.files, None));
+        }
         if let Some(png) = self.png {
             if image::load_from_memory(&png).is_ok() {
                 return Ok((None, None, Vec::new(), Some(png)));
@@ -410,11 +717,22 @@ impl ClipboardSnapshot {
             }
         }
         if let Some(bytes) = self.text {
-            let utf16: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let text = String::from_utf16_lossy(&utf16).trim_end_matches('\0').to_string();
+            let utf16: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&utf16)
+                .trim_end_matches('\0')
+                .to_string();
             if !text.is_empty() {
-                let html = self.html.and_then(|bytes| String::from_utf8(bytes).ok())
-                    .and_then(|raw| crate::clipboard::html_format::get_static_fragment(raw.trim_end_matches('\0')));
+                let html = self
+                    .html
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .and_then(|raw| {
+                        crate::clipboard::html_format::get_static_fragment(
+                            raw.trim_end_matches('\0'),
+                        )
+                    });
                 return Ok((Some(text), html, Vec::new(), None));
             }
         }
@@ -422,40 +740,41 @@ impl ClipboardSnapshot {
     }
 }
 
-unsafe fn read_locked() -> ClipboardSnapshot {
+unsafe fn read_locked(rich_text: bool) -> ClipboardSnapshot {
     let mut snapshot = ClipboardSnapshot::default();
     // 1. 文件(CF_HDROP):仅元数据
     if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
-        if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
-            let files = read_hdrop(HANDLE(handle.0));
-            if !files.is_empty() {
-                snapshot.files = files;
-                return snapshot;
+        match GetClipboardData(CF_HDROP.0 as u32) {
+            Ok(handle) => {
+                let files = read_hdrop(HANDLE(handle.0));
+                if !files.is_empty() {
+                    snapshot.files = files;
+                    return snapshot;
+                }
             }
+            Err(_) => snapshot.read_failed = true,
         }
     }
     // 2. 图片:PNG 注册格式优先,回落 CF_DIB
-    let png_fmt = register_png_format();
-    if IsClipboardFormatAvailable(png_fmt).is_ok() {
-        if let Ok(handle) = GetClipboardData(png_fmt) {
-            snapshot.png = handle_bytes(handle);
-        }
-    }
-    if IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() {
-        if let Ok(handle) = GetClipboardData(CF_DIB.0 as u32) {
-            snapshot.dib = handle_bytes(handle);
-        }
-    }
+    snapshot.png = read_format_bytes(register_png_format(), &mut snapshot.read_failed);
+    snapshot.dib = read_format_bytes(CF_DIB.0 as u32, &mut snapshot.read_failed);
     // 3. 文本 + HTML
-    if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
-        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            snapshot.text = handle_bytes(handle);
-            if IsClipboardFormatAvailable(html_format_id()).is_ok() {
-                snapshot.html = GetClipboardData(html_format_id()).ok().and_then(|h| handle_bytes(h));
-            }
-        }
+    snapshot.text = read_format_bytes(CF_UNICODETEXT.0 as u32, &mut snapshot.read_failed);
+    if rich_text && snapshot.text.is_some() {
+        snapshot.html = read_format_bytes(html_format_id(), &mut snapshot.read_failed);
     }
     snapshot
+}
+
+unsafe fn read_format_bytes(format: u32, read_failed: &mut bool) -> Option<Vec<u8>> {
+    if IsClipboardFormatAvailable(format).is_err() {
+        return None;
+    }
+    let bytes = GetClipboardData(format)
+        .ok()
+        .and_then(|handle| handle_bytes(handle));
+    *read_failed |= bytes.is_none();
+    bytes
 }
 
 unsafe fn handle_bytes(handle: HANDLE) -> Option<Vec<u8>> {
@@ -486,7 +805,10 @@ fn read_hdrop(handle: HANDLE) -> Vec<String> {
         let count = DragQueryFileW(hdrop, u32::MAX, None);
         for i in 0..count {
             if out.len() >= crate::clipboard::files_meta::MAX_FILES {
-                log::info!("剪贴板文件数超过上限,仅记录前 {} 项", crate::clipboard::files_meta::MAX_FILES);
+                log::info!(
+                    "剪贴板文件数超过上限,仅记录前 {} 项",
+                    crate::clipboard::files_meta::MAX_FILES
+                );
                 break;
             }
             // len 是不含结尾 '\0' 的字符数。
@@ -520,41 +842,57 @@ unsafe fn html_format_id() -> u32 {
 
 // ---- 来源应用(简化版 SourceAppDetector;图标缓存待后续) ----
 
-/// 剪贴板所有者进程的可执行路径(GetClipboardOwner → pid → 模块路径)。
-pub unsafe fn owner_process_path() -> Option<String> {
-    let hwnd = GetClipboardOwner().ok()?;
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 {
+fn window_process_path(hwnd: HWND) -> Option<String> {
+    if hwnd.is_invalid() {
         return None;
     }
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-    let _ = windows::Win32::Foundation::CloseHandle(process);
-    if ok && len > 0 {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    } else {
-        None
-    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    super::processes::pid_exe_path(pid)
 }
 
-/// 远程控制应用基础名单(与旧版 ClipboardAppFilter 内置名单一致)。
+/// 远程控制应用和剪贴板重定向进程。
 pub const BUILTIN_FILTERED_PROCESSES: &[&str] = &[
-    "anydesk", "teamviewer", "rustdesk", "todesk", "sunloginclient", "向日葵",
-    "mstsc", "mstscax", "parsec", "gameviewer", "ultraviewer", "splashtop",
+    "anydesk",
+    "teamviewer",
+    "rustdesk",
+    "todesk",
+    "sunloginclient",
+    "向日葵",
+    "mstsc",
+    "mstscax",
+    "rdpclip",
+    "parsec",
+    "gameviewer",
+    "uuyc-cli",
+    "uuyc-mux",
+    "ultraviewer",
+    "splashtop",
 ];
+
+fn is_wslg(path: &str) -> bool {
+    path.replace('/', "\\")
+        .to_ascii_lowercase()
+        .ends_with(r"\wsl\msrdc.exe")
+}
 
 /// 来源应用是否应被过滤(忽略其写入的剪贴板内容)。
 pub fn should_filter_process(process_path: Option<&str>, custom: &[String]) -> bool {
     let Some(path) = process_path else {
         return false;
     };
-    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path)
-        .trim_end_matches(".exe")
+    let file_name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
         .to_lowercase();
-    if BUILTIN_FILTERED_PROCESSES.iter().any(|p| file_name.contains(p)) {
+    let file_name = file_name.trim_end_matches(".exe");
+    // WSLg 也用 msrdc.exe 转发本机 Linux 应用的复制操作。持锁告警和来源过滤分开处理。
+    if (file_name == "msrdc" && !is_wslg(path))
+        || BUILTIN_FILTERED_PROCESSES
+            .iter()
+            .any(|p| file_name.contains(p))
+    {
         return true;
     }
     custom.iter().any(|c| {
@@ -563,46 +901,7 @@ pub fn should_filter_process(process_path: Option<&str>, custom: &[String]) -> b
     })
 }
 
-/// 熔断判定:冷却期结束后放行一次探测;成功归零,失败重新进入冷却。
-pub fn circuit_open() -> bool {
-    if !CIRCUIT_OPEN.load(Ordering::SeqCst) {
-        return false;
-    }
-    let retry_at = *CIRCUIT_RETRY_AT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if retry_at.is_some_and(|t| Instant::now() >= t) {
-        CIRCUIT_OPEN.store(false, Ordering::SeqCst);
-        return false;
-    }
-    true
-}
-
-/// 熔断记账:OpenClipboard 失败 → 累加,连续超限暂停捕获;成功 → 归零。
-pub fn note_open_result(ok: bool) {
-    if ok {
-        OPEN_FAILS.store(0, Ordering::SeqCst);
-        CIRCUIT_OPEN.store(false, Ordering::SeqCst);
-        *CIRCUIT_RETRY_AT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-    } else {
-        let n = OPEN_FAILS.fetch_add(1, Ordering::SeqCst) + 1;
-        if n >= OPEN_FAIL_CIRCUIT as u32 {
-            CIRCUIT_OPEN.store(true, Ordering::SeqCst);
-            *CIRCUIT_RETRY_AT
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) =
-                Some(Instant::now() + Duration::from_secs(3));
-            let owner = unsafe { clipboard_owner_name() }
-                .unwrap_or_else(|| "未知进程".into());
-            log::warn!("剪贴板连续读取失败 {n} 次,暂停捕获 3 秒后自动重试;占用者: {owner}");
-        }
-    }
-}
-
-/// 查询当前持有剪贴板(OpenClipboard 后未 Close)的窗口所属进程路径。
-/// 仅诊断用:OpenClipboard 失败时定位是哪个程序独占。
+/// 持锁者是当前打开剪贴板的程序，可以与写入内容的来源不同。
 pub unsafe fn clipboard_owner_name() -> Option<String> {
     let hwnd = GetOpenClipboardWindow().ok()?;
     let mut pid = 0u32;
@@ -610,43 +909,167 @@ pub unsafe fn clipboard_owner_name() -> Option<String> {
     if pid == 0 {
         return Some("PID 未知".into());
     }
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-    let _ = windows::Win32::Foundation::CloseHandle(process);
-    if ok && len > 0 {
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
-    } else {
-        Some(format!("PID {pid}"))
-    }
+    Some(super::processes::pid_exe_path(pid).unwrap_or_else(|| format!("PID {pid}")))
 }
+
+pub(crate) fn busy_message(holder: Option<&str>) -> String {
+    let name = holder
+        .and_then(|path| path.rsplit(['\\', '/']).next())
+        .unwrap_or("其他程序");
+    let label = match name.to_ascii_lowercase().as_str() {
+        "gameviewer.exe" | "gameviewerserver.exe" => "UU 远程",
+        "sunloginclient.exe" => "向日葵",
+        "todesk.exe" => "ToDesk",
+        "todesk_service.exe" => "ToDesk 服务",
+        "msrdc.exe" if holder.is_some_and(is_wslg) => "WSLg (msrdc.exe)",
+        "msrdc.exe" | "rdpclip.exe" | "mstsc.exe" => "远程桌面",
+        _ => name,
+    };
+    format!("系统剪贴板正被「{label}」占用")
+}
+
+#[cfg(test)]
+#[path = "clipboard_contention_tests.rs"]
+mod contention_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_helper_protocol_round_trips_text_files_and_image() {
+        let expected = HelperRead::Content((
+            Some("clipboard text".into()),
+            Some("<b>rich</b>".into()),
+            vec![r"C:\Temp\sample.txt".into()],
+            Some(vec![0, 1, 2, 255]),
+        ));
+        let encoded = encode_helper_result(&expected).unwrap();
+        match decode_helper_result(&encoded).unwrap() {
+            HelperRead::Content((text, html, files, png)) => {
+                assert_eq!(text.as_deref(), Some("clipboard text"));
+                assert_eq!(html.as_deref(), Some("<b>rich</b>"));
+                assert_eq!(files, vec![r"C:\Temp\sample.txt"]);
+                assert_eq!(png.as_deref(), Some(&[0, 1, 2, 255][..]));
+            }
+            _ => panic!("expected clipboard content"),
+        }
+    }
+
+    #[test]
+    fn clipboard_helper_protocol_rejects_truncated_or_oversized_file_lists() {
+        let encoded = encode_helper_result(&HelperRead::Retry).unwrap();
+        assert!(matches!(decode_helper_result(&encoded), Ok(HelperRead::Retry)));
+        assert!(decode_helper_result(&encoded[..encoded.len() - 1]).is_err());
+
+        let mut too_many = CLIPBOARD_HELPER_MAGIC.to_vec();
+        too_many.push(1);
+        too_many.extend_from_slice(&[0, 0]);
+        too_many.extend_from_slice(&((crate::clipboard::files_meta::MAX_FILES as u32) + 1).to_le_bytes());
+        assert!(decode_helper_result(&too_many).is_err());
+    }
+
+    #[test]
+    fn transient_read_failure_retries_instead_of_acknowledging_the_sequence() {
+        assert!(matches!(
+            ClipboardSnapshot {
+                read_failed: true,
+                ..Default::default()
+            }
+            .for_capture(None),
+            CaptureRead::Retry
+        ));
+        assert!(matches!(
+            ClipboardSnapshot::default().for_capture(None),
+            CaptureRead::Ignored
+        ));
+        let text = "plain fallback\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let snapshot = ClipboardSnapshot {
+            text: Some(text),
+            read_failed: true,
+            ..Default::default()
+        };
+        match snapshot.for_capture(None) {
+            CaptureRead::Content { data, .. } => {
+                assert_eq!(data.0.as_deref(), Some("plain fallback"))
+            }
+            _ => panic!("a readable format must survive failure of another format"),
+        }
+    }
+
+    #[test]
+    fn clipboard_retry_attempts_are_bounded_per_sequence() {
+        let mut retries = std::collections::HashMap::new();
+        for attempt in 1..=MAX_CLIPBOARD_RETRIES {
+            assert_eq!(record_retry_attempt(&mut retries, 7), Some(attempt));
+        }
+        assert_eq!(record_retry_attempt(&mut retries, 7), None);
+        assert!(retries.get(&7).unwrap().exhausted_until.is_some());
+        assert_eq!(record_retry_attempt(&mut retries, 7), None);
+        assert_eq!(record_retry_attempt(&mut retries, 8), Some(1));
+    }
+
+    #[test]
     fn overdue_capture_does_not_block_a_new_sequence() {
         let now = Instant::now();
         let mut tasks = Vec::new();
         assert!(reserve_capture(&mut tasks, 1, now));
-        assert!(!reserve_capture(&mut tasks, 2, now + Duration::from_secs(1)));
-        assert!(!reserve_capture(&mut tasks, 1, now + Duration::from_secs(16)));
-        assert!(reserve_capture(&mut tasks, 2, now + Duration::from_secs(16)));
+        assert!(!reserve_capture(
+            &mut tasks,
+            2,
+            now + Duration::from_secs(1)
+        ));
+        assert!(!reserve_capture(
+            &mut tasks,
+            1,
+            now + Duration::from_secs(16)
+        ));
+        assert!(reserve_capture(
+            &mut tasks,
+            2,
+            now + Duration::from_secs(16)
+        ));
         tasks.retain(|task| task.seq != 1);
         assert_eq!(tasks[0].seq, 2);
-        assert!(!reserve_capture(&mut tasks, 3, now + Duration::from_secs(17)));
-        assert!(reserve_capture(&mut tasks, 3, now + Duration::from_secs(32)));
-        assert!(reserve_capture(&mut tasks, 4, now + Duration::from_secs(48)));
-        assert!(!reserve_capture(&mut tasks, 5, now + Duration::from_secs(64)));
+        assert!(!reserve_capture(
+            &mut tasks,
+            3,
+            now + Duration::from_secs(17)
+        ));
+        assert!(reserve_capture(
+            &mut tasks,
+            3,
+            now + Duration::from_secs(32)
+        ));
+        assert!(reserve_capture(
+            &mut tasks,
+            4,
+            now + Duration::from_secs(48)
+        ));
+        assert!(!reserve_capture(
+            &mut tasks,
+            5,
+            now + Duration::from_secs(64)
+        ));
     }
 
     #[test]
     fn filter_builtin() {
-        assert!(should_filter_process(Some(r"C:\Program Files\AnyDesk\AnyDesk.exe"), &[]));
-        assert!(should_filter_process(Some(r"C:\Windows\system32\mstsc.exe"), &[]));
-        assert!(should_filter_process(Some("C:\\安装\\向日葵\\SunloginClient.exe"), &[]));
+        assert!(should_filter_process(
+            Some(r"C:\Program Files\AnyDesk\AnyDesk.exe"),
+            &[]
+        ));
+        assert!(should_filter_process(
+            Some(r"C:\Windows\system32\mstsc.exe"),
+            &[]
+        ));
+        assert!(should_filter_process(
+            Some("C:\\安装\\向日葵\\SunloginClient.exe"),
+            &[]
+        ));
         assert!(!should_filter_process(Some(r"C:\Windows\notepad.exe"), &[]));
         assert!(!should_filter_process(None, &["AnyDesk".into()]));
     }
@@ -661,7 +1084,10 @@ mod tests {
             Some(r"D:\Tools\foo.exe"),
             &["foo.exe".into()]
         ));
-        assert!(!should_filter_process(Some(r"D:\Tools\bar.exe"), &["mygame".into()]));
+        assert!(!should_filter_process(
+            Some(r"D:\Tools\bar.exe"),
+            &["mygame".into()]
+        ));
     }
 
     #[test]
@@ -670,18 +1096,36 @@ mod tests {
     }
 
     #[test]
-    fn circuit_reopens_after_cooldown() {
-        // 冷却结束后必须放行探测,否则 capture() 永远走不到 note_open_result(true)。
-        for _ in 0..OPEN_FAIL_CIRCUIT {
-            note_open_result(false);
+    fn filter_remote_clipboard_sources_by_executable() {
+        for name in [
+            "GameViewer.exe",
+            "GameViewerServer.exe",
+            "SunloginClient.exe",
+            "ToDesk.exe",
+            "ToDesk_Service.exe",
+            "uuyc-mux.exe",
+            "msrdc.exe",
+            "rdpclip.exe",
+        ] {
+            assert!(should_filter_process(Some(name), &[]), "{name}");
         }
-        assert!(circuit_open());
-        *CIRCUIT_RETRY_AT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-        assert!(!circuit_open());
-        note_open_result(true);
-        assert!(!circuit_open());
-        assert_eq!(OPEN_FAILS.load(Ordering::SeqCst), 0);
+        assert!(!should_filter_process(
+            Some(r"C:\GameViewer\notepad.exe"),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn lock_holder_is_independent_of_source_filter() {
+        let wsl = r"C:\Program Files\WSL\msrdc.exe";
+        assert!(!should_filter_process(Some(wsl), &[]));
+        assert!(should_filter_process(Some(wsl), &["msrdc.exe".into()]));
+        assert!(busy_message(Some(wsl)).contains("WSLg"));
+        assert!(busy_message(Some("SUNLOGINCLIENT.EXE")).contains("向日葵"));
+        assert!(busy_message(Some("todesk.exe")).contains("ToDesk"));
+        assert!(busy_message(Some("ToDesk_Service.exe")).contains("ToDesk 服务"));
+        assert!(
+            busy_message(Some(r"C:\Netease\GameViewer\bin\GameViewer.exe")).contains("UU 远程")
+        );
     }
 }

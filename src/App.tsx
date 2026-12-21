@@ -7,6 +7,7 @@ import LinkToast from "./pages/LinkToast";
 import ScreenOverlay from "./pages/ScreenOverlay";
 import ScreenPin from "./pages/ScreenPin";
 import PinTools from "./pages/PinTools";
+import MainWindow from "./components/MainWindow";
 
 /// 开发期错误边界:子组件崩溃时直接显示错误,避免整窗白屏无从排查
 class ErrorBoundary extends Component<
@@ -50,7 +51,7 @@ export default function App({ windowLabel }: { windowLabel: string }) {
   const page = useMemo(() => {
     switch (windowLabel) {
       case "main":
-        return <ClipboardPopup />;
+        return <MainWindow />;
       case "settings":
         return <Settings />;
       case "toast":

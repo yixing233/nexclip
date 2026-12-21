@@ -1,9 +1,8 @@
 // 截图覆盖窗:对齐 flashot 交互。
 // 冻结屏 + 拖拽选区(移动/8 手柄缩放) + 窗口悬停高亮(点击自动选窗) +
-// 放大镜 + 取色器 + 标注 + 图像调整 + 圆角 + 复制/保存/贴图/长截图。
+// 放大镜 + 取色器 + 标注 + 图像调整 + 圆角 + OCR + 复制/保存/贴图/长截图。
 // 每显示器一个窗口(label=overlay-{id}),选区坐标为显示器本地 CSS 像素。
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Tooltip } from "antd";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,27 +11,46 @@ import {
   monitorIdFromLabel,
   screenshotCancel,
   screenshotCopy,
+  screenshotOcr,
   screenshotOverlayReady,
   screenshotPendingStart,
   screenshotPin,
   screenshotSave,
   scrollCaptureStart,
 } from "../ipc/screenshot";
+import { smartExec } from "../ipc/chat";
 import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
 import AnnotationToolbar from "../components/annotation/Toolbar";
+import { FloatingToolButton, FloatingToolDivider, FloatingToolRail } from "../components/FloatingToolRail";
 import { Icon } from "../icons";
+import { clampSelectionRect, computeScreenshotLayout, SCREENSHOT_LAYOUT } from "../utils/screenshotLayout";
 
 type Phase = "idle" | "crosshair" | "selecting" | "committed" | "scrolling" | "flash";
 
 const MIN_SELECT = 4;
 const MAG_SIZE = 132; // 放大镜边长
 const MAG_ZOOM = 8;
+const DEFAULT_LAYOUT_MEASURE = {
+  actionWidth: SCREENSHOT_LAYOUT.actionRailWidth,
+  actionHeight: SCREENSHOT_LAYOUT.actionRailHeight,
+  annotationHeight: SCREENSHOT_LAYOUT.annotationHeight,
+};
+type LayoutMeasure = {
+  actionWidth: number;
+  actionHeight: number;
+  annotationHeight: number;
+};
 
 type DragMode =
   | { kind: "none" }
   | { kind: "new"; startX: number; startY: number }
   | { kind: "move"; startX: number; startY: number; orig: ScreenshotRect }
   | { kind: "resize"; startX: number; startY: number; orig: ScreenshotRect; handle: string };
+
+type OcrState =
+  | { status: "loading" }
+  | { status: "success"; text: string }
+  | { status: "error"; message: string };
 
 export default function ScreenOverlay() {
   const [payload, setPayload] = useState<CaptureStartPayload | null>(null);
@@ -49,6 +67,7 @@ export default function ScreenOverlay() {
   const [annConfig, setAnnConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
   const [cornerRadius, setCornerRadius] = useState(0);
   const [sidePanel, setSidePanel] = useState<"none" | "radius">("none"); // 右侧条侧面板
+  const [layoutMeasure, setLayoutMeasure] = useState<LayoutMeasure>(DEFAULT_LAYOUT_MEASURE);
   const [scrollState, setScrollState] = useState<ScrollProgress | null>(null);
   const [flashRect, setFlashRect] = useState<ScreenshotRect | null>(null);
   const [pickedColor, setPickedColor] = useState<string | null>(null);
@@ -57,6 +76,10 @@ export default function ScreenOverlay() {
   /// 像素缓存是否就绪(懒加载完成;标注/放大镜/取色依赖)
   const [canvasReady, setCanvasReady] = useState(false);
   const [shotHotkey, setShotHotkey] = useState("F1"); // 截图快捷键(文案显示用)
+  const [ocrState, setOcrState] = useState<OcrState | null>(null);
+  const [ocrCopying, setOcrCopying] = useState(false);
+  const [ocrCopied, setOcrCopied] = useState(false);
+  const [ocrCopyError, setOcrCopyError] = useState<string | null>(null);
 
   // 挂载时拉取一次设置(长图 HUD / 兜底文案显示实际热键,不硬编码 F1)
   useEffect(() => {
@@ -71,13 +94,96 @@ export default function ScreenOverlay() {
   const frameDataRef = useRef<ImageData | null>(null);
   const magCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const annHostRef = useRef<HTMLDivElement | null>(null);
+  const annotationToolbarRef = useRef<HTMLDivElement | null>(null);
+  const actionBarRef = useRef<HTMLDivElement | null>(null);
   const frameRevisionRef = useRef(0);
   const frameLoadCleanupRef = useRef<(() => void) | null>(null);
   const activeFrameRevisionRef = useRef<number | null>(null);
+  const ocrRequestRef = useRef(0);
+  const ocrLoadingRef = useRef(false);
+  const ocrCopyingRef = useRef(false);
+  const ocrCopiedTimerRef = useRef<number | null>(null);
   const monitorId = monitorIdFromLabel(getCurrentWindow().label);
   const logicalSize = payload
     ? { w: payload.monitorWidth / payload.scaleFactor, h: payload.monitorHeight / payload.scaleFactor }
     : { w: 0, h: 0 };
+
+  const finish = useCallback(() => {
+    annEditor?.destroy();
+    setAnnEditor(null);
+    setTool(null);
+  }, [annEditor]);
+
+  const runOcr = useCallback(async () => {
+    if (!sel || monitorId === null || ocrLoadingRef.current) return;
+    ocrLoadingRef.current = true;
+    const request = ++ocrRequestRef.current;
+    ocrCopyingRef.current = false;
+    setOcrCopied(false);
+    if (ocrCopiedTimerRef.current !== null) {
+      window.clearTimeout(ocrCopiedTimerRef.current);
+      ocrCopiedTimerRef.current = null;
+    }
+    setOcrCopying(false);
+    setOcrCopyError(null);
+    setOcrState({ status: "loading" });
+    try {
+      const text = await screenshotOcr(monitorId, sel);
+      if (request !== ocrRequestRef.current) return;
+      setOcrState({ status: "success", text });
+    } catch (error) {
+      if (request !== ocrRequestRef.current) return;
+      setOcrState({ status: "error", message: ocrErrorText(error) });
+    } finally {
+      if (request === ocrRequestRef.current) ocrLoadingRef.current = false;
+    }
+  }, [monitorId, sel]);
+
+  const closeOcr = useCallback(() => {
+    ocrRequestRef.current += 1;
+    ocrLoadingRef.current = false;
+    ocrCopyingRef.current = false;
+    setOcrCopied(false);
+    if (ocrCopiedTimerRef.current !== null) {
+      window.clearTimeout(ocrCopiedTimerRef.current);
+      ocrCopiedTimerRef.current = null;
+    }
+    setOcrCopying(false);
+    setOcrCopyError(null);
+    setOcrState(null);
+    finish();
+    void screenshotCancel().catch((error) => console.error("关闭 OCR 结果失败", error));
+  }, [finish]);
+
+  const copyOcrText = useCallback(async () => {
+    if (ocrState?.status !== "success" || !ocrState.text.trim() || ocrCopyingRef.current) return;
+    const request = ocrRequestRef.current;
+    ocrCopyingRef.current = true;
+    setOcrCopying(true);
+    setOcrCopyError(null);
+    try {
+      await smartExec({ kind: "copy_text", arg: ocrState.text });
+      if (request === ocrRequestRef.current) {
+        setOcrCopied(true);
+        if (ocrCopiedTimerRef.current !== null) window.clearTimeout(ocrCopiedTimerRef.current);
+        ocrCopiedTimerRef.current = window.setTimeout(() => {
+          setOcrCopied(false);
+          ocrCopiedTimerRef.current = null;
+        }, 1500);
+      }
+    } catch (error) {
+      if (request === ocrRequestRef.current) setOcrCopyError(ocrErrorText(error));
+    } finally {
+      if (request === ocrRequestRef.current) {
+        ocrCopyingRef.current = false;
+        setOcrCopying(false);
+      }
+    }
+  }, [ocrState]);
+
+  useEffect(() => () => {
+    if (ocrCopiedTimerRef.current !== null) window.clearTimeout(ocrCopiedTimerRef.current);
+  }, []);
 
   /** 应用启动载荷(事件与 pending 拉取共用) */
   const startSession = useCallback((p: CaptureStartPayload) => {
@@ -97,6 +203,12 @@ export default function ScreenOverlay() {
     setCanvasReady(false);
     setCornerRadius(0);
     setAnnConfig({ ...DEFAULT_ANNOTATION_CONFIG });
+    ocrRequestRef.current += 1;
+    ocrLoadingRef.current = false;
+    ocrCopyingRef.current = false;
+    setOcrCopying(false);
+    setOcrCopyError(null);
+    setOcrState(null);
     // 兜底:图片/像素缓存万一卡住,1.2s 后无条件回报就绪(否则后端静默取消 → 表现为快捷键失效)
     const readySent = { v: false };
     const isCurrent = () => activeFrameRevisionRef.current === p.revision;
@@ -200,6 +312,12 @@ export default function ScreenOverlay() {
       setTool(null);
       setScrollState(null);
       setHoverWindow(null);
+      ocrRequestRef.current += 1;
+      ocrLoadingRef.current = false;
+      ocrCopyingRef.current = false;
+      setOcrCopying(false);
+      setOcrCopyError(null);
+      setOcrState(null);
     });
     return () => { void un.then((f) => f()); };
   }, []);
@@ -313,16 +431,16 @@ export default function ScreenOverlay() {
 
     const drag = dragRef.current;
     if (drag.kind === "new") {
-      setSel(rectFromDrag({ x: drag.startX, y: drag.startY }, p));
+      setSel(clampSelectionRect(rectFromDrag({ x: drag.startX, y: drag.startY }, p), { width: logicalSize.w, height: logicalSize.h }, 0));
     } else if (drag.kind === "move") {
       const dx = p.x - drag.startX;
       const dy = p.y - drag.startY;
-      setSel(clampRect({
+      setSel(clampSelectionRect({
         x: drag.orig.x + dx,
         y: drag.orig.y + dy,
         width: drag.orig.width,
         height: drag.orig.height,
-      }, logicalSize));
+      }, { width: logicalSize.w, height: logicalSize.h }));
     } else if (drag.kind === "resize") {
       setSel(resizeRect(drag, p, logicalSize));
     }
@@ -356,6 +474,20 @@ export default function ScreenOverlay() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (phase === "flash" || phase === "scrolling") return;
+      if (ocrState) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeOcr();
+        } else if (e.key === "Enter" && ocrState.status === "success") {
+          e.preventDefault();
+          void copyOcrText();
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c"
+          && ocrState.status === "success" && !window.getSelection()?.toString()) {
+          e.preventDefault();
+          void copyOcrText();
+        }
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         // 取色模式下 Esc 先退出取色,不取消会话
@@ -385,7 +517,7 @@ export default function ScreenOverlay() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, sel, annEditor, tool, picking]);
+  }, [phase, sel, annEditor, tool, picking, ocrState, closeOcr, copyOcrText]);
 
   // ---- 放大镜 ----
   const drawMagnifier = (p: { x: number; y: number }) => {
@@ -485,12 +617,6 @@ export default function ScreenOverlay() {
     return annEditor.toDataURL(payload.scaleFactor);
   };
 
-  const finish = () => {
-    annEditor?.destroy();
-    setAnnEditor(null);
-    setTool(null);
-  };
-
   const doCopy = async () => {
     if (!sel || monitorId === null) return;
     try {
@@ -512,8 +638,8 @@ export default function ScreenOverlay() {
   const doPin = async () => {
     if (!sel || monitorId === null) return;
     try {
-      console.info("[贴图] 调用 screenshot_pin", { monitorId, sel, cornerRadius });
-      await screenshotPin(monitorId, sel, exportAnnotation(), cornerRadius);
+      console.info("[贴图] 调用 screenshot_pin", { monitorId, sel });
+      await screenshotPin(monitorId, sel, exportAnnotation());
       console.info("[贴图] 调用成功");
     } catch (e) {
       // 关键:不再静默 —— 失败时在屏幕上提示并打日志,避免"点了没反应"无从排查
@@ -541,6 +667,56 @@ export default function ScreenOverlay() {
     setPicking(true);
   };
 
+  const committedSelection = phase === "committed" ? sel : null;
+  const committed = committedSelection !== null
+    && committedSelection.width >= MIN_SELECT
+    && committedSelection.height >= MIN_SELECT;
+  const screenshotLayout = committed && committedSelection
+    ? computeScreenshotLayout({
+        bounds: { width: logicalSize.w, height: logicalSize.h },
+        selection: committedSelection,
+        actionSize: { width: layoutMeasure.actionWidth, height: layoutMeasure.actionHeight },
+        annotationSize: { width: SCREENSHOT_LAYOUT.annotationNaturalWidth, height: layoutMeasure.annotationHeight },
+      })
+    : null;
+
+  useLayoutEffect(() => {
+    if (!committed) {
+      setLayoutMeasure((current) => (
+        current.actionWidth === DEFAULT_LAYOUT_MEASURE.actionWidth
+        && current.actionHeight === DEFAULT_LAYOUT_MEASURE.actionHeight
+        && current.annotationHeight === DEFAULT_LAYOUT_MEASURE.annotationHeight
+          ? current
+          : DEFAULT_LAYOUT_MEASURE
+      ));
+      return;
+    }
+    const next = {
+      actionWidth: actionBarRef.current?.offsetWidth ?? DEFAULT_LAYOUT_MEASURE.actionWidth,
+      actionHeight: actionBarRef.current?.offsetHeight ?? DEFAULT_LAYOUT_MEASURE.actionHeight,
+      annotationHeight: annotationToolbarRef.current?.offsetHeight ?? DEFAULT_LAYOUT_MEASURE.annotationHeight,
+    };
+    setLayoutMeasure((current) => (
+      current.actionWidth === next.actionWidth
+      && current.actionHeight === next.actionHeight
+      && current.annotationHeight === next.annotationHeight
+        ? current
+        : next
+    ));
+  }, [
+    committed,
+    sel?.x,
+    sel?.y,
+    sel?.width,
+    sel?.height,
+    logicalSize.w,
+    logicalSize.h,
+    tool,
+    sidePanel,
+    screenshotLayout?.annotation.maxWidth,
+    screenshotLayout?.annotation.y,
+  ]);
+
   if (phase === "idle" || (!payload && phase !== "flash")) {
     // 兜底交互层:绝不能渲染空内容 —— 全屏置顶窗若无任何交互层,
     // 会吞掉整个系统的鼠标输入(表现为"系统卡死")。点击/Esc 均可取消。
@@ -562,8 +738,6 @@ export default function ScreenOverlay() {
     );
   }
 
-  const committed = phase === "committed" && sel && sel.width >= MIN_SELECT;
-
   return (
     <div
       style={{
@@ -577,6 +751,10 @@ export default function ScreenOverlay() {
       onClick={onClickForWindow}
       onContextMenu={(e) => {
         e.preventDefault();
+        if (ocrState) {
+          closeOcr();
+          return;
+        }
         if (phase !== "flash" && phase !== "scrolling") void screenshotCancel();
       }}
     >
@@ -657,18 +835,18 @@ export default function ScreenOverlay() {
       {/* 选区边框 + 8 手柄 + 边框带拖动热区(内部让位给标注画布) */}
       {committed && (
         <>
-          <div style={{
+          <div data-screenshot-part="selection-border" style={{
             position: "absolute", left: sel!.x, top: sel!.y, width: sel!.width, height: sel!.height,
-            border: "1.5px solid #2563eb", pointerEvents: "none",
+            border: "1.5px solid #2563eb", pointerEvents: "none", boxSizing: "border-box",
             // 圆角与预览保持一致
             borderRadius: Math.min(cornerRadius, sel!.width / 2, sel!.height / 2),
           }} />
           {/* 边框带:四条 8px 热区贴边框内侧,拖动移动选区 */}
           {([
-            { key: "n", left: sel!.x + 10, top: sel!.y, width: sel!.width - 20, height: 8 },
-            { key: "s", left: sel!.x + 10, top: sel!.y + sel!.height - 8, width: sel!.width - 20, height: 8 },
-            { key: "w", left: sel!.x, top: sel!.y + 10, width: 8, height: sel!.height - 20 },
-            { key: "e", left: sel!.x + sel!.width - 8, top: sel!.y + 10, width: 8, height: sel!.height - 20 },
+            { key: "n", left: sel!.x + 10, top: sel!.y, width: Math.max(0, sel!.width - 20), height: 8 },
+            { key: "s", left: sel!.x + 10, top: sel!.y + sel!.height - 8, width: Math.max(0, sel!.width - 20), height: 8 },
+            { key: "w", left: sel!.x, top: sel!.y + 10, width: 8, height: Math.max(0, sel!.height - 20) },
+            { key: "e", left: sel!.x + sel!.width - 8, top: sel!.y + 10, width: 8, height: Math.max(0, sel!.height - 20) },
           ]).map((b) => (
             <div
               key={b.key}
@@ -685,7 +863,7 @@ export default function ScreenOverlay() {
               key={h.key}
               style={{
                 position: "absolute",
-                left: handlePos(sel, h.key).x - 5, top: handlePos(sel, h.key).y - 5,
+                left: handlePos(sel!, h.key).x - 5, top: handlePos(sel!, h.key).y - 5,
                 width: 10, height: 10, background: "#fff", border: "1.5px solid #2563eb",
                 borderRadius: 2, cursor: h.cursor, zIndex: 17,
               }}
@@ -752,11 +930,21 @@ export default function ScreenOverlay() {
       )}
 
       {/* 标注工具条(选区下方,确认后默认展开;属性面板随工具) */}
-      {committed && (
-        <div style={{ position: "absolute", left: sel!.x, top: sel!.y + sel!.height + 8, zIndex: 20 }}>
+      {committed && screenshotLayout && (
+        <div
+          ref={annotationToolbarRef}
+          style={{
+            position: "absolute",
+            left: screenshotLayout.annotation.x,
+            top: screenshotLayout.annotation.y,
+            zIndex: 20,
+          }}
+        >
           <AnnotationToolbar
             editor={annEditor}
             tool={tool ?? "select"}
+            maxWidth={screenshotLayout.annotation.maxWidth}
+            overflowMode={screenshotLayout.annotation.mode}
             onToolChange={setTool}
             config={annConfig}
             onConfigChange={(p) => setAnnConfig((prev) => ({ ...prev, ...p }))}
@@ -764,12 +952,19 @@ export default function ScreenOverlay() {
         </div>
       )}
 
-      {/* 操作条(选区右侧竖排,flashot 顺序:圆角/调整/取色 ┃ 复制/贴图/保存/长图 ┃ 关闭) */}
-      {committed && (
+      {/* 操作条(选区右侧竖排,flashot 顺序:圆角/取色/OCR ┃ 复制/贴图/保存/长图 ┃ 关闭) */}
+      {committed && screenshotLayout && (
         <ActionBar
-          x={sel!.x + sel!.width + 8}
-          y={sel!.y}
-          flipLeft={sel!.x + sel!.width + 56 > logicalSize.w}
+          barRef={(node) => { actionBarRef.current = node; }}
+          x={screenshotLayout.action.x}
+          y={screenshotLayout.action.y}
+          side={screenshotLayout.action.side}
+          railMaxHeight={Math.max(0, logicalSize.h - SCREENSHOT_LAYOUT.margin * 2)}
+          panelMaxWidth={Math.max(0, Math.min(
+            SCREENSHOT_LAYOUT.actionPanelMaxWidth,
+            logicalSize.w - SCREENSHOT_LAYOUT.margin * 2
+              - SCREENSHOT_LAYOUT.actionRailWidth - SCREENSHOT_LAYOUT.actionPanelGap,
+          ))}
           panel={sidePanel}
           onPanel={(p) => setSidePanel((cur) => (cur === p ? "none" : p))}
           cornerRadius={cornerRadius}
@@ -778,68 +973,264 @@ export default function ScreenOverlay() {
           onPin={() => void doPin()}
           onSave={() => void doSave()}
           onScroll={() => void doScroll()}
+          onOcr={() => void runOcr()}
+          ocrLoading={ocrState?.status === "loading"}
           onPick={startPicking}
           picking={picking}
           onCancel={() => void screenshotCancel()}
+        />
+      )}
+
+      {ocrState && (
+        <div
+          data-screenshot-part="ocr-overlay"
+          style={{
+            position: "fixed", inset: 0, zIndex: 100,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            padding: 24, boxSizing: "border-box",
+            background: "rgba(0,0,0,0.58)", cursor: "default", userSelect: "none",
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onMouseMove={(e) => e.stopPropagation()}
+          onMouseUp={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
+        >
+          <div
+            data-screenshot-part="ocr-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="screenshot-ocr-title"
+            tabIndex={-1}
+            autoFocus
+            style={{
+              width: "min(560px, calc(100vw - 32px))",
+              maxHeight: "calc(100dvh - 40px)",
+              display: "flex", flexDirection: "column",
+              background: "rgba(37,40,47,0.98)", color: "#e8ebf0",
+              border: "1px solid rgba(255,255,255,0.14)", borderRadius: 14,
+              boxShadow: "0 20px 56px rgba(0,0,0,0.58), inset 0 1px rgba(255,255,255,0.035)",
+              overflow: "hidden",
+              outline: "none", userSelect: "text",
+            }}
+            onContextMenu={(e) => e.stopPropagation()}
+          >
+            <div style={{
+              display: "flex", alignItems: "center", gap: 10,
+              padding: "13px 16px 12px", borderBottom: "1px solid rgba(255,255,255,0.09)",
+              userSelect: "none",
+            }}>
+              <Icon name="type" size={17} color="#60a5fa" />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div id="screenshot-ocr-title" style={{ fontSize: 14, lineHeight: 1.35, fontWeight: 600 }}>
+                  OCR 识别结果
+                </div>
+                {ocrState.status === "success" && (
+                  <div style={{ marginTop: 3, color: "#969eaa", fontSize: 11.5, fontVariantNumeric: "tabular-nums" }}>
+                    {ocrTextSummary(ocrState.text)}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                data-screenshot-part="ocr-close"
+                aria-label="关闭 OCR 识别结果（Esc）"
+                title="关闭（Esc）"
+                onClick={closeOcr}
+                style={{
+                  flex: "0 0 auto", display: "grid", placeItems: "center",
+                  width: 30, height: 30, padding: 0, border: 0, borderRadius: 8,
+                  color: "#a9b0bb", background: "transparent", cursor: "pointer",
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = "rgba(255,255,255,0.08)"; e.currentTarget.style.color = "#f3f4f6"; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = "#a9b0bb"; }}
+              >
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+
+            <div style={{
+              padding: 16, minHeight: 0, overflow: "hidden", boxSizing: "border-box",
+            }}>
+              {ocrState.status === "loading" && (
+                <div
+                  data-screenshot-part="ocr-loading"
+                  style={{
+                    minHeight: 124, display: "flex", alignItems: "center", justifyContent: "center",
+                    gap: 10, color: "#a9b0bb", fontSize: 13,
+                  }}
+                >
+                  <Icon name="spinner" size={18} className="spin" />
+                  <span>正在识别选区文字…</span>
+                </div>
+              )}
+              {ocrState.status === "success" && (
+                <>
+                  <div
+                    data-screenshot-part="ocr-result"
+                    aria-label="OCR 识别结果文本"
+                    aria-live="polite"
+                    style={{
+                      width: "100%", minHeight: 116, maxHeight: "min(44vh, 420px)",
+                      boxSizing: "border-box", overflowY: "auto",
+                      background: "rgba(255,255,255,0.035)", color: "#eef1f5",
+                      border: "1px solid rgba(255,255,255,0.10)", borderRadius: 10,
+                      padding: "13px 15px", outline: "none",
+                      fontFamily: isHexText(ocrState.text)
+                        ? "ui-monospace, SFMono-Regular, Consolas, monospace"
+                        : "inherit",
+                      fontSize: 14, lineHeight: 1.75,
+                      userSelect: "text", whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {ocrState.text.trim() ? ocrState.text : (
+                      <span style={{ display: "block", padding: "28px 0", textAlign: "center", color: "#89919d", fontFamily: "inherit" }}>
+                        选区内未检测到文字
+                      </span>
+                    )}
+                  </div>
+                  {ocrCopyError && (
+                    <div
+                      role="alert"
+                      style={{ marginTop: 9, color: "#fca5a5", fontSize: 12, userSelect: "none" }}
+                    >
+                      复制失败：{ocrCopyError}
+                    </div>
+                  )}
+                </>
+              )}
+              {ocrState.status === "error" && (
+                <div
+                  data-screenshot-part="ocr-error"
+                  role="alert"
+                  style={{
+                    minHeight: 124, display: "flex", flexDirection: "column",
+                    justifyContent: "center", gap: 8, padding: "0 2px",
+                  }}
+                >
+                  <div style={{ color: "#fca5a5", fontSize: 14, fontWeight: 600, userSelect: "none" }}>
+                    OCR 识别失败
+                  </div>
+                  <div style={{
+                    color: "#9ca3af", fontSize: 13, lineHeight: 1.6,
+                    whiteSpace: "pre-wrap", wordBreak: "break-word", userSelect: "text",
+                  }}>
+                    {ocrState.message}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div style={{
+              display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12,
+              padding: "11px 16px", borderTop: "1px solid rgba(255,255,255,0.09)", userSelect: "none",
+            }}>
+              <span style={{ color: "#929aa6", fontSize: 11.5, lineHeight: 1.35 }}>
+                {ocrState.status === "success" ? "Enter 复制 · Esc 关闭" : "Esc 关闭"}
+              </span>
+              {ocrState.status === "success" && (
+                <OcrButton
+                  part="ocr-copy"
+                  primary
+                  disabled={ocrCopying || !ocrState.text.trim()}
+                  onClick={() => void copyOcrText()}
+                >
+                  {ocrCopying ? (
+                    <><Icon name="spinner" size={14} className="spin" /> 复制中…</>
+                  ) : ocrCopied ? (
+                    <><Icon name="check" size={14} /> 已复制</>
+                  ) : (
+                    <><Icon name="copy" size={14} /> 复制文本</>
+                  )}
+                </OcrButton>
+              )}
+              {ocrState.status === "error" && (
+                <OcrButton part="ocr-retry" primary onClick={() => void runOcr()}>
+                  重试
+                </OcrButton>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 选区右侧竖排操作条:圆角/取色/OCR ┃ 复制/贴图/保存/长图 ┃ 关闭(侧面板弹在左侧) */
+function ActionBar(props: {
+  barRef: (node: HTMLDivElement | null) => void;
+  x: number; y: number; side: "right" | "left";
+  railMaxHeight: number; panelMaxWidth: number;
+  panel: "none" | "radius";
+  onPanel: (p: "none" | "radius") => void;
+  cornerRadius: number;
+  onCornerRadiusChange: (r: number) => void;
+  onCopy: () => void; onPin: () => void; onSave: () => void; onScroll: () => void;
+  onOcr: () => void; ocrLoading: boolean;
+  onPick: () => void; picking: boolean; onCancel: () => void;
+}) {
+  const { x, y, side, panel } = props;
+  return (
+    // 二级卡片跟随竖栏；竖栏在右时面板在右，竖栏翻到选区左侧时面板在更左侧。
+    <div
+      ref={props.barRef}
+      data-screenshot-part="action-bar"
+      data-side={side}
+      style={{
+        position: "absolute", left: x, top: y, zIndex: 30,
+        width: "max-content",
+        display: "flex", flexDirection: side === "left" ? "row-reverse" : "row",
+        alignItems: "flex-start", gap: SCREENSHOT_LAYOUT.actionPanelGap,
+      }}
+      onMouseDown={(e) => e.stopPropagation()} // 面板/按钮点击不冒泡(滑条不触发重选)
+    >
+      <FloatingToolRail maxHeight={props.railMaxHeight} dataPart="action-rail">
+        <FloatingToolButton icon="radius" label="圆角" active={panel === "radius"} onClick={() => props.onPanel("radius")} />
+        <FloatingToolButton icon="pipette" label="取色" active={props.picking} onClick={props.onPick} />
+        <FloatingToolButton icon="scrollShot" label="长截图(滚动拼接,结果自动复制)" onClick={props.onScroll} />
+        <FloatingToolButton
+          icon="type"
+          label="提取文字（OCR）"
+          dataPart="ocr-entry"
+          disabled={props.ocrLoading}
+          onClick={props.onOcr}
+        />
+        <FloatingToolDivider />
+        <FloatingToolButton icon="copy" label="复制 (Enter / Ctrl+C)" tone="primary" onClick={props.onCopy} />
+        <FloatingToolButton icon="pin" label="贴图置顶" onClick={props.onPin} />
+        <FloatingToolButton icon="save" label="另存为 (Ctrl+S)" tone="success" onClick={props.onSave} />
+        <FloatingToolDivider />
+        <FloatingToolButton icon="x" label="取消 (Esc)" tone="danger" onClick={props.onCancel} />
+      </FloatingToolRail>
+      {panel === "radius" && (
+        <RadiusPanel
+          value={props.cornerRadius}
+          onChange={props.onCornerRadiusChange}
+          maxWidth={props.panelMaxWidth}
         />
       )}
     </div>
   );
 }
 
-/** 选区右侧竖排操作条:圆角/取色 ┃ 复制/贴图/保存/长图 ┃ 关闭(侧面板弹在左侧) */
-function ActionBar(props: {
-  x: number; y: number; flipLeft: boolean;
-  panel: "none" | "radius";
-  onPanel: (p: "none" | "radius") => void;
-  cornerRadius: number;
-  onCornerRadiusChange: (r: number) => void;
-  onCopy: () => void; onPin: () => void; onSave: () => void; onScroll: () => void;
-  onPick: () => void; picking: boolean; onCancel: () => void;
+function RadiusPanel({
+  value, onChange, maxWidth,
+}: {
+  value: number; onChange: (r: number) => void; maxWidth: number;
 }) {
-  const { x, y, flipLeft, panel } = props;
+  const scrollable = maxWidth < 210;
   return (
-    // 二级卡片出现在操作条右侧(flipLeft 时翻到左侧)
     <div
+      data-screenshot-part="radius-panel"
       style={{
-        position: "absolute", left: flipLeft ? x - 50 : x, top: y, zIndex: 30,
-        display: "flex", flexDirection: flipLeft ? "row-reverse" : "row",
-        alignItems: "flex-start", gap: 6,
+        ...sidePanelStyle,
+        maxWidth,
+        boxSizing: "border-box",
+        ...(scrollable ? { overflowX: "auto", overflowY: "hidden", flexWrap: "nowrap" } : {}),
       }}
-      onMouseDown={(e) => e.stopPropagation()} // 面板/按钮点击不冒泡(滑条不触发重选)
     >
-      <div
-        style={{
-          display: "flex", flexDirection: "column", gap: 4,
-          width: "fit-content",
-          background: "rgba(30,30,30,0.85)", borderRadius: 10, padding: 5,
-          border: "1px solid rgba(255,255,255,0.1)",
-          boxShadow: "0 4px 24px rgba(0,0,0,0.4)", userSelect: "none",
-        }}
-        onContextMenu={(e) => e.preventDefault()}
-      >
-        <ActionIcon name="radius" tooltip="圆角" active={panel === "radius"} onClick={() => props.onPanel("radius")} />
-        <ActionIcon name="pipette" tooltip="取色" active={props.picking} onClick={props.onPick} />
-        <ActionIcon name="scrollShot" tooltip="长截图(滚动拼接,结果自动复制)" onClick={props.onScroll} />
-        <DividerH />
-        <ActionIcon name="copy" tooltip="复制 (Enter / Ctrl+C)" iconColor="#60a5fa" onClick={props.onCopy} />
-        <ActionIcon name="pin" tooltip="贴图置顶" onClick={props.onPin} />
-        <ActionIcon name="save" tooltip="另存为 (Ctrl+S)" iconColor="#4ade80" onClick={props.onSave} />
-        <DividerH />
-        <ActionIcon name="x" tooltip="取消 (Esc)" iconColor="#f87171" onClick={props.onCancel} />
-      </div>
-      {panel === "radius" && (
-        <RadiusPanel value={props.cornerRadius} onChange={props.onCornerRadiusChange} />
-      )}
-    </div>
-  );
-}
-
-const DividerH = () => <div style={{ height: 1, background: "rgba(255,255,255,0.15)", margin: "2px 4px" }} />;
-
-function RadiusPanel({ value, onChange }: { value: number; onChange: (r: number) => void }) {
-  return (
-    <div style={sidePanelStyle}>
       <span style={sideRowStyle as React.CSSProperties}>圆角</span>
       <input
         type="range" min={0} max={64} value={value}
@@ -855,36 +1246,45 @@ const sidePanelStyle: React.CSSProperties = {
   display: "flex", alignItems: "center", gap: 10, padding: "8px 12px",
   borderRadius: 10, background: "rgba(30,30,30,0.92)",
   border: "1px solid rgba(255,255,255,0.1)",
-  color: "#e5e7eb", fontSize: 12, boxShadow: "0 4px 16px rgba(0,0,0,0.4)",
+  color: "#e5e7eb", fontSize: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
   flexWrap: "wrap", width: "max-content", maxWidth: 260,
 };
 const sideRowStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 6 };
 
-function ActionIcon({
-  name, tooltip, onClick, iconColor, active,
+function OcrButton({
+  part, primary, disabled, onClick, children,
 }: {
-  name: Parameters<typeof Icon>[0]["name"];
-  tooltip: string; onClick: () => void; iconColor?: string; active?: boolean;
+  part: string; primary?: boolean; disabled?: boolean; onClick: () => void; children: React.ReactNode;
 }) {
   return (
-    <Tooltip title={tooltip} placement="right" mouseEnterDelay={0.15}>
-      <button
-        onClick={(e) => { e.stopPropagation(); onClick(); }}
-        onMouseDown={(e) => e.stopPropagation()}
-        style={{
-          width: 32, height: 32, borderRadius: 7, border: "none", cursor: "pointer",
-          // flashot 风格:仅激活态有填充;彩色操作按钮只给图标着色,无背景填充
-          background: active ? "#2563eb" : "transparent",
-          color: active ? "#fff" : iconColor ?? "rgba(255,255,255,0.78)",
-          display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
-        }}
-        onMouseEnter={(e) => { if (!active) e.currentTarget.style.background = "rgba(255,255,255,0.1)"; }}
-        onMouseLeave={(e) => { if (!active) e.currentTarget.style.background = "transparent"; }}
-      >
-        <Icon name={name} size={16} />
-      </button>
-    </Tooltip>
+    <button
+      type="button"
+      data-screenshot-part={part}
+      disabled={disabled}
+      onClick={onClick}
+      style={{
+        minWidth: 68, height: 34, padding: "0 14px", borderRadius: 8,
+        border: primary ? "1px solid transparent" : "1px solid rgba(255,255,255,0.14)",
+        background: primary ? "#2563eb" : "rgba(55,65,81,0.9)",
+        color: "#fff", fontSize: 13, fontFamily: "inherit",
+        display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7,
+        cursor: disabled ? "not-allowed" : "pointer", opacity: disabled ? 0.5 : 1,
+      }}
+    >
+      {children}
+    </button>
   );
+}
+
+function ocrTextSummary(text: string): string {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim()).length;
+  const characters = Array.from(text.replace(/\r?\n/g, "").trim()).length;
+  return `${lines} 行 · ${characters} 字`;
+}
+
+function isHexText(text: string): boolean {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((line) => line.length >= 12 && /^[\da-f]+$/i.test(line));
 }
 
 /// 区外变暗遮罩:单个 path + fill-rule=evenodd 挖出圆角选区。
@@ -999,17 +1399,6 @@ function handlePos(r: ScreenshotRect, key: HandleKey): { x: number; y: number } 
   }
 }
 
-function clampRect(r: ScreenshotRect, bound: { w: number; h: number }): ScreenshotRect {
-  const maxW = Math.max(MIN_SELECT, bound.w);
-  const maxH = Math.max(MIN_SELECT, bound.h);
-  return {
-    x: Math.min(Math.max(0, r.x), maxW - MIN_SELECT),
-    y: Math.min(Math.max(0, r.y), maxH - MIN_SELECT),
-    width: Math.min(r.width, maxW),
-    height: Math.min(r.height, maxH),
-  };
-}
-
 /** 8 向缩放:按拖动增量调整矩形(以原矩形为基准) */
 function resizeRect(
   drag: { startX: number; startY: number; orig: ScreenshotRect; handle: string },
@@ -1043,4 +1432,9 @@ function resizeRect(
     width: Math.min(r.width + shiftX, bound.w - cx),
     height: Math.min(r.height + shiftY, bound.h - cy),
   };
+}
+
+function ocrErrorText(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return String(error);
 }

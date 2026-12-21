@@ -1,22 +1,27 @@
-//! 剪贴板写入:专用线程 + OpenClipboard 竞争重试。
+//! 剪贴板写入:专用线程 + 一次性 OpenClipboard 探测。
 //!
 //! 约束(旧版 ClipboardWriter 踩坑):SetClipboardData 是跨进程 OLE 调用、
 //! 无超时,绝不能在 GUI 线程直接调用。回写历史条目时记录序列号,
 //! 监听端据此跳过回写。所有权移交系统,无需保活。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use super::{monitor, ClipboardGuard};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HGLOBAL, HANDLE};
+use windows::Win32::System::DataExchange::{
+    EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 /// 写入载荷(与 HistoryItem 内容一一对应)。
 #[derive(Debug, Clone)]
@@ -29,10 +34,26 @@ pub enum WritePayload {
     Image { png: Vec<u8> },
 }
 
+/// 只有确认尚未打开剪贴板时，手动粘贴才可以选择直接输入。
+pub(super) enum WriteOutcome {
+    Written(u32),
+    Busy(String),
+}
+
+impl WriteOutcome {
+    fn require_written(self) -> Result<(), String> {
+        match self {
+            Self::Written(_) => Ok(()),
+            Self::Busy(message) => Err(message),
+        }
+    }
+}
+
 struct Job {
     payload: WritePayload,
     skip_capture: bool,
-    reply: mpsc::Sender<Result<(), String>>,
+    initial_seq: u32,
+    reply: mpsc::Sender<Result<WriteOutcome, String>>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
 }
@@ -50,11 +71,98 @@ static WRITER_RX: OnceLock<Arc<Mutex<mpsc::Receiver<Job>>>> = OnceLock::new();
 static WRITER_GEN: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-/// 上一次历史条目回写的序列号。
-static LAST_HISTORY_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+const HISTORY_WRITE_MARKER_LIMIT: usize = 128;
+const HISTORY_WRITE_MARKER_TTL: Duration = Duration::from_secs(120);
+const CLEAR_HELPER_ARG: &str = "--nexclip-clipboard-clear";
+const MAX_CLEAR_TEXT_BYTES: usize = 8192;
+const MAX_CLEAR_HELPER_STDOUT_BYTES: u64 = 8;
+const CLEAR_HELPER_CLEARED: u8 = b'C';
+const CLEAR_HELPER_RETRY: u8 = b'T';
+const CLEAR_HELPER_ERROR: u8 = b'E';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearHelperStatus {
+    Cleared,
+    Retry,
+    Error,
+}
+
+impl ClearHelperStatus {
+    fn as_byte(self) -> u8 {
+        match self {
+            Self::Cleared => CLEAR_HELPER_CLEARED,
+            Self::Retry => CLEAR_HELPER_RETRY,
+            Self::Error => CLEAR_HELPER_ERROR,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            CLEAR_HELPER_CLEARED => Some(Self::Cleared),
+            CLEAR_HELPER_RETRY => Some(Self::Retry),
+            CLEAR_HELPER_ERROR => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// 历史条目内部回写的剪贴板序列号。保留近期多个值，避免监听去抖或并发写入
+/// 覆盖单一“最近序列号”，导致应用自身粘贴被重新捕获并置顶。
+#[derive(Default)]
+struct HistoryWriteRegistry {
+    entries: VecDeque<(u32, Instant)>,
+}
+
+impl HistoryWriteRegistry {
+    fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|(_, written_at)| now.duration_since(*written_at) <= HISTORY_WRITE_MARKER_TTL);
+    }
+
+    fn remember_at(&mut self, seq: u32, now: Instant) {
+        if seq == 0 {
+            return;
+        }
+        self.prune(now);
+        self.entries.retain(|(known, _)| *known != seq);
+        self.entries.push_back((seq, now));
+        while self.entries.len() > HISTORY_WRITE_MARKER_LIMIT {
+            self.entries.pop_front();
+        }
+    }
+
+    fn contains_at(&mut self, seq: u32, now: Instant) -> bool {
+        self.prune(now);
+        seq != 0 && self.entries.iter().any(|(known, _)| *known == seq)
+    }
+}
+
+static HISTORY_WRITE_SEQUENCES: OnceLock<Mutex<HistoryWriteRegistry>> = OnceLock::new();
+
+fn history_marker_format() -> u32 {
+    static FORMAT: OnceLock<u32> = OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe { register_format("NexClip.HistoryPlayback") })
+}
+
+pub(super) fn marked_history_playback(owner: windows::Win32::Foundation::HWND) -> bool {
+    !owner.is_invalid() && owner == monitor::listener_window()
+        && unsafe { IsClipboardFormatAvailable(history_marker_format()).is_ok() }
+}
+
+fn remember_history_write(seq: u32) {
+    let registry = HISTORY_WRITE_SEQUENCES.get_or_init(Default::default);
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remember_at(seq, Instant::now());
+}
 
 pub(crate) fn is_history_write(seq: u32) -> bool {
-    seq != 0 && seq == LAST_HISTORY_WRITE_SEQ.load(Ordering::SeqCst)
+    let registry = HISTORY_WRITE_SEQUENCES.get_or_init(Default::default);
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_at(seq, Instant::now())
 }
 
 /// 启动写入线程。
@@ -74,46 +182,72 @@ fn spawn_writer(generation: u64) {
     std::thread::Builder::new()
         .name("clipboard-writer".into())
         .spawn(move || {
-          struct WorkerGuard;
-          impl Drop for WorkerGuard { fn drop(&mut self) { WORKERS.fetch_sub(1, Ordering::SeqCst); } }
-          let _guard = WorkerGuard;
-          loop {
-            if WRITER_GEN.load(Ordering::SeqCst) != generation { return; }
-            let job = { rx.lock().unwrap_or_else(|p| p.into_inner()).recv() };
-            match job {
-                Ok(job) => {
-                    if WRITER_GEN.load(Ordering::SeqCst) != generation {
-                        if let Some(tx) = WRITER_TX.get() { let _ = tx.send(job); }
-                        return;
-                    }
-                    let result = if job.expired() { Err("写入请求已过期".into()) }
-                        else { unsafe { write(&job) } };
-                    let _ = job.reply.send(result);
+            struct WorkerGuard;
+            impl Drop for WorkerGuard {
+                fn drop(&mut self) {
+                    WORKERS.fetch_sub(1, Ordering::SeqCst);
                 }
-                Err(_) => return,
             }
-          }
+            let _guard = WorkerGuard;
+            loop {
+                if WRITER_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let job = { rx.lock().unwrap_or_else(|p| p.into_inner()).recv() };
+                match job {
+                    Ok(job) => {
+                        if WRITER_GEN.load(Ordering::SeqCst) != generation {
+                            if let Some(tx) = WRITER_TX.get() {
+                                let _ = tx.send(job);
+                            }
+                            return;
+                        }
+                        let result = if job.expired() {
+                            Err("写入请求已过期".into())
+                        } else {
+                            unsafe { write(&job) }
+                        };
+                        let _ = job.reply.send(result);
+                    }
+                    Err(_) => return,
+                }
+            }
         })
         .expect("剪贴板写入线程启动失败");
 }
 
 /// 提交一次写入,阻塞等待结果(带超时兜底,防止剪贴板被独占时调用方卡死)。
 pub fn submit(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, false)
+    enqueue(payload, timeout_ms, false)?.require_written()
 }
 
 /// 写回已有历史或已入库的远端内容,监听端不重复记录这次系统剪贴板写入。
 pub fn submit_history(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, true)
+    enqueue(payload, timeout_ms, true)?.require_written()
 }
 
-fn enqueue(payload: WritePayload, timeout_ms: u64, skip_capture: bool) -> Result<(), String> {
+pub(super) fn submit_for_paste(payload: WritePayload) -> Result<WriteOutcome, String> {
+    enqueue(payload, 3000, true)
+}
+
+fn enqueue(
+    payload: WritePayload,
+    timeout_ms: u64,
+    skip_capture: bool,
+) -> Result<WriteOutcome, String> {
     let tx = WRITER_TX.get().ok_or("写入线程未启动")?;
     let gen_before = WRITER_GEN.load(Ordering::SeqCst);
     let (reply_tx, reply_rx) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    tx.send(Job { payload, skip_capture, reply: reply_tx, deadline: Instant::now() + Duration::from_millis(timeout_ms), cancelled: cancelled.clone() })
-        .map_err(|_| "写入线程已退出")?;
+    tx.send(Job {
+        payload,
+        skip_capture,
+        initial_seq: unsafe { GetClipboardSequenceNumber() },
+        reply: reply_tx,
+        deadline: Instant::now() + Duration::from_millis(timeout_ms),
+        cancelled: cancelled.clone(),
+    })
+    .map_err(|_| "写入线程已退出")?;
     match reply_rx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
         Ok(r) => r,
         Err(_) => {
@@ -121,7 +255,16 @@ fn enqueue(payload: WritePayload, timeout_ms: u64, skip_capture: bool) -> Result
             // 超时:写入线程可能已卡死在 SetClipboardData 等跨进程调用里。
             // 世代未变(没有其他请求重生过)→ 生成新线程接管队列;旧线程留在
             // 内核等 owner 唤醒或进程退出释放剪贴板(强杀会泄漏打开的句柄)。
-            if WORKERS.load(Ordering::SeqCst) < 3 && WRITER_GEN.compare_exchange(gen_before, gen_before + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if WORKERS.load(Ordering::SeqCst) < 3
+                && WRITER_GEN
+                    .compare_exchange(
+                        gen_before,
+                        gen_before + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
                 log::warn!("剪贴板写入线程 {timeout_ms}ms 无响应,重生写入线程接管队列");
                 spawn_writer(gen_before + 1);
             }
@@ -130,31 +273,211 @@ fn enqueue(payload: WritePayload, timeout_ms: u64, skip_capture: bool) -> Result
     }
 }
 
-unsafe fn write(job: &Job) -> Result<(), String> {
+unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
     // Filesystem checks and image decoding happen before taking the global clipboard lock.
     let prepared = prepare(&job.payload)?;
-    if job.expired() { return Err("写入请求已过期".into()); }
-    // OpenClipboard 竞争重试:其他程序可能正持有剪贴板
-    let mut opened = false;
-    for _ in 0..10 {
-        if job.expired() { return Err("写入请求已过期".into()); }
-        if OpenClipboard(None).is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+    if job.expired() {
+        return Err("写入请求已过期".into());
     }
-    if !opened {
-        let owner = unsafe { crate::platform::monitor::clipboard_owner_name() }
-            .unwrap_or_else(|| "未知进程".into());
-        log::warn!("剪贴板打开失败(重试 10 次共 150ms),占用者: {owner}");
-        return Err("无法打开剪贴板(被其他程序独占)".into());
+    // UU 远控持有系统剪贴板时，重复 OpenClipboard 只会制造更多竞争。
+    // 失败后由看门狗低频探测恢复，当前请求立即转为 Busy。
+    if monitor::is_busy() {
+        let holder = monitor::clipboard_owner_name();
+        return Ok(WriteOutcome::Busy(monitor::busy_message(holder.as_deref())));
     }
+    let guard = ClipboardGuard::try_open();
+    if job.expired() {
+        return Err("写入请求已过期".into());
+    }
+    let Some(_guard) = guard else {
+        let holder = monitor::clipboard_owner_name();
+        let message = monitor::busy_message(holder.as_deref());
+        log::warn!("剪贴板写入等待超时，{message}");
+        return Ok(WriteOutcome::Busy(message));
+    };
+    if GetClipboardSequenceNumber() != job.initial_seq {
+        return Err("等待期间剪贴板内容已更新，请重试".into());
+    }
+    let mut written_seq = write_locked(&prepared)?;
+    if job.skip_capture {
+        // A synthesized format can change the sequence again while a paste target reads it.
+        // Keep the marker and the data under the same clipboard lock.
+        if set_data(history_marker_format(), &[1]).is_ok() { written_seq = GetClipboardSequenceNumber(); }
+        remember_history_write(written_seq);
+    }
+    // Windows may publish the final clipboard sequence while CloseClipboard runs.
+    // After releasing the lock, only trust a changed sequence if our
+    // listener window is still the owner. That keeps a racing external copy recordable.
+    drop(_guard);
+    let committed_seq = GetClipboardSequenceNumber();
+    let still_owned_by_writer =
+        GetClipboardOwner().is_ok_and(|owner| owner == monitor::listener_window());
+    if job.skip_capture && still_owned_by_writer && committed_seq != written_seq {
+        remember_history_write(committed_seq);
+    }
+    let validation_seq = committed_sequence(written_seq, committed_seq, still_owned_by_writer);
+    Ok(WriteOutcome::Written(validation_seq))
+}
 
-    let result = if job.expired() { Err("写入请求已过期".into()) }
-        else { write_locked(&prepared, job.skip_capture) };
-    let _ = CloseClipboard();
-    result
+fn committed_sequence(written_seq: u32, committed_seq: u32, still_owned_by_writer: bool) -> u32 {
+    if committed_seq == written_seq || still_owned_by_writer {
+        committed_seq
+    } else {
+        // Another process replaced the clipboard after our write. Keep the original
+        // sequence so paste::inject detects the race and cancels instead of pasting it.
+        written_seq
+    }
+}
+
+fn normalized_clear_text(text: &str) -> &str {
+    text.trim_end_matches(['\0', '\r', '\n'])
+}
+
+fn should_clear_sensitive_clipboard(
+    expected_seq: u32,
+    current_seq: u32,
+    expected_text: &str,
+    current_text: &str,
+) -> bool {
+    if expected_seq == 0 || current_seq != expected_seq {
+        return false;
+    }
+    let expected = normalized_clear_text(expected_text);
+    !expected.is_empty() && expected == normalized_clear_text(current_text)
+}
+
+/// 只有系统剪贴板序列号和文本内容都保持不变时才清空，防止误删随后复制的新内容。
+pub(crate) fn clear_clipboard_if_unchanged(
+    expected_seq: u32,
+    expected_text: &str,
+) -> Result<bool, String> {
+    let expected = normalized_clear_text(expected_text);
+    if expected_seq == 0 || expected.is_empty() || monitor::is_busy() {
+        return Ok(false);
+    }
+    if expected.len() > MAX_CLEAR_TEXT_BYTES {
+        return Err("敏感剪贴板清除文本超出长度上限".into());
+    }
+    if unsafe { GetClipboardSequenceNumber() } != expected_seq {
+        return Ok(false);
+    }
+    let sequence = expected_seq.to_string();
+    let output = match super::run_clipboard_child(
+        &[CLEAR_HELPER_ARG, &sequence],
+        Some(expected.as_bytes()),
+        MAX_CLEAR_HELPER_STDOUT_BYTES,
+    ) {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(false),
+        Err(error) => return Err(format!("启动敏感剪贴板清除子进程失败: {error}")),
+    };
+    match decode_clear_helper_status(&output)? {
+        ClearHelperStatus::Cleared => Ok(true),
+        ClearHelperStatus::Retry => Ok(false),
+        ClearHelperStatus::Error => Err("敏感剪贴板清除子进程报告异常".into()),
+    }
+}
+
+fn parse_clear_helper_text(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() > MAX_CLEAR_TEXT_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let normalized = normalized_clear_text(text);
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// 由 main.rs 在独立子进程中调用；敏感文本只通过 stdin 传入。
+pub fn run_clipboard_clear_helper(expected_seq: u32) -> i32 {
+    let status = clear_clipboard_in_helper(expected_seq);
+    match write_clear_helper_status(status) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+fn clear_clipboard_in_helper(expected_seq: u32) -> ClearHelperStatus {
+    if expected_seq == 0 {
+        return ClearHelperStatus::Error;
+    }
+    let mut input = Vec::new();
+    let stdin = std::io::stdin();
+    if stdin
+        .lock()
+        .take((MAX_CLEAR_TEXT_BYTES + 1) as u64)
+        .read_to_end(&mut input)
+        .is_err()
+    {
+        return ClearHelperStatus::Error;
+    }
+    let Some(expected) = parse_clear_helper_text(&input) else {
+        return ClearHelperStatus::Error;
+    };
+    // 子进程没有监听窗口，ClipboardGuard 以 NULL owner 打开剪贴板；
+    // 清空后 GetClipboardOwner 为 NULL，而主进程路径会保留监听窗口 owner。
+    let Some(_guard) = ClipboardGuard::try_open() else {
+        return ClearHelperStatus::Retry;
+    };
+    unsafe {
+        if GetClipboardSequenceNumber() != expected_seq {
+            return ClearHelperStatus::Retry;
+        }
+        let Some(current_text) = read_clipboard_text_locked() else {
+            return ClearHelperStatus::Retry;
+        };
+        if !should_clear_sensitive_clipboard(
+            expected_seq,
+            GetClipboardSequenceNumber(),
+            expected,
+            &current_text,
+        ) {
+            return ClearHelperStatus::Retry;
+        }
+        match EmptyClipboard() {
+            Ok(()) => ClearHelperStatus::Cleared,
+            Err(_) => ClearHelperStatus::Error,
+        }
+    }
+}
+
+fn write_clear_helper_status(status: ClearHelperStatus) -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    stdout.lock().write_all(&[status.as_byte()])
+}
+
+fn decode_clear_helper_status(bytes: &[u8]) -> Result<ClearHelperStatus, String> {
+    let [status] = bytes else {
+        return Err("敏感剪贴板清除子进程返回状态长度异常".into());
+    };
+    ClearHelperStatus::from_byte(*status).ok_or_else(|| "敏感剪贴板清除子进程返回无效状态".into())
+}
+
+unsafe fn read_clipboard_text_locked() -> Option<String> {
+    if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+        return None;
+    }
+    let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+    if handle.0.is_null() {
+        return None;
+    }
+    let hglobal = HGLOBAL(handle.0);
+    let size = GlobalSize(hglobal);
+    if size < std::mem::size_of::<u16>() {
+        return None;
+    }
+    let pointer = GlobalLock(hglobal);
+    if pointer.is_null() {
+        return None;
+    }
+    let units = std::slice::from_raw_parts(pointer as *const u16, size / 2);
+    let end = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..end]);
+    let _ = GlobalUnlock(hglobal);
+    Some(text)
 }
 
 fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
@@ -190,12 +513,15 @@ fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
         }
         WritePayload::Image { png } => {
             let dib = png_to_dib(png)?;
-            Ok(vec![(unsafe { register_format("PNG") }, png.clone()), (8, dib)])
+            Ok(vec![
+                (unsafe { register_format("PNG") }, png.clone()),
+                (8, dib),
+            ])
         }
     }
 }
 
-unsafe fn write_locked(formats: &[(u32, Vec<u8>)], skip_capture: bool) -> Result<(), String> {
+unsafe fn write_locked(formats: &[(u32, Vec<u8>)]) -> Result<u32, String> {
     EmptyClipboard().map_err(|e| e.to_string())?;
     let mut written = false;
     let mut last_error = String::new();
@@ -205,11 +531,11 @@ unsafe fn write_locked(formats: &[(u32, Vec<u8>)], skip_capture: bool) -> Result
             Err(e) => last_error = e,
         }
     }
-    if skip_capture && written {
-        // 必须在释放剪贴板之前记录,避免误标随后由其他应用写入的序列号。
-        LAST_HISTORY_WRITE_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
+    if !written {
+        return Err(last_error);
     }
-    if written { Ok(()) } else { Err(last_error) }
+    let seq = GetClipboardSequenceNumber();
+    Ok(seq)
 }
 
 /// 把字节块放入剪贴板(GlobalAlloc + SetClipboardData,所有权移交系统)。
@@ -280,7 +606,7 @@ fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, String> {
             let idx = y * w as usize * 4 + x * 4;
             out.push(raw[idx + 2]); // B
             out.push(raw[idx + 1]); // G
-            out.push(raw[idx]);     // R
+            out.push(raw[idx]); // R
             out.push(raw[idx + 3]); // A
         }
     }
@@ -291,9 +617,12 @@ fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, String> {
 pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
     use image::ImageDecoder;
     // The codec handles extended headers, palettes, bitfields and top-down DIBs.
-    let mut decoder = image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(dib))
+    let mut decoder =
+        image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(dib))
+            .map_err(|e| e.to_string())?;
+    decoder
+        .set_limits(image::Limits::default())
         .map_err(|e| e.to_string())?;
-    decoder.set_limits(image::Limits::default()).map_err(|e| e.to_string())?;
     let img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png)
@@ -306,12 +635,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_echo_does_not_suppress_the_next_external_sequence() {
-        LAST_HISTORY_WRITE_SEQ.store(41, Ordering::SeqCst);
-        assert!(is_history_write(41));
-        assert!(!is_history_write(42));
-        assert!(!is_history_write(0));
-        LAST_HISTORY_WRITE_SEQ.store(0, Ordering::SeqCst);
+    fn history_echo_registry_keeps_multiple_sequences_and_allows_external_copy() {
+        let mut registry = HistoryWriteRegistry::default();
+        let now = Instant::now();
+        registry.remember_at(41, now);
+        registry.remember_at(42, now);
+
+        assert!(registry.contains_at(41, now));
+        assert!(registry.contains_at(42, now));
+        // Copying identical content from another app receives a new sequence.
+        assert!(!registry.contains_at(43, now));
+        assert!(!registry.contains_at(0, now));
+    }
+
+    #[test]
+    fn history_echo_registry_expires_old_sequences() {
+        let mut registry = HistoryWriteRegistry::default();
+        let now = Instant::now();
+        registry.remember_at(41, now);
+
+        assert!(!registry.contains_at(41, now + HISTORY_WRITE_MARKER_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn clipboard_sequence_after_close_is_used_only_while_still_owned() {
+        assert_eq!(committed_sequence(41, 42, true), 42);
+        assert_eq!(committed_sequence(41, 41, false), 41);
+        assert_eq!(committed_sequence(41, 42, false), 41);
+    }
+
+    #[test]
+    fn sensitive_clear_requires_same_sequence_and_same_normalized_text() {
+        assert!(should_clear_sensitive_clipboard(
+            41,
+            41,
+            "验证码: 123456",
+            "验证码: 123456\r\n"
+        ));
+        assert!(!should_clear_sensitive_clipboard(
+            41,
+            42,
+            "验证码: 123456",
+            "验证码: 123456"
+        ));
+        assert!(!should_clear_sensitive_clipboard(
+            41,
+            41,
+            "验证码: 123456",
+            "验证码: 654321"
+        ));
+        assert!(!should_clear_sensitive_clipboard(0, 0, "x", "x"));
+        assert!(!should_clear_sensitive_clipboard(41, 41, "", ""));
+    }
+
+    #[test]
+    fn clear_helper_status_protocol_rejects_unknown_or_malformed_results() {
+        for status in [
+            ClearHelperStatus::Cleared,
+            ClearHelperStatus::Retry,
+            ClearHelperStatus::Error,
+        ] {
+            assert_eq!(decode_clear_helper_status(&[status.as_byte()]), Ok(status));
+        }
+        assert!(decode_clear_helper_status(&[]).is_err());
+        assert!(decode_clear_helper_status(&[b'C', b'T']).is_err());
+        assert!(decode_clear_helper_status(&[b'X']).is_err());
+    }
+
+    #[test]
+    fn clear_helper_text_validation_normalizes_and_bounds_stdin() {
+        assert_eq!(
+            parse_clear_helper_text("验证码: 123456\r\n\0".as_bytes()),
+            Some("验证码: 123456")
+        );
+        assert!(parse_clear_helper_text(b"").is_none());
+        assert!(parse_clear_helper_text(b"\r\n\0").is_none());
+        assert!(parse_clear_helper_text(&[0xff, 0xfe]).is_none());
+        assert!(parse_clear_helper_text(&vec![b'a'; MAX_CLEAR_TEXT_BYTES + 1]).is_none());
     }
 
     #[test]
@@ -325,16 +725,31 @@ mod tests {
         }
         dib.extend_from_slice(&pixels);
         let png = dib_to_png(&dib).unwrap();
-        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8().get_pixel(0, 0).0, [0, 0, 7, 255]);
+        assert_eq!(
+            image::load_from_memory(&png)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(0, 0)
+                .0,
+            [0, 0, 7, 255]
+        );
     }
 
     #[test]
     fn cancelled_or_timed_out_job_is_not_eligible_to_write() {
         let (reply, _) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut job = Job { payload: WritePayload::Text { text: "hello".into(), html: None },
+        let mut job = Job {
+            payload: WritePayload::Text {
+                text: "hello".into(),
+                html: None,
+            },
             skip_capture: false,
-            reply, deadline: Instant::now() + Duration::from_secs(1), cancelled: cancel.clone() };
+            initial_seq: 0,
+            reply,
+            deadline: Instant::now() + Duration::from_secs(1),
+            cancelled: cancel.clone(),
+        };
         assert!(!job.expired());
         cancel.store(true, Ordering::SeqCst);
         assert!(job.expired());
@@ -345,14 +760,24 @@ mod tests {
 
     #[test]
     fn broken_image_is_rejected_before_clipboard_is_emptied() {
-        assert!(prepare(&WritePayload::Image { png: b"invalid".to_vec() }).is_err());
+        assert!(prepare(&WritePayload::Image {
+            png: b"invalid".to_vec()
+        })
+        .is_err());
     }
 
     fn make_dib(width: usize, height: usize, bpp: usize, bottom_up: bool) -> Vec<u8> {
         let mut d = Vec::new();
         d.extend_from_slice(&40u32.to_le_bytes());
         d.extend_from_slice(&(width as i32).to_le_bytes());
-        d.extend_from_slice(&(if bottom_up { height as i32 } else { -(height as i32) }).to_le_bytes());
+        d.extend_from_slice(
+            &(if bottom_up {
+                height as i32
+            } else {
+                -(height as i32)
+            })
+            .to_le_bytes(),
+        );
         d.extend_from_slice(&1u16.to_le_bytes());
         d.extend_from_slice(&(bpp as u16).to_le_bytes());
         d.extend_from_slice(&0u32.to_le_bytes());
@@ -430,7 +855,7 @@ mod tests {
         buf.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 1); // fWide
-        // 尾部双 \0
+                                                                            // 尾部双 \0
         let n = buf.len();
         assert_eq!(&buf[n - 4..], &[0, 0, 0, 0]);
     }

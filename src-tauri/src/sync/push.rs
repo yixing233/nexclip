@@ -23,6 +23,8 @@ use tokio_tungstenite::tungstenite::Message;
 pub enum PushEvent {
     EntryReceived(serde_json::Value),
     FileTransferred(serde_json::Value),
+    FileTransferOffer(serde_json::Value),
+    FileTransferResponded(serde_json::Value),
     FileDeleted(String),
     DevicesChanged,
 }
@@ -56,6 +58,8 @@ pub struct ConnParams {
     pub platform: String,
     pub version: String,
     pub token: String,
+    /// 本机 P2P 文件接收端口(0 = 未启用)
+    pub transfer_port: u16,
 }
 
 /// 推送客户端命令。
@@ -108,7 +112,7 @@ fn ws_base(server_url: &str) -> String {
 /// 原生 WS 模式的注册 URL(携带非敏感登记信息)
 fn build_ws_url(
     server_url: &str, device_id: &str, device_name: &str,
-    platform: &str, version: &str,
+    platform: &str, version: &str, transfer_port: u16,
 ) -> String {
     let mut url = format!(
         "{}/hubs/clipboard?deviceId={}",
@@ -123,6 +127,9 @@ fn build_ws_url(
     }
     if !version.trim().is_empty() {
         url += &format!("&version={}", urlencode(version));
+    }
+    if transfer_port > 0 {
+        url += &format!("&transferPort={transfer_port}");
     }
     url
 }
@@ -170,6 +177,11 @@ async fn negotiate(
         "{}/hubs/clipboard/negotiate?negotiateVersion=1",
         http_origin(&params.server_url)
     );
+    let url = if params.transfer_port > 0 {
+        format!("{url}&transferPort={}", params.transfer_port)
+    } else {
+        url
+    };
     let resp = http
         .post(&url)
         .header("X-Device-Id", &params.device_id)
@@ -221,6 +233,8 @@ async fn handle_signalr_frame(
             let pe = match target {
                 "ClipboardUpdated" => PushEvent::EntryReceived(arg0),
                 "FileTransferred" => PushEvent::FileTransferred(arg0),
+                "FileTransferOffer" => PushEvent::FileTransferOffer(arg0),
+                "FileTransferResponded" => PushEvent::FileTransferResponded(arg0),
                 "FileDeleted" => {
                     PushEvent::FileDeleted(arg0.as_str().unwrap_or_default().to_string())
                 }
@@ -247,12 +261,15 @@ async fn pump_signalr(
     event_tx: mpsc::Sender<PushEvent>,
     state_tx: mpsc::Sender<PushState>,
 ) -> Result<(), String> {
-    let url = format!(
+    let mut url = format!(
         "{}/hubs/clipboard?id={}&deviceId={}",
         ws_base(&params.server_url),
         urlencode(conn_id),
         urlencode(&params.device_id)
     );
+    if params.transfer_port > 0 {
+        url += &format!("&transferPort={}", params.transfer_port);
+    }
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     apply_auth_headers(&mut request, &params)?;
 
@@ -364,7 +381,7 @@ async fn pump_native(
 ) -> Result<(), String> {
     let url = build_ws_url(
         &params.server_url, &params.device_id, &params.device_name,
-        &params.platform, &params.version,
+        &params.platform, &params.version, params.transfer_port,
     );
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
     apply_auth_headers(&mut request, &params)?;
@@ -395,6 +412,8 @@ async fn pump_native(
                             let pe = match event {
                                 "ClipboardUpdated" => PushEvent::EntryReceived(data),
                                 "FileTransferred" => PushEvent::FileTransferred(data),
+                                "FileTransferOffer" => PushEvent::FileTransferOffer(data),
+                                "FileTransferResponded" => PushEvent::FileTransferResponded(data),
                                 "FileDeleted" => PushEvent::FileDeleted(
                                     data.as_str().unwrap_or_default().to_string(),
                                 ),
@@ -525,11 +544,11 @@ mod tests {
     #[test]
     fn ws_url_building() {
         assert_eq!(
-            build_ws_url("http://127.0.0.1:5033", "dev1", "我的电脑", "Windows", "1.0"),
-            "ws://127.0.0.1:5033/hubs/clipboard?deviceId=dev1&deviceName=%E6%88%91%E7%9A%84%E7%94%B5%E8%84%91&platform=Windows&version=1.0"
+            build_ws_url("http://127.0.0.1:5033", "dev1", "我的电脑", "Windows", "1.0", 40404),
+            "ws://127.0.0.1:5033/hubs/clipboard?deviceId=dev1&deviceName=%E6%88%91%E7%9A%84%E7%94%B5%E8%84%91&platform=Windows&version=1.0&transferPort=40404"
         );
         assert_eq!(
-            build_ws_url("https://nexclip.example.com", "d", "", "", ""),
+            build_ws_url("https://nexclip.example.com", "d", "", "", "", 0),
             "wss://nexclip.example.com/hubs/clipboard?deviceId=d"
         );
     }

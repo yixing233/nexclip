@@ -1,71 +1,224 @@
 // 贴图工具条窗口(独立窗口,label = pin-tools-{id})。
-// 参考 flashot src/pin/PinControls.tsx:40px 宽竖排、32x32 图标按钮、颜色语义。
+// 参考 flashot src/pin/PinControls.tsx:44px 宽竖排、32x32 图标按钮、颜色语义。
 //
-// 窗口实际宽 160px = 左侧 40px 可见竖条 + 右侧 120px 透明区。
+// 常规窗口宽 160px = 左侧 44px 可见竖条 + 右侧 116px 透明区。编辑时窗口扩展承载标注工具栏。
 // 这样做的原因:WebView 窗口内的内容无法渲染到窗口边界之外,
-// antd/portal tooltip 在 40px 窗口里必然被裁剪。加宽透明区后,
+// antd/portal tooltip 在窄窗口里容易被裁剪。加宽透明区后,
 // tooltip 自绘在透明区内即可完整显示,视觉上仍是"竖条 + 悬浮气泡"。
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Icon, type IconName } from "../icons";
+import { removePinFromGroup } from "../utils/pinGroups";
+import { FloatingToolButton, FloatingToolDivider, FloatingToolRail } from "../components/FloatingToolRail";
+import AnnotationToolbar from "../components/annotation/Toolbar";
+import { DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
 
 const SCALES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 /// 可见竖条宽度(与 Rust TOOLS_W 中的左半部分对应)
-const RAIL_W = 40;
-const RAIL_H = 240;
+const RAIL_W = 44;
+const RAIL_H = 256;
+type PinCommand = "commit" | "cancel" | "undo" | "redo";
+
+type AnnotationState = {
+  tool: Tool;
+  config: AnnotationConfig;
+  canUndo: boolean;
+  canRedo: boolean;
+};
+
+type PinToolsState = {
+  revision: number;
+  visible: boolean;
+  editing: boolean;
+  scaleMenuOpen: boolean;
+};
 
 function pinIdFromToolsLabel(label: string): string | null {
   const m = /^pin-tools-(.+)$/.exec(label);
   return m ? m[1] : null;
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement
+    && (target.tagName === "INPUT"
+      || target.tagName === "TEXTAREA"
+      || target.tagName === "SELECT"
+      || target.isContentEditable);
+}
+
 export default function PinTools() {
   const pinId = pinIdFromToolsLabel(getCurrentWindow().label);
-  const [scaleMenu, setScaleMenu] = useState(false);
+  const [toolsState, setToolsState] = useState<PinToolsState | null>(null);
+  const [presentedRevision, setPresentedRevision] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [tip, setTip] = useState<{ text: string; y: number } | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [annotationTool, setAnnotationTool] = useState<Tool>("select");
+  const [annotationConfig, setAnnotationConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
+  const [annotationHistory, setAnnotationHistory] = useState({ canUndo: false, canRedo: false });
+  const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [adjustOpen, setAdjustOpen] = useState(false);
   const [adj, setAdj] = useState({ grayscale: false, brightness: 0, contrast: 0, saturation: 0 });
   const copiedTimer = useRef<number | undefined>(undefined);
+  const stateRef = useRef<PinToolsState | null>(null);
+  const requestedRevisionRef = useRef<number | null>(null);
 
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
-  // 编辑态回调(贴图窗口退出编辑时同步按钮状态)
+  const acceptToolsState = (next: PinToolsState, fromSnapshot = false) => {
+    const current = stateRef.current;
+    if (current && next.revision < current.revision) return;
+    if (fromSnapshot && current && next.revision === current.revision) return;
+    stateRef.current = next;
+    setToolsState(next);
+  };
+
+  // 先监听状态事件，再查询快照，避免启动阶段漏掉更早的 revision。
   useEffect(() => {
-    const un = listen<boolean>("pin:edit-state", ({ payload }) => setEditing(payload));
+    if (!pinId) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      unlisten = await listen<PinToolsState>("pin:tools-state", ({ payload }) => {
+        if (!disposed) acceptToolsState(payload);
+      });
+      if (disposed) {
+        unlisten();
+        return;
+      }
+      try {
+        const snapshot = await invoke<PinToolsState>("pin_tools_state", { pinId });
+        if (!disposed) acceptToolsState(snapshot, true);
+      } catch (error) {
+        console.error("[贴图工具条] 状态恢复失败", error);
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinId]);
+
+  const visible = toolsState?.visible ?? false;
+  const editing = toolsState?.editing ?? false;
+  const scaleMenu = toolsState?.scaleMenuOpen ?? false;
+  const stateRevision = toolsState?.revision ?? null;
+  const ready = Boolean(visible && stateRevision !== null && presentedRevision === stateRevision);
+
+  useLayoutEffect(() => {
+    if (!pinId || stateRevision === null) return;
+    if (!visible) {
+      requestedRevisionRef.current = null;
+      setPresentedRevision((current) => (current === null ? current : null));
+      return;
+    }
+
+    const revision = stateRevision;
+    if (presentedRevision === revision || requestedRevisionRef.current === revision) return;
+    requestedRevisionRef.current = revision;
+    let cancelled = false;
+    let firstRaf = 0;
+    let secondRaf = 0;
+    let cancelViewportWait: (() => void) | null = null;
+
+    const waitForPaintedFrames = () => new Promise<void>((resolve) => {
+      firstRaf = window.requestAnimationFrame(() => {
+        secondRaf = window.requestAnimationFrame(() => resolve());
+      });
+    });
+
+    void (async () => {
+      try {
+        // 绘制一帧隐藏的新模式布局，再调整原生窗口，避免显示上一帧的竖栏。
+        await waitForPaintedFrames();
+        if (cancelled) return;
+        const presented = await invoke<boolean>("pin_tools_present", { pinId, revision });
+        if (cancelled || !presented) return;
+        // 原生 resize 可能晚于 IPC 返回，等窗口切到目标方向后再解锁绘制。
+        await new Promise<void>((resolve) => {
+          const matchesMode = () => editing
+            ? window.innerWidth >= window.innerHeight
+            : window.innerHeight >= window.innerWidth;
+          if (matchesMode()) {
+            resolve();
+            return;
+          }
+
+          const finish = () => {
+            window.removeEventListener("resize", onResize);
+            if (cancelViewportWait === finish) cancelViewportWait = null;
+            resolve();
+          };
+          const onResize = () => {
+            if (matchesMode()) finish();
+          };
+          cancelViewportWait = finish;
+          window.addEventListener("resize", onResize);
+        });
+        if (cancelled) return;
+        setViewport({ width: window.innerWidth, height: window.innerHeight });
+        await waitForPaintedFrames();
+        if (cancelled) return;
+        setPresentedRevision(revision);
+      } catch (error) {
+        console.error("[贴图工具条] 展示失败", error);
+      } finally {
+        if (requestedRevisionRef.current === revision) requestedRevisionRef.current = null;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      cancelViewportWait?.();
+      cancelViewportWait = null;
+      if (firstRaf) window.cancelAnimationFrame(firstRaf);
+      if (secondRaf) window.cancelAnimationFrame(secondRaf);
+      if (requestedRevisionRef.current === revision) requestedRevisionRef.current = null;
+    };
+  }, [pinId, stateRevision, visible, presentedRevision]);
+
+  useEffect(() => {
+    const updateViewport = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener("resize", updateViewport);
+    return () => window.removeEventListener("resize", updateViewport);
+  }, []);
+
+  useEffect(() => {
+    if (!editing) return;
+    setAdjustOpen(false);
+    setTip(null);
+  }, [editing]);
+
+  useEffect(() => {
+    const unState = listen<AnnotationState>("pin:annotation-state", ({ payload }) => {
+      setAnnotationTool(payload.tool);
+      setAnnotationConfig(payload.config);
+      setAnnotationHistory({ canUndo: payload.canUndo, canRedo: payload.canRedo });
+    });
+    const unHistory = listen<{ canUndo: boolean; canRedo: boolean }>("pin:annotation-history", ({ payload }) => {
+      setAnnotationHistory(payload);
+    });
+    return () => {
+      void unState.then((unlisten) => unlisten());
+      void unHistory.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    const un = listen<string>("pin:tools-action", ({ payload }) => {
+      if (payload !== "adjust") return;
+      setAdjustOpen(true);
+      if (pinId) {
+        void invoke("pin_tools_scale_menu", { pinId, open: false }).catch(() => {});
+        void getCurrentWindow().emitTo(`pin-${pinId}`, "pin:tools-action-ack", "adjust").catch(() => {});
+      }
+    });
     return () => { void un.then((f) => f()); };
   }, []);
 
-  const toggleEdit = () => {
-    const next = !editing;
-    setEditing(next);
-    // 编辑态下工具条保持可见(否则鼠标一动就找不到"完成"按钮)
-    void invoke("pin_edit_state", { pinId, editing: next }).catch(() => {});
-  };
-
-  // 缩放菜单展开时窗口变高(菜单在竖条内部展开)
-  useEffect(() => {
-    void (async () => {
-      const win = getCurrentWindow();
-      const sf = await win.scaleFactor();
-      const height = scaleMenu ? RAIL_H + SCALES.length * 26 + 8 : RAIL_H;
-      void win
-        .setSize(
-          new (await import("@tauri-apps/api/dpi")).PhysicalSize(
-            Math.round(160 * sf),
-            Math.round(height * sf),
-          ),
-        )
-        .catch(() => {});
-    })();
-  }, [scaleMenu]);
-
-  if (!pinId) return null;
-
   const doCopy = async () => {
+    if (!pinId) return;
     try {
       await invoke("pin_copy", { pinId });
       setCopied(true);
@@ -76,89 +229,195 @@ export default function PinTools() {
     }
   };
 
+  const sendPinCommand = (command: PinCommand) => {
+    if (!pinId) return;
+    void getCurrentWindow().emitTo(`pin-${pinId}`, "pin:command", command).catch(() => {});
+  };
+
+  const closePin = () => {
+    if (!pinId) return;
+    removePinFromGroup(pinId);
+    void invoke("pin_close", { pinId }).catch(() => {});
+  };
+
+  const toggleEdit = () => {
+    if (!pinId) return;
+    if (editing) {
+      sendPinCommand("commit");
+      return;
+    }
+    setAdjustOpen(false);
+    setTip(null);
+    // 编辑态下工具条保持可见(否则鼠标一动就找不到"完成"按钮)
+    void invoke("pin_edit_state", { pinId, editing: true }).catch(() => {});
+  };
+
+  const changeAnnotationTool = (nextTool: Tool) => {
+    setAnnotationTool(nextTool);
+    void getCurrentWindow().emitTo(`pin-${pinId}`, "pin:annotation-tool", nextTool).catch(() => {});
+  };
+
+  const changeAnnotationConfig = (patch: Partial<AnnotationConfig>) => {
+    setAnnotationConfig((current) => ({ ...current, ...patch }));
+    void getCurrentWindow().emitTo(`pin-${pinId}`, "pin:annotation-config", patch).catch(() => {});
+  };
+
+  // 独立工具条窗口通常持有键盘焦点，快捷键需在此完整处理。
+  useEffect(() => {
+    if (!pinId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (editing) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          sendPinCommand("cancel");
+        } else if (mod && !e.altKey && e.key === "Enter") {
+          e.preventDefault();
+          sendPinCommand("commit");
+        } else if (mod && !e.altKey && key === "z") {
+          e.preventDefault();
+          sendPinCommand(e.shiftKey ? "redo" : "undo");
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePin();
+      } else if (!mod && !e.altKey && key === "e") {
+        e.preventDefault();
+        toggleEdit();
+      } else if (mod && !e.altKey && key === "c") {
+        e.preventDefault();
+        void doCopy();
+      } else if (mod && !e.altKey && key === "s") {
+        e.preventDefault();
+        void invoke("pin_save", { pinId }).catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinId, editing]);
+
+  if (!pinId) return null;
+
+  const editToolbarMaxWidth = Math.min(600, Math.max(0, viewport.width - 16));
+  const editToolbarOverflowMode = editToolbarMaxWidth < 300 ? "scroll" : "wrap";
+
   return (
     <div
-      style={{ width: "100vw", height: "100vh", position: "relative", background: "transparent" }}
+      className="pin-tools-root"
+      data-pin-tools-ready={ready ? "true" : "false"}
+      style={{
+        width: "100vw", height: "100vh", position: "relative", background: "transparent",
+        visibility: ready ? "visible" : "hidden",
+      }}
       onMouseDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 可见竖条(左上角 40px 宽) */}
-      <div
-        style={{
-          position: "absolute", left: 0, top: 0, width: RAIL_W,
-          display: "flex", flexDirection: "column", alignItems: "center",
-          gap: 2, padding: "4px 0",
-          borderRadius: 10, background: "rgb(30,30,30)",
-          border: "1px solid rgba(255,255,255,0.1)",
-          boxShadow: "0 4px 24px rgba(0,0,0,0.4)",
-          userSelect: "none",
-        }}
-      >
-        <RailButton
-          name="penLine" tooltip={editing ? "完成编辑 (Ctrl+Enter)" : "编辑 (E)"} active={editing}
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={toggleEdit}
-        />
-        <RailButton
-          name="sliders" tooltip="图像调整" active={adjustOpen}
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={() => setAdjustOpen((v) => !v)}
-        />
-        <RailButton
-          name="radius" tooltip="缩放" active={scaleMenu}
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={() => setScaleMenu((v) => !v)}
-        />
-        <RailButton
-          name="x" tooltip="关闭 (Esc)" tone="danger"
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={() => void invoke("pin_close", { pinId })}
-        />
-        <RailButton
-          name="save" tooltip="保存为… (Ctrl+S)" tone="primary"
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={() => void invoke("pin_save", { pinId }).catch(() => {})}
-        />
-        <RailButton
-          name={copied ? "check" : "copy"} tooltip={copied ? "已复制" : "复制 (Ctrl+C)"}
-          tone="success"
-          onTip={(t, y) => setTip(t ? { text: t, y } : null)}
-          onClick={() => void doCopy()}
-        />
+      {!editing && (
+        <div style={{ position: "absolute", left: 0, top: 0 }}>
+          <FloatingToolRail maxHeight={viewport.height}>
+            <FloatingToolButton
+              icon="penLine" label="编辑 (E)"
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={toggleEdit}
+            />
+            <FloatingToolButton
+              icon="sliders" label="图像调整" active={adjustOpen}
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={() => setAdjustOpen((v) => !v)}
+            />
+            <FloatingToolButton
+              icon="radius" label="缩放" active={scaleMenu}
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={() => {
+                void invoke("pin_tools_scale_menu", { pinId, open: !scaleMenu }).catch(() => {});
+              }}
+            />
+            {scaleMenu && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, width: "100%", padding: "2px 3px" }}>
+                {SCALES.map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => {
+                      void invoke("pin_set_scale_abs", { pinId, percent: Math.round(s * 100) }).catch(() => {});
+                      void invoke("pin_tools_scale_menu", { pinId, open: false }).catch(() => {});
+                    }}
+                    style={{
+                      border: "none", background: "rgba(255,255,255,0.08)", color: "#e5e7eb",
+                      fontSize: 10, padding: "4px 0", borderRadius: 4, cursor: "pointer",
+                    }}
+                    onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.2)")}
+                    onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.08)")}
+                  >
+                    {Math.round(s * 100)}%
+                  </button>
+                ))}
+              </div>
+            )}
+            <FloatingToolDivider />
+            <FloatingToolButton
+              icon={copied ? "check" : "copy"} label={copied ? "已复制" : "复制 (Ctrl+C)"} tone="primary"
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={() => void doCopy()}
+            />
+            <FloatingToolButton
+              icon="save" label="保存为… (Ctrl+S)" tone="success"
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={() => void invoke("pin_save", { pinId }).catch(() => {})}
+            />
+            <FloatingToolDivider />
+            <FloatingToolButton
+              icon="x" label="关闭 (Esc)" tone="danger"
+              onTooltipChange={(text, y) => setTip(text ? { text, y } : null)}
+              onClick={closePin}
+            />
+          </FloatingToolRail>
+        </div>
+      )}
 
-        {/* 缩放菜单:竖条内展开 */}
-        {scaleMenu && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2, width: "100%", padding: "2px 3px" }}>
-            {SCALES.map((s) => (
-              <button
-                key={s}
-                onClick={() => {
-                  void invoke("pin_set_scale_abs", { pinId, percent: Math.round(s * 100) }).catch(() => {});
-                  setScaleMenu(false);
-                }}
-                style={{
-                  border: "none", background: "rgba(255,255,255,0.08)", color: "#e5e7eb",
-                  fontSize: 10, padding: "4px 0", borderRadius: 4, cursor: "pointer",
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.2)")}
-                onMouseLeave={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.08)")}
-              >
-                {Math.round(s * 100)}%
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      {editing && (
+        <div
+          style={{
+            position: "absolute", left: 0, top: 4,
+            width: viewport.width,
+            maxHeight: Math.max(100, viewport.height - 8),
+            overflow: "auto", display: "flex", flexDirection: "column",
+            alignItems: "flex-start", gap: 6,
+          }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <AnnotationToolbar
+            editor={null}
+            tool={annotationTool}
+            maxWidth={editToolbarMaxWidth}
+            overflowMode={editToolbarOverflowMode}
+            canUndo={annotationHistory.canUndo}
+            canRedo={annotationHistory.canRedo}
+            onUndo={() => sendPinCommand("undo")}
+            onRedo={() => sendPinCommand("redo")}
+            onToolChange={changeAnnotationTool}
+            config={annotationConfig}
+            onConfigChange={changeAnnotationConfig}
+            onCommit={() => sendPinCommand("commit")}
+            onCancel={() => sendPinCommand("cancel")}
+            tooltipPlacement="bottom"
+          />
+        </div>
+      )}
 
       {/* 图像调整面板:竖条右侧展开(窗口已加宽到 160px) */}
-      {adjustOpen && (
+      {adjustOpen && !editing && (
         <div
           style={{
             position: "absolute", left: RAIL_W + 6, top: 0, width: 108,
             background: "rgb(30,30,30)", borderRadius: 8, padding: 8,
             border: "1px solid rgba(255,255,255,0.1)",
-            boxShadow: "0 4px 16px rgba(0,0,0,0.45)",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
             display: "flex", flexDirection: "column", gap: 6,
             color: "#e5e7eb", fontSize: 11,
           }}
@@ -206,7 +465,7 @@ export default function PinTools() {
         </div>
       )}
 
-      {/* 自绘 tooltip:渲染到右侧透明区,不受 40px 竖条限制 */}
+      {/* 自绘 tooltip:渲染到右侧透明区,不受竖条尺寸限制 */}
       {tip && (
         <div
           style={{
@@ -216,7 +475,7 @@ export default function PinTools() {
             background: "rgba(38,38,44,0.96)", color: "#f0f0f5",
             fontSize: 12, whiteSpace: "nowrap",
             border: "1px solid rgba(255,255,255,0.12)",
-            boxShadow: "0 4px 14px rgba(0,0,0,0.45)",
+            boxShadow: "0 2px 6px rgba(0,0,0,0.22)",
             pointerEvents: "none", zIndex: 100,
           }}
         >
@@ -224,48 +483,6 @@ export default function PinTools() {
         </div>
       )}
     </div>
-  );
-}
-
-/// flashot 色语义
-const TONE_COLOR = {  default: "rgba(255,255,255,0.78)",
-  danger: "#f87171",
-  primary: "#60a5fa",
-  success: "#4ade80",
-} as const;
-
-function RailButton({
-  name, tooltip, onClick, tone = "default", active, onTip,
-}: {
-  name: IconName;
-  tooltip: string;
-  onClick: () => void;
-  tone?: keyof typeof TONE_COLOR;
-  active?: boolean;
-  onTip: (text: string | null, y: number) => void;
-}) {
-  return (
-    <button
-      onClick={(e) => { e.stopPropagation(); onClick(); }}
-      onMouseEnter={(e) => {
-        if (!active) e.currentTarget.style.background = "rgba(255,255,255,0.1)";
-        const r = e.currentTarget.getBoundingClientRect();
-        onTip(tooltip, r.top + r.height / 2);
-      }}
-      onMouseLeave={(e) => {
-        if (!active) e.currentTarget.style.background = "transparent";
-        onTip(null, 0);
-      }}
-      style={{
-        width: 32, height: 32, borderRadius: 6, border: "none", cursor: "pointer",
-        background: active ? "rgba(255,255,255,0.16)" : "transparent",
-        color: TONE_COLOR[tone],
-        display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
-        flexShrink: 0,
-      }}
-    >
-      <Icon name={name} size={16} />
-    </button>
   );
 }
 

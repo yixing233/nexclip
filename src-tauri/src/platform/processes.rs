@@ -12,26 +12,60 @@ use std::collections::BTreeSet;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, GetWindowTextLengthW,
+    EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
 };
 
 /// 系统进程黑名单(不区分大小写,不含 .exe 也匹配)。
 const SYSTEM_PROCESSES: &[&str] = &[
-    "system", "idle", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "svchost",
-    "dwm", "fontdrvhost", "conhost", "wudfhost", "spoolsv", "taskhostw", "explorerframe",
-    "sihost", "ctfmon", "searchhost", "startmenuexperiencehost", "textinputhost", "shellexperiencehost",
-    "runtimebroker", "applicationframehost", "lockapp", "logonui", "audiodg", "dialogic",
-    "memcompression", "registry", "securityhealthservice", "securityhealthsystray", "wermgr",
-    "werfault", "dllhost", "cmd", "openconsole", "windowsterminal",
-    "msmpeng", "nissrv", "scheduled", "smartscreen", "explorer",
+    "system",
+    "idle",
+    "smss",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "svchost",
+    "dwm",
+    "fontdrvhost",
+    "conhost",
+    "wudfhost",
+    "spoolsv",
+    "taskhostw",
+    "explorerframe",
+    "sihost",
+    "ctfmon",
+    "searchhost",
+    "startmenuexperiencehost",
+    "textinputhost",
+    "shellexperiencehost",
+    "runtimebroker",
+    "applicationframehost",
+    "lockapp",
+    "logonui",
+    "audiodg",
+    "dialogic",
+    "memcompression",
+    "registry",
+    "securityhealthservice",
+    "securityhealthsystray",
+    "wermgr",
+    "werfault",
+    "dllhost",
+    "cmd",
+    "openconsole",
+    "windowsterminal",
+    "msmpeng",
+    "nissrv",
+    "scheduled",
+    "smartscreen",
+    "explorer",
 ];
 
 /// 判定是否系统/后台进程:黑名单命中,或可执行文件位于 Windows 目录。
@@ -52,7 +86,7 @@ fn is_system_process(name: &str, exe_path: Option<&str>) -> bool {
 }
 
 /// PID → 可执行文件完整路径(失败返回 None,权限不足/系统进程常见)。
-fn pid_exe_path(pid: u32) -> Option<String> {
+pub(super) fn pid_exe_path(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
@@ -75,10 +109,10 @@ fn pid_exe_path(pid: u32) -> Option<String> {
 
 /// 从 exe 版本信息取友好显示名:FileDescription → ProductName(各语言页)。
 fn friendly_name(exe_path: &str) -> Option<String> {
+    use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
-    use windows::core::PCWSTR;
 
     let wide: Vec<u16> = exe_path.encode_utf16().chain([0]).collect();
     unsafe {
@@ -134,7 +168,8 @@ fn friendly_name(exe_path: &str) -> Option<String> {
                 &mut ptr,
                 &mut len,
             )
-            .as_bool() && len >= 4
+            .as_bool()
+                && len >= 4
             {
                 let words = std::slice::from_raw_parts(ptr as *const u16, 2);
                 format!("\\StringFileInfo\\{:04X}{:04X}", words[0], words[1])
@@ -149,7 +184,9 @@ fn friendly_name(exe_path: &str) -> Option<String> {
             "\\StringFileInfo\\040904B0\\FileDescription".to_string(),
             "\\StringFileInfo\\040904B0\\ProductName".to_string(),
         ];
-        try_keys.iter().find_map(|k| query_str(k.encode_utf16().collect()))
+        try_keys
+            .iter()
+            .find_map(|k| query_str(k.encode_utf16().collect()))
     }
 }
 
@@ -193,14 +230,14 @@ pub fn list_user_processes() -> Vec<ProcessEntry> {
                 let pid = entry.th32ProcessID;
                 if pids.contains(&pid) {
                     let name = String::from_utf16_lossy(
-                        &entry.szExeFile[..entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)],
+                        &entry.szExeFile
+                            [..entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)],
                     );
                     let exe_path = pid_exe_path(pid);
                     // 系统判定带路径(Windows 目录下 = 系统进程)
-                    if !is_system_process(&name, exe_path.as_deref())
-                        && seen.insert(name.clone())
-                    {
-                        let stem = name.to_ascii_lowercase()
+                    if !is_system_process(&name, exe_path.as_deref()) && seen.insert(name.clone()) {
+                        let stem = name
+                            .to_ascii_lowercase()
                             .strip_suffix(".exe")
                             .unwrap_or(&name.to_ascii_lowercase())
                             .to_string();
@@ -211,7 +248,12 @@ pub fn list_user_processes() -> Vec<ProcessEntry> {
                         let icon = exe_path
                             .as_deref()
                             .and_then(crate::platform::app_icon::get_or_create);
-                        out.push(ProcessEntry { name, stem, display, icon });
+                        out.push(ProcessEntry {
+                            name,
+                            stem,
+                            display,
+                            icon,
+                        });
                     }
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
@@ -255,7 +297,13 @@ mod tests {
 
     #[test]
     fn windows_dir_is_system() {
-        assert!(is_system_process("whatever.exe", Some(r"C:\Windows\System32\abc.exe")));
-        assert!(!is_system_process("notepad_alt.exe", Some(r"D:\Tools\notepad_alt.exe")));
+        assert!(is_system_process(
+            "whatever.exe",
+            Some(r"C:\Windows\System32\abc.exe")
+        ));
+        assert!(!is_system_process(
+            "notepad_alt.exe",
+            Some(r"D:\Tools\notepad_alt.exe")
+        ));
     }
 }

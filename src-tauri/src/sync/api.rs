@@ -5,6 +5,7 @@
 //! credential_revoked(凭证失效/被移除)才需要重新配对。
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const TIMEOUT_SECS: u64 = 15;
 
@@ -80,6 +81,8 @@ pub struct DeviceInfo {
     pub platform: Option<String>,
     #[serde(alias = "Ip")]
     pub ip: Option<String>,
+    #[serde(alias = "TransferPort")]
+    pub transfer_port: Option<u16>,
     #[serde(alias = "Version")]
     pub version: Option<String>,
     #[serde(alias = "Online")]
@@ -110,6 +113,9 @@ pub struct FileTransferInfo {
     pub created_at: Option<String>,
     #[serde(alias = "DownloadUrl")]
     pub download_url: String,
+    /// 文件传输 offer id，用于关联接收到的文件记录。
+    #[serde(default)]
+    pub offer_id: String,
 }
 
 fn endpoint(server_url: &str, path: &str) -> String {
@@ -179,11 +185,22 @@ async fn send(
 async fn send_allowing(
     req: reqwest::RequestBuilder, device_id: &str, token: &str, allowed: &[u16],
 ) -> Result<reqwest::Response, ApiError> {
-    let req = if !device_id.trim().is_empty() && !token.trim().is_empty() {
+    send_prepared(with_device_auth(req, device_id, token), allowed).await
+}
+
+fn with_device_auth(
+    req: reqwest::RequestBuilder, device_id: &str, token: &str,
+) -> reqwest::RequestBuilder {
+    if !device_id.trim().is_empty() && !token.trim().is_empty() {
         req.header("X-Device-Id", device_id).header("X-Device-Token", token)
     } else {
         req
-    };
+    }
+}
+
+async fn send_prepared(
+    req: reqwest::RequestBuilder, allowed: &[u16],
+) -> Result<reqwest::Response, ApiError> {
     let resp = req.send().await.map_err(|e| ApiError {
         message: describe_transport_error(&e),
         status: None,
@@ -380,22 +397,594 @@ pub async fn download_image(
 
 // ---- 文件互传 ----
 
+const TRANSFER_TIMEOUT_SECS: u64 = 30 * 60;
+
+fn transfer_client() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(TRANSFER_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| ApiError { message: e.to_string(), status: None, code: None })
+}
+
+/// 文件传输 offer(`POST /api/file-offers` 返回)。
+fn default_file_offer_transport() -> String {
+    "relay".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileOffer {
+    #[serde(alias = "OfferId", alias = "id", alias = "Id")]
+    pub offer_id: String,
+    #[serde(alias = "FileId")]
+    pub file_id: String,
+    #[serde(alias = "FileName", alias = "name", alias = "Name")]
+    pub file_name: String,
+    #[serde(alias = "Size")]
+    pub size: i64,
+    #[serde(alias = "Sha256", alias = "ContentHash", alias = "contentHash", alias = "hash")]
+    pub sha256: String,
+    #[serde(alias = "DeviceId")]
+    pub device_id: String,
+    #[serde(alias = "DeviceName")]
+    pub device_name: Option<String>,
+    #[serde(alias = "Ip")]
+    pub ip: Option<String>,
+    #[serde(alias = "TargetDeviceIds")]
+    pub target_device_ids: Vec<String>,
+    #[serde(alias = "TransferPort")]
+    pub transfer_port: Option<u16>,
+    #[serde(default = "default_file_offer_transport")]
+    pub transport: String,
+    #[serde(alias = "ExpiresAt")]
+    pub expires_at: Option<String>,
+}
+
+impl FileOffer {
+    pub fn uses_relay_transport(&self) -> bool {
+        !self.transport.eq_ignore_ascii_case("lan")
+    }
+}
+
+/// 服务端返回的目标设备连接信息(offer 响应中的 targets)。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileOfferTarget {
+    #[serde(alias = "Id")]
+    pub id: String,
+    #[serde(alias = "Name")]
+    pub name: Option<String>,
+    #[serde(alias = "Ip")]
+    pub ip: Option<String>,
+    #[serde(alias = "TransferPort")]
+    pub transfer_port: Option<u16>,
+    #[serde(alias = "Online")]
+    pub online: bool,
+}
+
+/// POST /api/file-offers 响应: { offer, targets }。
+#[derive(Debug, Clone, Default)]
+pub struct FileOfferResponse {
+    pub offer: FileOffer,
+    pub targets: Vec<FileOfferTarget>,
+}
+
+/// FileTransferResponded 推送事件。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileOfferSignal {
+    #[serde(alias = "OfferId")]
+    pub offer_id: String,
+    #[serde(alias = "FileId")]
+    pub file_id: String,
+    pub action: String,
+    #[serde(alias = "DeviceId")]
+    pub device_id: String,
+}
+
+fn parse_file_offer(mut value: serde_json::Value) -> Result<FileOffer, ApiError> {
+    if let Some(inner) = value.get("offer").filter(|inner| inner.is_object()) {
+        value = inner.clone();
+    } else if let Some(inner) = value.get("data").filter(|inner| inner.is_object()) {
+        value = inner.clone();
+    }
+    let offer: FileOffer = serde_json::from_value(value).map_err(|error| ApiError {
+        message: format!("服务器返回的文件 offer 无效: {error}"),
+        status: None,
+        code: None,
+    })?;
+    if offer.offer_id.trim().is_empty() {
+        return Err(ApiError {
+            message: "服务器返回的文件 offer 缺少 offerId".into(),
+            status: None,
+            code: None,
+        });
+    }
+    Ok(offer)
+}
+
+fn parse_file_offer_response(value: serde_json::Value) -> Result<FileOfferResponse, ApiError> {
+    let offer_value = value.get("offer").cloned().unwrap_or_else(|| value.clone());
+    let offer = parse_file_offer(offer_value)?;
+    let targets = value
+        .get("targets")
+        .and_then(|targets| targets.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .cloned()
+                .filter_map(|item| serde_json::from_value::<FileOfferTarget>(item).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(FileOfferResponse { offer, targets })
+}
+
+/// POST /api/file-offers: 创建默认通过服务器中继的文件传输信令。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_file_offer(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    device_name: &str,
+    file_id: &str,
+    file_name: &str,
+    size: u64,
+    content_hash: &str,
+    target_device_ids: &[String],
+    transfer_port: Option<u16>,
+) -> Result<FileOfferResponse, ApiError> {
+    let normalized_hash = content_hash.trim().to_ascii_lowercase();
+    let mut payload = serde_json::json!({
+        "fileId": file_id,
+        "fileName": file_name,
+        "size": size,
+        "contentHash": &normalized_hash,
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "targetDeviceIds": target_device_ids,
+        "transport": "relay",
+    });
+    if let Some(port) = transfer_port.filter(|port| *port > 0) {
+        payload["transferPort"] = serde_json::json!(port);
+    }
+    let value: serde_json::Value = send_json(
+        client()?
+            .post(endpoint(server_url, "/api/file-offers"))
+            .json(&payload),
+        device_id,
+        token,
+    )
+    .await?;
+    parse_file_offer_response(value)
+}
+
+/// 接收端处理文件 offer，并通知服务端接受或拒绝。
+pub async fn respond_file_offer(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    accept: bool,
+) -> Result<(), ApiError> {
+    let action = if accept { "accept" } else { "reject" };
+    send(
+        client()?
+            .post(endpoint(server_url, &format!("/api/file-offers/{}/{action}", urlencode(offer_id))))
+            .json(&serde_json::json!({})),
+        device_id,
+        token,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 接收端完成校验并落盘后通知服务端更新对应的短期 offer 状态。
+pub async fn complete_file_offer(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    target_device_id: &str,
+) -> Result<(), ApiError> {
+    send(
+        client()?
+            .post(endpoint(server_url, &format!("/api/file-offers/{}/complete", urlencode(offer_id))))
+            .json(&serde_json::json!({ "targetDeviceId": target_device_id })),
+        device_id,
+        token,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 接收端校验失败时立即结束服务器 relay 会话。
+pub async fn fail_file_offer(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    target_device_id: &str,
+    error: &str,
+) -> Result<(), ApiError> {
+    send(
+        client()?
+            .post(endpoint(server_url, &format!("/api/file-offers/{}/fail", urlencode(offer_id))))
+            .json(&serde_json::json!({
+                "targetDeviceId": target_device_id,
+                "error": error,
+            })),
+        device_id,
+        token,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 主动取消尚未完成或正在中继的文件 offer。
+pub async fn cancel_file_offer(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    target_device_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut payload = serde_json::json!({});
+    if let Some(target) = target_device_id.filter(|value| !value.trim().is_empty()) {
+        payload["targetDeviceId"] = serde_json::json!(target);
+    }
+    send(
+        client()?
+            .post(endpoint(server_url, &format!("/api/file-offers/{}/cancel", urlencode(offer_id))))
+            .json(&payload),
+        device_id,
+        token,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 计算文件长度与 SHA-256，供 offer 与传输校验复用。
+pub async fn file_sha256(file_path: &str) -> Result<(u64, String), ApiError> {
+    let path = file_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        let metadata = std::fs::metadata(&path).map_err(|error| ApiError {
+            message: format!("读取文件失败: {error}"),
+            status: None,
+            code: None,
+        })?;
+        if !metadata.is_file() {
+            return Err(ApiError {
+                message: "仅支持发送文件".into(),
+                status: None,
+                code: None,
+            });
+        }
+        let mut file = std::fs::File::open(&path).map_err(|error| ApiError {
+            message: format!("读取文件失败: {error}"),
+            status: None,
+            code: None,
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = std::io::Read::read(&mut file, &mut buffer).map_err(|error| ApiError {
+                message: format!("读取文件失败: {error}"),
+                status: None,
+                code: None,
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            total = total.saturating_add(read as u64);
+        }
+        Ok((total, format!("{:x}", hasher.finalize())))
+    })
+    .await
+    .map_err(|error| ApiError {
+        message: format!("计算文件校验值失败: {error}"),
+        status: None,
+        code: None,
+    })?
+}
+
+struct StreamingFileState<F> {
+    file: std::fs::File,
+    sent: u64,
+    total: u64,
+    on_progress: F,
+}
+
+fn streaming_body<F>(file: std::fs::File, total: u64, mut on_progress: F) -> reqwest::Body
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
+    on_progress(0, total);
+    let state = StreamingFileState {
+        file,
+        sent: 0,
+        total,
+        on_progress,
+    };
+    let stream = futures_util::stream::unfold(Some(state), |state| async move {
+        let mut state = state?;
+        const CHUNK: usize = 256 * 1024;
+        let mut buffer = vec![0u8; CHUNK];
+        match std::io::Read::read(&mut state.file, &mut buffer) {
+            Ok(0) => None,
+            Ok(read) => {
+                buffer.truncate(read);
+                state.sent = state.sent.saturating_add(read as u64);
+                (state.on_progress)(state.sent, state.total);
+                Some((Ok::<Vec<u8>, std::io::Error>(buffer), Some(state)))
+            }
+            Err(error) => Some((Err(error), None)),
+        }
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
+fn relay_url(
+    server_url: &str, offer_id: &str, target_device_id: &str,
+) -> String {
+    endpoint(
+        server_url,
+        &format!(
+            "/api/file-offers/{}/relay/{}",
+            urlencode(offer_id),
+            urlencode(target_device_id)
+        ),
+    )
+}
+
+/// 接收端通过服务器中继读取文件字节流。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn get_relay_stream(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    target_device_id: &str,
+    file_id: &str,
+    sha256: &str,
+) -> Result<reqwest::Response, ApiError> {
+    if offer_id.trim().is_empty() || target_device_id.trim().is_empty() {
+        return Err(ApiError {
+            message: "offerId 或目标设备为空".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let normalized_hash = sha256.trim().to_ascii_lowercase();
+    let request = transfer_client()?
+        .get(relay_url(server_url, offer_id, target_device_id))
+        .header("X-File-Id", file_id.trim())
+        .header("X-Content-Sha256", &normalized_hash);
+    send_prepared(with_device_auth(request, device_id, token), &[]).await
+}
+
+/// 发送端通过服务器中继流式 PUT 文件。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_to_peer<F>(
+    server_url: &str,
+    token: &str,
+    device_id: &str,
+    offer_id: &str,
+    target_device_id: &str,
+    file_id: &str,
+    file_path: &str,
+    size: u64,
+    sha256: &str,
+    on_progress: F,
+    control: super::engine::TransferControl,
+) -> Result<(), ApiError>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
+    if offer_id.trim().is_empty() || target_device_id.trim().is_empty() {
+        return Err(ApiError {
+            message: "offerId 或目标设备为空".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let metadata = std::fs::metadata(file_path).map_err(|error| ApiError {
+        message: format!("读取文件失败: {error}"),
+        status: None,
+        code: None,
+    })?;
+    if !metadata.is_file() {
+        return Err(ApiError {
+            message: "仅支持发送文件".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let total_bytes = metadata.len();
+    if total_bytes != size {
+        return Err(ApiError {
+            message: "文件在创建 offer 后发生变化，请重试".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let normalized_hash = sha256.trim().to_ascii_lowercase();
+    if normalized_hash.len() != 64
+        || !normalized_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ApiError {
+            message: "文件 sha256 无效".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let file = std::fs::File::open(file_path).map_err(|error| ApiError {
+        message: format!("读取文件失败: {error}"),
+        status: None,
+        code: None,
+    })?;
+    let body = streaming_body(file, total_bytes, on_progress);
+    let request = transfer_client()?
+        .put(relay_url(server_url, offer_id, target_device_id))
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", total_bytes.to_string())
+        .header("X-File-Id", file_id.trim())
+        .header("X-Content-Sha256", &normalized_hash)
+        .body(body);
+    let response = tokio::select! {
+        result = send_prepared(with_device_auth(request, device_id, token), &[]) => result?,
+        _ = control.wait_cancelled() => {
+            return Err(ApiError { message: "传输已取消".into(), status: None, code: None });
+        }
+    };
+    let status_body = tokio::select! {
+        result = response.text() => result.map_err(|error| ApiError {
+            message: format!("读取服务器中转状态失败: {error}"),
+            status: None,
+            code: None,
+        })?,
+        _ = control.wait_cancelled() => {
+            return Err(ApiError { message: "传输已取消".into(), status: None, code: None });
+        }
+    };
+    let final_line = status_body.lines().rev().map(str::trim).find(|line| line.starts_with("{"))
+        .ok_or_else(|| ApiError {
+            message: "服务器未返回中转完成状态".into(),
+            status: None,
+            code: None,
+        })?;
+    let result: serde_json::Value = serde_json::from_str(final_line).map_err(|error| ApiError {
+        message: format!("服务器返回的中转状态无效: {error}"),
+        status: None,
+        code: None,
+    })?;
+    if !result.get("ok").and_then(|value| value.as_bool()).unwrap_or(false) {
+        return Err(ApiError {
+            message: result.get("error").and_then(|value| value.as_str()).unwrap_or("服务器未确认中转完成").to_string(),
+            status: None,
+            code: None,
+        });
+    }
+    Ok(())
+}
+
+/// 内联粘贴图片的临时落盘文件；命令取消、失败或返回时由 Drop 自动清理。
+pub struct TempTransferFile {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl TempTransferFile {
+    pub fn create(file_name: &str, bytes: &[u8]) -> Result<Self, ApiError> {
+        let raw = std::path::Path::new(file_name.trim())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cleaned: String = raw
+            .chars()
+            .map(|ch| if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            })
+            .take(180)
+            .collect();
+        let cleaned = cleaned.trim().trim_end_matches(|ch| ch == '.' || ch == ' ').to_string();
+        let safe_name = if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            "clipboard-image.png".to_string()
+        } else {
+            let stem = std::path::Path::new(&cleaned)
+                .file_stem()
+                .map(|value| value.to_string_lossy().to_uppercase())
+                .unwrap_or_default();
+            let reserved = matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL"
+                    | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+            );
+            if reserved { format!("paste-{cleaned}") } else { cleaned }
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "nexclip-transfer-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).map_err(|e| ApiError {
+            message: format!("创建临时传输目录失败: {e}"),
+            status: None,
+            code: None,
+        })?;
+        let path = dir.join(safe_name);
+        let temp = Self { dir: dir.clone(), path: path.clone() };
+        std::fs::write(&path, bytes).map_err(|e| ApiError {
+            message: format!("写入临时传输文件失败: {e}"),
+            status: None,
+            code: None,
+        })?;
+        Ok(temp)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTransferFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// POST /api/files:上传任意文件(独立于剪贴板历史)。
 pub async fn upload_file(
     server_url: &str, token: &str, file_path: &str,
     device_id: &str, device_name: &str, platform: &str, version: &str,
     target_device_ids: &[String],
 ) -> Result<Option<FileTransferInfo>, ApiError> {
+    upload_file_with_progress(
+        server_url, token, file_path, device_id, device_name, platform, version,
+        target_device_ids, |_, _| {},
+    ).await
+}
+
+/// POST /api/files:流式上传并按实际读出的文件字节回调进度。
+pub async fn upload_file_with_progress<F>(
+    server_url: &str, token: &str, file_path: &str,
+    device_id: &str, device_name: &str, platform: &str, version: &str,
+    target_device_ids: &[String],
+    on_progress: F,
+) -> Result<Option<FileTransferInfo>, ApiError>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
     let file_name = std::path::Path::new(file_path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_path.to_string());
-    let bytes = std::fs::read(file_path).map_err(|e| ApiError {
+    let metadata = std::fs::metadata(file_path).map_err(|e| ApiError {
         message: format!("读取文件失败: {e}"),
         status: None,
         code: None,
     })?;
-    let part = reqwest::multipart::Part::bytes(bytes)
+    if !metadata.is_file() {
+        return Err(ApiError {
+            message: "仅支持发送文件".into(),
+            status: None,
+            code: None,
+        });
+    }
+    let total_bytes = metadata.len();
+    let file = std::fs::File::open(file_path).map_err(|e| ApiError {
+        message: format!("读取文件失败: {e}"),
+        status: None,
+        code: None,
+    })?;
+    let body = streaming_body(file, total_bytes, on_progress);
+    let part = reqwest::multipart::Part::stream_with_length(body, total_bytes)
         .file_name(file_name.clone())
         .mime_str(guess_content_type(&file_name))
         .map_err(|e| ApiError { message: e.to_string(), status: None, code: None })?;
@@ -411,7 +1000,7 @@ pub async fn upload_file(
         form = form.text("version", version.to_string());
     }
     let json: serde_json::Value = send_json(
-        client()?.post(endpoint(server_url, "/api/files")).multipart(form),
+        transfer_client()?.post(endpoint(server_url, "/api/files")).multipart(form),
         device_id, token,
     ).await?;
     Ok(serde_json::from_value(json).ok())
@@ -422,7 +1011,7 @@ pub async fn download_file(
     server_url: &str, device_id: &str, token: &str, file_id: &str,
 ) -> Result<Option<Vec<u8>>, ApiError> {
     let resp = send_allowing(
-        client()?.get(endpoint(server_url, &format!("/api/files/{file_id}/download"))),
+        transfer_client()?.get(endpoint(server_url, &format!("/api/files/{file_id}/download"))),
         device_id, token, &[404, 410],
     ).await?;
     let status = resp.status().as_u16();
@@ -575,7 +1164,7 @@ pub async fn test_connection(server_url: &str) -> Result<(bool, String), ApiErro
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

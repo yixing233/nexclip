@@ -1016,6 +1016,7 @@ export class AnnotationEditor {
     this.redoStack.push(rec);
     this.layer.batchDraw();
     this.effectsLayer.batchDraw();
+    this.onShapeEnd?.();
   }
 
   redo() {
@@ -1026,6 +1027,7 @@ export class AnnotationEditor {
     this.records.push(rec);
     this.layer.batchDraw();
     this.effectsLayer.batchDraw();
+    this.onShapeEnd?.();
   }
 
   /** 导出标注层为透明 PNG dataURL(物理像素,隐藏节点自动排除) */

@@ -3,8 +3,8 @@
 //! 移植自旧版 ClipboardWindow 的 HideAndInjectPasteAsync 核心路径
 //! (裁剪到无 UI 依赖的三步原子流程,保留关键约束注释):
 //! 1. 热键触发瞬间已在前台应用 → 先记录目标窗口与焦点(GetGUIThreadInfo);
-//! 2. 写入剪贴板(walk writer 专用线程),隐藏 NexClip 窗口让焦点自然回落;
-//! 3. AllKeysUp + 等待修饰键抬起 + 校验前台仍是目标窗口 → SendInput 原子注入 Ctrl+V。
+//! 2. 专用线程写入剪贴板，遇到独占时允许直接输入短单行纯文本；
+//! 3. 焦点回落、修饰键抬起后复核目标，再发送一次粘贴键或 Unicode 输入。
 //!
 //! 旧版约束(不得违背):
 //! - Chromium/Electron 固定 Ctrl+V(Shift+Insert 在部分版本不生效);
@@ -14,17 +14,19 @@
 
 use std::time::{Duration, Instant};
 
+use super::writer::{self, WriteOutcome, WritePayload};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V,
+    KEYEVENTF_UNICODE, VK_CONTROL, VK_INSERT, VK_LWIN, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-    IsIconic, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GUITHREADINFO,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE,
+    BringWindowToTop, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowThreadProcessId, IsIconic, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
 /// 粘贴目标:热键触发瞬间记录的前台窗口与 Win32 焦点控件。
 /// HWND 以 isize 存储(raw pointer 不是 Send,跨线程状态用整型)。
@@ -55,11 +57,12 @@ pub fn capture_target() -> Option<PasteTarget> {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let focus = if GetGUIThreadInfo(thread_id, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
-            info.hwndFocus
-        } else {
-            hwnd
-        };
+        let focus =
+            if GetGUIThreadInfo(thread_id, &mut info).is_ok() && !info.hwndFocus.is_invalid() {
+                info.hwndFocus
+            } else {
+                hwnd
+            };
         Some(PasteTarget {
             hwnd: hwnd.0 as isize,
             hwnd_focus: focus.0 as isize,
@@ -67,10 +70,70 @@ pub fn capture_target() -> Option<PasteTarget> {
     }
 }
 
+/// 仅供用户主动选择的历史粘贴。复制、后台同步和截图都走普通写入。
+pub(crate) struct PreparedPaste {
+    written_seq: Option<u32>,
+    direct_text: Option<String>,
+}
+
+fn direct_text(payload: &WritePayload) -> Option<String> {
+    let WritePayload::Text { text, html: None } = payload else {
+        return None;
+    };
+    // 一批发送，避开换行、Tab 等可能提交表单或切换焦点的字符。
+    if text.is_empty()
+        || text.encode_utf16().nth(1024).is_some()
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    Some(text.clone())
+}
+
+pub(crate) fn prepare(payload: WritePayload) -> Result<PreparedPaste, String> {
+    let direct_text = direct_text(&payload);
+    let written_seq = match writer::submit_for_paste(payload)? {
+        WriteOutcome::Written(seq) => Some(seq),
+        WriteOutcome::Busy(_) if direct_text.is_some() => None,
+        WriteOutcome::Busy(message) => return Err(message),
+    };
+    Ok(PreparedPaste {
+        written_seq,
+        direct_text,
+    })
+}
+
+fn unicode_inputs(text: &str) -> Vec<INPUT> {
+    text.encode_utf16()
+        .flat_map(|unit| {
+            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            })
+        })
+        .collect()
+}
+
+unsafe fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+    let sent = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    if sent as usize != inputs.len() {
+        return Err("目标窗口未接收完整输入，请检查粘贴结果".into());
+    }
+    Ok(())
+}
+
 /// 按设置注入粘贴键:Ctrl+V 或 Shift+Insert。
-unsafe fn send_paste(paste_key: &str) {
+unsafe fn send_paste(paste_key: &str) -> Result<(), String> {
     let none = windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
-    let mut inputs = if paste_key == "ShiftInsert" {
+    let inputs = if paste_key == "ShiftInsert" {
         [
             key(VK_SHIFT, none),
             key(VK_INSERT, none),
@@ -85,26 +148,36 @@ unsafe fn send_paste(paste_key: &str) {
             key(VK_CONTROL, KEYEVENTF_KEYUP),
         ]
     };
-    SendInput(&mut inputs, std::mem::size_of::<INPUT>() as i32);
+    send_inputs(&inputs)
 }
 
 fn resolve_paste_key<'a>(configured: &'a str, class_names: &[String]) -> &'a str {
     if class_names.iter().any(|name| {
         let name = name.to_ascii_lowercase();
         name.starts_with("chrome_") || name.starts_with("internet explorer_server")
-    }) { "CtrlV" } else { configured }
+    }) {
+        "CtrlV"
+    } else {
+        configured
+    }
 }
 
 unsafe fn target_paste_key<'a>(target: &PasteTarget, configured: &'a str) -> &'a str {
-    let names: Vec<_> = [target.hwnd(), target.hwnd_focus()].into_iter().map(|hwnd| {
-        let mut buf = [0u16; 256];
-        let len = GetClassNameW(hwnd, &mut buf) as usize;
-        String::from_utf16_lossy(&buf[..len])
-    }).collect();
+    let names: Vec<_> = [target.hwnd(), target.hwnd_focus()]
+        .into_iter()
+        .map(|hwnd| {
+            let mut buf = [0u16; 256];
+            let len = GetClassNameW(hwnd, &mut buf) as usize;
+            String::from_utf16_lossy(&buf[..len])
+        })
+        .collect();
     resolve_paste_key(configured, &names)
 }
 
-unsafe fn key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
+unsafe fn key(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
@@ -208,7 +281,8 @@ unsafe fn activate_window(hwnd: HWND) -> bool {
     let can_attach = foreground_thread != 0
         && foreground_thread != current_thread
         && is_thread_responsive(foreground_thread);
-    let attached = can_attach && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+    let attached =
+        can_attach && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
     let activated = SetForegroundWindow(hwnd).as_bool();
     if activated {
         let _ = BringWindowToTop(hwnd);
@@ -246,9 +320,14 @@ unsafe fn wait_and_activate(target: &PasteTarget, timeout: Duration) -> bool {
     wait_for_foreground(target, timeout)
 }
 
-/// 执行注入:修饰键抬起 → 前台校验 → SendInput Ctrl+V。
+/// 执行注入:修饰键抬起 → 前台校验 → SendInput。
 /// 返回 Err 的场合调用方不要重试(旧版结论:重试会造成双粘贴)。
-pub fn inject(target: &PasteTarget, keep_visible: bool, paste_key: &str) -> Result<(), String> {
+pub(crate) fn inject(
+    target: &PasteTarget,
+    keep_visible: bool,
+    paste_key: &str,
+    paste: PreparedPaste,
+) -> Result<(), String> {
     unsafe {
         if keep_visible {
             // 置顶模式:窗口全程可见、不隐藏(隐藏会造成闪烁)。但**必须**让目标
@@ -272,12 +351,40 @@ pub fn inject(target: &PasteTarget, keep_visible: bool, paste_key: &str) -> Resu
                 return Err("前台已切走,放弃注入".into());
             }
         }
-        // 注入前清一次残留按键
+        // writer 已经成功写入时直接发送粘贴键。再次打开剪贴板只会和 UU 远控争抢。
+        let clipboard_ready = paste.written_seq.is_some();
         super::hotkey::all_keys_up();
-        // 等待修饰键抬起(游戏中按住 WASD 时会超时,超时后仍注入一次,与旧版行为一致)
-        let _ = wait_modifiers_released(Duration::from_millis(300));
-        send_paste(target_paste_key(target, paste_key));
-        Ok(())
+        let released = wait_modifiers_released(Duration::from_millis(300));
+        if !foreground_is_target(target) {
+            return Err("前台已切走，已取消粘贴".into());
+        }
+        if paste
+            .written_seq
+            .is_some_and(|seq| GetClipboardSequenceNumber() != seq)
+        {
+            return Err("剪贴板内容已更新，已取消粘贴".into());
+        }
+        if clipboard_ready {
+            return send_paste(target_paste_key(target, paste_key));
+        }
+        let Some(text) = paste.direct_text else {
+            return Err(super::monitor::busy_message(
+                super::monitor::clipboard_owner_name().as_deref(),
+            ));
+        };
+        if !released
+            || GetAsyncKeyState(VK_LWIN.0.into()) < 0
+            || GetAsyncKeyState(VK_RWIN.0.into()) < 0
+        {
+            return Err("请松开修饰键后重试".into());
+        }
+        let inputs = unicode_inputs(&text);
+        if !capture_target()
+            .is_some_and(|now| now.hwnd == target.hwnd && now.hwnd_focus == target.hwnd_focus)
+        {
+            return Err("输入焦点已变化，已取消粘贴".into());
+        }
+        send_inputs(&inputs)
     }
 }
 
@@ -297,10 +404,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_input_accepts_only_short_single_line_plain_text() {
+        let plain = |text: &str| WritePayload::Text {
+            text: text.into(),
+            html: None,
+        };
+        assert_eq!(
+            direct_text(&plain("中文🙂 hello")),
+            Some("中文🙂 hello".into())
+        );
+        assert!(direct_text(&plain(&"a".repeat(1024))).is_some());
+        assert!(direct_text(&plain(&"🙂".repeat(513))).is_none());
+        for text in [
+            "",
+            "line\nnext",
+            "line\rnext",
+            "tab\tstop",
+            "nul\0byte",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert!(direct_text(&plain(text)).is_none(), "{text:?}");
+        }
+        assert!(direct_text(&WritePayload::Text {
+            text: "rich".into(),
+            html: Some("<b>rich</b>".into())
+        })
+        .is_none());
+        assert!(direct_text(&WritePayload::Image { png: Vec::new() }).is_none());
+        assert!(direct_text(&WritePayload::Files(vec!["C:\\file.txt".into()])).is_none());
+    }
+
+    #[test]
+    fn unicode_input_preserves_utf16_units_and_pairs_key_events() {
+        let inputs = unicode_inputs("中🙂");
+        let units: Vec<_> = "中🙂".encode_utf16().collect();
+        assert_eq!(inputs.len(), units.len() * 2);
+        for (pair, unit) in inputs.chunks_exact(2).zip(units) {
+            unsafe {
+                assert_eq!(pair[0].Anonymous.ki.wScan, unit);
+                assert_eq!(pair[1].Anonymous.ki.wScan, unit);
+                assert_eq!(pair[0].Anonymous.ki.dwFlags, KEYEVENTF_UNICODE);
+                assert_eq!(
+                    pair[1].Anonymous.ki.dwFlags,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                );
+            }
+        }
+    }
+
+    #[test]
     fn chromium_overrides_shift_insert() {
-        assert_eq!(resolve_paste_key("ShiftInsert", &["Chrome_WidgetWin_1".into()]), "CtrlV");
-        assert_eq!(resolve_paste_key("ShiftInsert", &["Chrome_RenderWidgetHostHWND".into()]), "CtrlV");
-        assert_eq!(resolve_paste_key("ShiftInsert", &["Notepad".into()]), "ShiftInsert");
+        assert_eq!(
+            resolve_paste_key("ShiftInsert", &["Chrome_WidgetWin_1".into()]),
+            "CtrlV"
+        );
+        assert_eq!(
+            resolve_paste_key("ShiftInsert", &["Chrome_RenderWidgetHostHWND".into()]),
+            "CtrlV"
+        );
+        assert_eq!(
+            resolve_paste_key("ShiftInsert", &["Notepad".into()]),
+            "ShiftInsert"
+        );
     }
 
     // 纯逻辑部分:等待超时行为(无窗口依赖,可在 CI 运行)

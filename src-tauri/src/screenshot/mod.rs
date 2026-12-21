@@ -378,6 +378,13 @@ pub fn pin_path(pin_id: &str) -> std::path::PathBuf {
     dir.join(format!("pin-{pin_id}.png"))
 }
 
+/// 纯文本贴图缓存路径。
+pub fn pin_text_path(pin_id: &str) -> std::path::PathBuf {
+    let dir = screenshot_cache_dir_of().join("pins");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("pin-{pin_id}.txt"))
+}
+
 /// 贴图标注层路径(透明 PNG;与原图分离存储,支持反复编辑)。
 pub fn pin_annotation_path(pin_id: &str) -> std::path::PathBuf {
     let dir = screenshot_cache_dir_of().join("pins");

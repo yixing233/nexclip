@@ -20,10 +20,6 @@ static SOURCE_ICON_JOBS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// 捕获入口(剪贴板捕获工作线程内调用)。
 pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
-    // 熔断:剪贴板被独占时暂停(等下一次内容变化自动恢复)
-    if monitor::circuit_open() {
-        return;
-    }
     let (
         monitor_enabled,
         app_filter_enabled,
@@ -33,6 +29,8 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         max_entries,
         dev_name,
         rich_text_enabled,
+        sensitive_clear_enabled,
+        sensitive_clear_delay_seconds,
     ) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         (
@@ -44,35 +42,26 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
             guard.settings.max_history,
             guard.settings.device_name.clone(),
             guard.settings.rich_text_enabled,
+            guard.settings.sensitive_clear_enabled,
+            guard.settings.sensitive_clear_delay_seconds,
         )
     };
-    if !monitor_enabled {
+    if !crate::privacy::effective_monitor_enabled(monitor_enabled) {
         monitor::mark_captured(seq);
         return;
     }
 
-    // 来源应用过滤(远程控制 + 自定义名单)
-    let owner_path = unsafe { monitor::owner_process_path() };
-    if app_filter_enabled && monitor::should_filter_process(owner_path.as_deref(), &custom_filter) {
-        log::debug!("忽略被过滤应用的剪贴板内容: {owner_path:?}");
-        monitor::mark_captured(seq);
-        return;
-    }
-
-    // 读取剪贴板(工作线程,阻塞安全)
     monitor::capture_stage(seq, "read-clipboard");
-    let (read, opened) = unsafe { monitor::read_clipboard_with_status() };
-    monitor::note_open_result(opened);
-    let (text, mut html, files, png) = match read {
-        Ok(v) => v,
-        Err(()) => {
-            if opened {
-                // 打开成功但没有可读格式(空剪贴板/未知格式):这是正常状态,
-                // 不能每 2 秒重复重试,也不能计入熔断。
-                monitor::mark_captured(seq);
-            } else {
-                log::debug!("剪贴板打开失败(可能被独占),等待轮询重试");
-            }
+    let filter = app_filter_enabled.then_some(custom_filter.as_slice());
+    let read = monitor::read_for_capture(seq, filter, rich_text_enabled);
+    let (owner_path, (text, html, files, png)) = match read {
+        monitor::CaptureRead::Content { owner_path, data } => (owner_path, data),
+        monitor::CaptureRead::Ignored => {
+            monitor::mark_captured(seq);
+            return;
+        }
+        monitor::CaptureRead::Retry => {
+            monitor::retry_capture(seq);
             return;
         }
     };
@@ -83,9 +72,31 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         monitor::mark_captured(seq);
         return;
     }
-    // 富文本开关关闭:只保留纯文本(与旧版 RichTextEnabled 语义一致)。
-    if !rich_text_enabled {
-        html = None;
+    if sensitive_clear_enabled && files.is_empty() && png.is_none() {
+        if let Some(value) = text.as_deref() {
+            let normalized = value.trim_end_matches(['\r', '\n']);
+            if !normalized.is_empty()
+                && crate::privacy::is_sensitive_clipboard_text(normalized)
+            {
+                let delay_seconds =
+                    crate::settings::normalize_sensitive_clear_delay_seconds(
+                        sensitive_clear_delay_seconds,
+                    );
+                crate::privacy::schedule_sensitive_clear(
+                    seq,
+                    normalized.to_string(),
+                    std::time::Duration::from_secs(delay_seconds),
+                );
+                monitor::mark_captured(seq);
+                log::info!(
+                    "敏感剪贴板文本已跳过历史、同步与直达卡片，并计划 {} 秒后清除(seq={}, {} 字节)",
+                    delay_seconds,
+                    seq,
+                    normalized.len()
+                );
+                return;
+            }
+        }
     }
     // 注意:这里**不**记账序列号。序列号必须等到确认产出有效条目之后再记账 ——
     // 否则中间任何一步 return(空内容/未知格式/文件路径异常)都会让这份内容
@@ -225,7 +236,7 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
 
     let hash = item.content_hash.clone().unwrap_or_default();
     // 重复内容 → TouchByHash 置顶;否则插入(插入内部会自动裁剪超限条目)
-    let (touched, inserted_id, item_for_emit) = {
+    let (touched, inserted_id) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         let touched = !hash.is_empty()
             && guard
@@ -242,7 +253,7 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         }
         let mut inserted_id = 0i64;
         if !touched {
-            match guard.history.insert(&item) {
+            match guard.history.insert_local(&item) {
                 Ok(id) => inserted_id = id,
                 Err(e) => {
                     log::error!("历史入库失败: {e}");
@@ -251,8 +262,7 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
             }
             guard.history.set_max_entries(max_entries);
         }
-        let item_for_emit = guard.history.find_by_hash(&hash).ok().flatten();
-        (touched, inserted_id, item_for_emit)
+        (touched, inserted_id)
     };
     // 入库成功(含去重置顶)后才确认序列号;读取/入库失败留给轮询重试。
     monitor::mark_captured(seq);
@@ -273,12 +283,11 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     log::info!("捕获入库({changed_kind}): {}", match (&png, &files, &text) {
         (Some(_), _, _) => "[图片]".into(),
         (_, f, _) if !f.is_empty() => format!("[文件×{}]", f.len()),
-        (_, _, Some(t)) => t.chars().take(30).collect(),
+        (_, _, Some(t)) => format!("[文本 {} 字节]", t.len()),
         _ => "[空]".into(),
     });
     // 广播给所有窗口(弹窗列表置顶刷新;完整 DTO,前端卡片可直接渲染)
-    let payload = item_for_emit.map(crate::commands::to_dto);
-    let _ = app.emit("clipboard-changed", payload);
+    let _ = app.emit("clipboard-changed", ());
     if source_icon.is_none() {
         if let Some(path) = owner_path {
             schedule_source_icon(app, state, path);

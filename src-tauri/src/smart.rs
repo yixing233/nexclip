@@ -1,4 +1,4 @@
-//! 智能识别引擎:色值 / 本地路径 / GitHub / 网盘提取码 / 通用网址。
+//! 智能识别引擎:色值 / 本地路径 / 网盘深链 / 通用网址。
 //!
 //! 移植自 C# SmartActionService + SmartAction(44+584 行)。
 //! 动作表示为数据(而非闭包):`SmartAction.action` 描述主/次操作,
@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum SmartKind {
     Url,
-    #[serde(rename = "github", alias = "git_hub")]
-    GitHub,
     NetDisk,
     Color,
     LocalFolder,
@@ -22,7 +20,7 @@ pub enum SmartKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmartActionSpec {
-    /// open_url | open_path | locate_path | open_terminal | open_file | copy_text
+    /// open_url | open_netdisk | open_path | locate_path | open_terminal | open_file | copy_text
     pub kind: String,
     pub arg: String,
 }
@@ -57,13 +55,21 @@ pub struct SmartToggles {
     pub url: bool,
 }
 
+/// 设置页展示的网盘客户端状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetdiskProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+}
+
 const HEX_COLOR_RE: &str = r"^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
 const RGB_COLOR_RE: &str = r"^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([\d.]+))?\s*\)$";
 const HSL_COLOR_RE: &str = r"^hsla?\(\s*(\d{1,3})\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%(?:\s*,\s*([\d.]+))?\s*\)$";
-const GITHUB_REPO_RE: &str = r"https?://(?:www\.)?github\.com/([a-zA-Z0-9_\-\.]+)/([a-zA-Z0-9_\-\.]+)(?:/.*)?";
 const EXTRACT_CODE_RE: &str =
     r"(?:提取码|密码|访问码|code|pwd)[:：\s]*([a-zA-Z0-9]{4,8})|[?&]pwd=([a-zA-Z0-9]{4,8})";
-const URL_RE: &str = r"(https?://[a-zA-Z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)";
+const URL_RE: &str = r"(?i)((?:https?://)?(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?(?:/[a-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*)?)";
 
 fn re(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).expect("内置正则编译失败")
@@ -71,6 +77,20 @@ fn re(pattern: &str) -> regex::Regex {
 
 /// 检测入口。forToast=true 时按开关过滤(列表卡片色块始终要完整元数据)。
 pub fn detect(raw_text: &str, toggles: SmartToggles, for_toast: bool) -> Option<SmartAction> {
+    detect_with_lookup(raw_text, toggles, for_toast, |provider| {
+        cached_netdisk_install(provider, false)
+    })
+}
+
+fn detect_with_lookup<F>(
+    raw_text: &str,
+    toggles: SmartToggles,
+    for_toast: bool,
+    mut lookup: F,
+) -> Option<SmartAction>
+where
+    F: FnMut(&'static NetdiskProvider) -> Option<NetdiskInstall>,
+{
     let text = raw_text.trim();
     if text.is_empty() {
         return None;
@@ -87,14 +107,11 @@ pub fn detect(raw_text: &str, toggles: SmartToggles, for_toast: bool) -> Option<
     if let Some(a) = detect_local_path(text) {
         return if !for_toast || toggles.path { Some(a) } else { None };
     }
-    // 3. GitHub / 网盘深链
-    if let Some(a) = detect_deep_link(text) {
-        return match a.kind {
-            SmartKind::GitHub if !for_toast || toggles.deep_link => Some(a),
-            SmartKind::NetDisk if !for_toast || toggles.netdisk => Some(a),
-            SmartKind::GitHub | SmartKind::NetDisk => None,
-            _ => Some(a),
-        };
+    // 3. 网盘链接只在对应客户端可用时生成卡片。
+    // 已识别的网盘链接没有客户端时不再回落成普通网页卡片。
+    if extract_netdisk_link(text).is_some() {
+        return detect_netdisk_with(text, &mut lookup)
+            .filter(|_| !for_toast || toggles.netdisk);
     }
     // 4. 通用网址
     if let Some(a) = detect_general_url(text) {
@@ -320,7 +337,7 @@ fn detect_local_path(text: &str) -> Option<SmartAction> {
             .unwrap_or_else(|| normalized.clone());
         Some(SmartAction {
             kind: SmartKind::LocalFolder,
-            title: format!("打开文件夹 · {dir_name}"),
+            title: format!("打开所在位置 · {dir_name}"),
             subtitle: normalized.clone(),
             primary: SmartActionSpec { kind: "open_path".into(), arg: normalized.clone() },
             secondary: Some(SmartActionSpec { kind: "open_terminal".into(), arg: normalized.clone() }),
@@ -348,7 +365,7 @@ fn detect_local_path(text: &str) -> Option<SmartAction> {
         };
         Some(SmartAction {
             kind: SmartKind::LocalFile,
-            title: format!("定位文件 · {file_name}"),
+            title: format!("打开所在位置 · {file_name}"),
             subtitle: format!("{normalized} ({size_str})"),
             primary: SmartActionSpec { kind: "locate_path".into(), arg: normalized.clone() },
             secondary: Some(SmartActionSpec { kind: "open_file".into(), arg: normalized.clone() }),
@@ -380,98 +397,271 @@ fn urldecode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// ---- GitHub / 网盘 ----
+// ---- 网盘深链 ----
 
-fn detect_deep_link(text: &str) -> Option<SmartAction> {
-    // GitHub 仓库
-    let gh_re = re(GITHUB_REPO_RE);
-    if let Some(m) = gh_re.captures(text) {
-        let owner = m.get(1)?.as_str().to_string();
-        let mut repo = m.get(2)?.as_str().trim_end_matches('/').to_string();
-        if repo.to_lowercase().ends_with(".git") {
-            repo = repo[..repo.len() - 4].to_string();
-        }
-        let repo_url = format!("https://github.com/{owner}/{repo}");
-        return Some(SmartAction {
-            kind: SmartKind::GitHub,
-            title: format!("GitHub 仓库 · {owner}/{repo}"),
-            subtitle: repo_url.clone(),
-            primary: SmartActionSpec { kind: "open_url".into(), arg: repo_url.clone() },
-            secondary: Some(SmartActionSpec {
-                kind: "copy_text".into(),
-                arg: format!("git clone {repo_url}.git"),
-            }),
-            preview_color: None,
-            hex_color: None,
-            rgb_color: None,
-            hsl_color: None,
-            extraction_code: None,
-            target_path: None,
-        });
-    }
-    detect_netdisk(text)
+#[derive(Debug, Clone)]
+struct NetdiskInstall {
+    executable: std::path::PathBuf,
+    args_template: Vec<String>,
 }
 
-const NETDISK_HOSTS: &[(&str, &str)] = &[
-    ("pan.baidu.com", "百度网盘"),
-    ("百度网盘", "百度网盘"),
-    ("aliyundrive.com", "阿里云盘"),
-    ("alipan.com", "阿里云盘"),
-    ("阿里云盘", "阿里云盘"),
-    ("pan.quark.cn", "夸克网盘"),
-    ("夸克网盘", "夸克网盘"),
-    ("123pan.com", "123云盘"),
-    ("123684.com", "123云盘"),
-    ("123云盘", "123云盘"),
-    ("lanzou", "蓝奏云"),
-    ("蓝奏云", "蓝奏云"),
-    ("115.com", "115网盘"),
-    ("115网盘", "115网盘"),
-    ("cloud.189.cn", "天翼云盘"),
-    ("天翼云盘", "天翼云盘"),
-    ("pan.xunlei.com", "迅雷云盘"),
-    ("迅雷云盘", "迅雷云盘"),
+struct NetdiskProvider {
+    id: &'static str,
+    name: &'static str,
+    hosts: &'static [&'static str],
+    protocols: &'static [&'static str],
+    executables: &'static [&'static str],
+    install_dirs: &'static [&'static str],
+}
+
+// 客户端路径与 URL 协议来自 Windows 常见安装布局;最终均以注册表或可执行文件实际存在为准。
+const NETDISK_PROVIDERS: &[NetdiskProvider] = &[
+    NetdiskProvider {
+        id: "baidu",
+        name: "百度网盘",
+        hosts: &["pan.baidu.com", "yun.baidu.com"],
+        protocols: &["baiduyunguanjia"],
+        executables: &["BaiduNetdisk.exe", "BaiduNetdiskUnite.exe", "BaiduYunGuanjia.exe"],
+        install_dirs: &[
+            r"%APPDATA%\baidu\BaiduNetdisk",
+            r"%LOCALAPPDATA%\baidu\BaiduNetdisk",
+            r"%LOCALAPPDATA%\BaiduNetdisk",
+            r"%PROGRAMFILES%\baidu\BaiduNetdisk",
+            r"%PROGRAMFILES(X86)%\baidu\BaiduNetdisk",
+            r"%APPDATA%\baidu\BaiduYunGuanjia",
+        ],
+    },
+    NetdiskProvider {
+        id: "aliyun",
+        name: "阿里云盘",
+        hosts: &["aliyundrive.com", "alipan.com"],
+        protocols: &["aliyundrive", "alipan"],
+        executables: &["aDrive.exe", "AliyunDrive.exe"],
+        install_dirs: &[
+            r"%LOCALAPPDATA%\Programs\aDrive",
+            r"%LOCALAPPDATA%\Programs\AliyunDrive",
+            r"%LOCALAPPDATA%\aDrive",
+            r"%LOCALAPPDATA%\AliyunDrive",
+            r"%PROGRAMFILES%\AliyunDrive",
+            r"%PROGRAMFILES(X86)%\AliyunDrive",
+        ],
+    },
+    NetdiskProvider {
+        id: "quark",
+        name: "夸克网盘",
+        hosts: &["pan.quark.cn"],
+        protocols: &["qkclouddrive", "quarkclouddrive"],
+        executables: &["QuarkCloudDrive.exe", "QuarkNetDisk.exe"],
+        install_dirs: &[
+            r"%PROGRAMFILES(X86)%\quark-cloud-drive",
+            r"%PROGRAMFILES%\quark-cloud-drive",
+            r"%LOCALAPPDATA%\Programs\QuarkCloudDrive",
+            r"%LOCALAPPDATA%\Programs\quark-cloud-drive",
+            r"%LOCALAPPDATA%\QuarkCloudDrive",
+        ],
+    },
+    NetdiskProvider {
+        id: "123pan",
+        name: "123云盘",
+        hosts: &["123pan.com", "123pan.cn", "123684.com", "123865.com", "123912.com"],
+        protocols: &["123pan"],
+        executables: &["123pan.exe", "123panClient.exe"],
+        install_dirs: &[
+            r"%LOCALAPPDATA%\Programs\123pan",
+            r"%LOCALAPPDATA%\123pan",
+            r"%PROGRAMFILES%\123pan",
+            r"%PROGRAMFILES(X86)%\123pan",
+        ],
+    },
+    NetdiskProvider {
+        id: "lanzou",
+        name: "蓝奏云",
+        hosts: &[],
+        protocols: &[],
+        executables: &[],
+        install_dirs: &[],
+    },
+    NetdiskProvider {
+        id: "115",
+        name: "115网盘",
+        hosts: &["115.com", "115cdn.com"],
+        protocols: &["115"],
+        executables: &["115Chrome.exe", "115.exe", "115Life.exe", "115Pan.exe", "115pc.exe"],
+        install_dirs: &[
+            r"%LOCALAPPDATA%\115Chrome",
+            r"%LOCALAPPDATA%\115Chrome\Application",
+            r"%PROGRAMFILES%\115Chrome",
+            r"%PROGRAMFILES(X86)%\115Chrome",
+            r"%LOCALAPPDATA%\115",
+            r"%PROGRAMFILES%\115",
+        ],
+    },
+    NetdiskProvider {
+        id: "tianyi",
+        name: "天翼云盘",
+        hosts: &["cloud.189.cn"],
+        protocols: &["cloud189"],
+        executables: &["eCloud.exe", "CloudClient.exe", "TianyiCloud.exe"],
+        install_dirs: &[
+            r"%LOCALAPPDATA%\Programs\eCloud",
+            r"%LOCALAPPDATA%\eCloud",
+            r"%LOCALAPPDATA%\TianyiCloud",
+            r"%PROGRAMFILES%\eCloud",
+            r"%PROGRAMFILES(X86)%\eCloud",
+            r"%PROGRAMFILES%\天翼云盘",
+        ],
+    },
+    NetdiskProvider {
+        id: "xunlei",
+        name: "迅雷云盘",
+        hosts: &["pan.xunlei.com", "yunpan.xunlei.com"],
+        protocols: &["thunder", "xunlei"],
+        executables: &["Thunder.exe", "Xunlei.exe"],
+        install_dirs: &[
+            r"%PROGRAMFILES%\Thunder Network\Thunder",
+            r"%PROGRAMFILES%\Thunder Network\Thunder\Program",
+            r"%PROGRAMFILES(X86)%\Thunder Network\Thunder",
+            r"%PROGRAMFILES(X86)%\Thunder Network\Thunder\Program",
+            r"%LOCALAPPDATA%\Thunder Network\Thunder",
+        ],
+    },
 ];
 
-fn detect_netdisk(text: &str) -> Option<SmartAction> {
-    let lower = text.to_lowercase();
-    let (_, name) = NETDISK_HOSTS.iter().find(|(host, _)| {
-        if host.chars().all(|c| c.is_ascii()) {
-            lower.contains(host)
-        } else {
-            text.contains(host)
-        }
-    })?;
-    let name = name.to_string();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NetdiskLaunchRequest {
+    provider: String,
+    url: String,
+    code: Option<String>,
+}
 
-    let url_re = re(URL_RE);
-    let netdisk_url = url_re.find(text).map(|m| m.as_str().to_string());
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
 
-    let code_re = re(EXTRACT_CODE_RE);
-    let extraction_code = code_re.captures(text).and_then(|m| {
-        m.get(1).or_else(|| m.get(2)).map(|g| g.as_str().to_string())
-    });
-
-    if netdisk_url.is_none() && extraction_code.is_none() {
-        return None;
+fn is_lanzou_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.last() != Some(&"com") {
+        return false;
     }
+    let registrable = labels[labels.len() - 2];
+    registrable.starts_with("lanzou") && registrable.len() <= 9
+}
 
-    let title = match &extraction_code {
-        Some(c) => format!("{name} · 提取码: {c}"),
-        None => format!("{name} 链接"),
+fn provider_for_host(host: &str) -> Option<&'static NetdiskProvider> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    NETDISK_PROVIDERS.iter().find(|provider| {
+        if provider.id == "lanzou" {
+            is_lanzou_host(&host)
+        } else {
+            provider
+                .hosts
+                .iter()
+                .any(|domain| host_matches_domain(&host, domain))
+        }
+    })
+}
+
+fn provider_by_id(id: &str) -> Option<&'static NetdiskProvider> {
+    NETDISK_PROVIDERS
+        .iter()
+        .find(|provider| provider.id.eq_ignore_ascii_case(id))
+}
+
+fn extract_netdisk_link(text: &str) -> Option<(reqwest::Url, &'static NetdiskProvider)> {
+    let url_re = re(URL_RE);
+    for matched in url_re.find_iter(text) {
+        let candidate = matched
+            .as_str()
+            .trim_end_matches([',', '.', ';', ':', '!', ')', ']', '}', '"', '\'']);
+        if let Some(url) = parse_web_link(candidate) {
+            if matches!(url.scheme(), "http" | "https") {
+                if let Some(host) = url.host_str() {
+                    if let Some(provider) = provider_for_host(host) {
+                        if url.path() != "/" || url.query().is_some() {
+                            return Some((url, provider));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_code_query_key(key: &str) -> bool {
+    ["pwd", "code"]
+        .iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn normalize_extraction_code(raw: &str) -> Option<String> {
+    let code = raw.trim();
+    if (4..=8).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        Some(code.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_netdisk_code(text: &str, url: &reqwest::Url) -> Option<String> {
+    for (key, value) in url.query_pairs() {
+        if is_code_query_key(&key) {
+            if let Some(code) = normalize_extraction_code(&value) {
+                return Some(code);
+            }
+        }
+    }
+    let code_re = re(EXTRACT_CODE_RE);
+    code_re
+        .captures(text)
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .and_then(|matched| normalize_extraction_code(matched.as_str()))
+}
+
+fn netdisk_launch_url(url: &reqwest::Url, code: Option<&str>) -> String {
+    let mut target = url.clone();
+    if let Some(code) = code.filter(|code| !code.is_empty()) {
+        let already_present = target.query_pairs().any(|(key, _)| is_code_query_key(&key));
+        if !already_present {
+            target.query_pairs_mut().append_pair("pwd", code);
+        }
+    }
+    target.to_string()
+}
+
+fn detect_netdisk_with<F>(text: &str, lookup: &mut F) -> Option<SmartAction>
+where
+    F: FnMut(&'static NetdiskProvider) -> Option<NetdiskInstall>,
+{
+    let (url, provider) = extract_netdisk_link(text)?;
+    let extraction_code = extract_netdisk_code(text, &url);
+    lookup(provider)?;
+
+    let launch_url = netdisk_launch_url(&url, extraction_code.as_deref());
+    let request = NetdiskLaunchRequest {
+        provider: provider.id.to_string(),
+        url: launch_url,
+        code: extraction_code.clone(),
     };
-    let subtitle = netdisk_url.clone().unwrap_or_else(|| text.to_string());
+    let title = match &extraction_code {
+        Some(code) => format!("{} · 提取码: {code}", provider.name),
+        None => format!("{} 链接", provider.name),
+    };
     Some(SmartAction {
         kind: SmartKind::NetDisk,
         title,
-        subtitle,
+        subtitle: url.to_string(),
         primary: SmartActionSpec {
-            kind: "open_url".into(),
-            arg: netdisk_url.unwrap_or_default(),
+            kind: "open_netdisk".into(),
+            arg: serde_json::to_string(&request).ok()?,
         },
-        secondary: extraction_code.as_ref().map(|c| SmartActionSpec {
+        secondary: extraction_code.as_ref().map(|code| SmartActionSpec {
             kind: "copy_text".into(),
-            arg: c.clone(),
+            arg: code.clone(),
         }),
         preview_color: None,
         hex_color: None,
@@ -568,11 +758,412 @@ fn detect_general_url(text: &str) -> Option<SmartAction> {
     })
 }
 
+// ---- 网盘客户端检测与启动 ----
+
+const NETDISK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct CachedNetdiskInstall {
+    checked_at: std::time::Instant,
+    install: Option<NetdiskInstall>,
+}
+
+fn netdisk_install_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<&'static str, CachedNetdiskInstall>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, CachedNetdiskInstall>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_netdisk_install(
+    provider: &'static NetdiskProvider,
+    refresh: bool,
+) -> Option<NetdiskInstall> {
+    if !refresh {
+        let cache = netdisk_install_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(provider.id) {
+            if entry.checked_at.elapsed() < NETDISK_CACHE_TTL {
+                return entry.install.clone();
+            }
+        }
+    }
+
+    let install = detect_netdisk_install(provider);
+    let mut cache = netdisk_install_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(
+        provider.id,
+        CachedNetdiskInstall {
+            checked_at: std::time::Instant::now(),
+            install: install.clone(),
+        },
+    );
+    install
+}
+
+fn invalidate_netdisk_install(provider_id: &str) {
+    netdisk_install_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(provider_id);
+}
+
+/// 返回受支持网盘及本机 Windows 客户端安装状态。设置页可传 refresh=true 强制重扫。
+pub fn netdisk_provider_statuses(refresh: bool) -> Vec<NetdiskProviderStatus> {
+    NETDISK_PROVIDERS
+        .iter()
+        .map(|provider| {
+            NetdiskProviderStatus {
+                id: provider.id.to_string(),
+                name: provider.name.to_string(),
+                installed: cached_netdisk_install(provider, refresh).is_some(),
+            }
+        })
+        .collect()
+}
+
+fn launch_netdisk_client(install: &NetdiskInstall, url: &str) -> Result<(), String> {
+    let mut command = std::process::Command::new(&install.executable);
+    let mut url_injected = false;
+    for template_arg in &install.args_template {
+        if template_arg.contains("%1") {
+            command.arg(template_arg.replace("%1", url));
+            url_injected = true;
+        } else {
+            command.arg(template_arg);
+        }
+    }
+    if !url_injected {
+        command.arg(url);
+    }
+    command.spawn().map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// 执行 `open_netdisk` 动作。未检测到客户端时直接报错,不回退默认浏览器。
+pub fn execute_netdisk(arg: &str) -> Result<(), String> {
+    let request: NetdiskLaunchRequest =
+        serde_json::from_str(arg).map_err(|error| format!("网盘动作参数无效: {error}"))?;
+    let provider = provider_by_id(&request.provider)
+        .ok_or_else(|| format!("不支持的网盘类型: {}", request.provider))?;
+    let url = parse_web_link(&request.url).ok_or_else(|| "网盘链接格式无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("网盘链接协议无效".to_string());
+    }
+    let host = url.host_str().ok_or_else(|| "网盘链接缺少主机名".to_string())?;
+    let url_provider =
+        provider_for_host(host).ok_or_else(|| "链接不属于受支持的网盘".to_string())?;
+    if url_provider.id != provider.id {
+        return Err("网盘链接与客户端类型不匹配".to_string());
+    }
+
+    let code = match request
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    {
+        Some(code)
+            if code.len() <= 16 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            Some(code.to_string())
+        }
+        Some(_) => return Err("提取码格式无效".to_string()),
+        None => None,
+    };
+    let launch_url = netdisk_launch_url(&url, code.as_deref());
+    let install = cached_netdisk_install(provider, false)
+        .ok_or_else(|| format!("未检测到 {} Windows 客户端", provider.name))?;
+    if let Err(error) = launch_netdisk_client(&install, &launch_url) {
+        invalidate_netdisk_install(provider.id);
+        return Err(format!("启动 {} 失败: {error}", provider.name));
+    }
+    Ok(())
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut remaining = input;
+    while let Some(start) = remaining.find('%') {
+        output.push_str(&remaining[..start]);
+        let after = &remaining[start + 1..];
+        let Some(end) = after.find('%') else {
+            output.push_str(&remaining[start..]);
+            return output;
+        };
+        let name = &after[..end];
+        if !name.is_empty() {
+            if let Ok(value) = std::env::var(name) {
+                if !value.is_empty() {
+                    output.push_str(&value);
+                    remaining = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        output.push('%');
+        output.push_str(name);
+        output.push('%');
+        remaining = &after[end + 1..];
+    }
+    output.push_str(remaining);
+    output
+}
+
+#[cfg(windows)]
+fn detect_netdisk_install(provider: &'static NetdiskProvider) -> Option<NetdiskInstall> {
+    windows_netdisk::detect(provider)
+}
+
+#[cfg(not(windows))]
+fn detect_netdisk_install(_provider: &'static NetdiskProvider) -> Option<NetdiskInstall> {
+    None
+}
+
+#[cfg(windows)]
+mod windows_netdisk {
+    use super::{expand_env_vars, NetdiskInstall, NetdiskProvider};
+    use std::path::PathBuf;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_NONE, REG_SZ,
+    };
+
+    pub(super) fn detect(provider: &NetdiskProvider) -> Option<NetdiskInstall> {
+        find_protocol_install(provider)
+            .or_else(|| find_app_path_install(provider))
+            .or_else(|| find_filesystem_install(provider))
+    }
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_registry_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let subkey_wide = to_wide(subkey);
+        let mut key = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
+        if opened != ERROR_SUCCESS {
+            return None;
+        }
+
+        let empty_name = [0u16];
+        let value_wide = value_name.map(to_wide);
+        let value_ptr = PCWSTR(
+            value_wide
+                .as_ref()
+                .map_or(empty_name.as_ptr(), |wide| wide.as_ptr()),
+        );
+        let mut value_type = REG_NONE;
+        let mut size = 0u32;
+        let query_size = unsafe {
+            RegQueryValueExW(
+                key,
+                value_ptr,
+                None,
+                Some(&mut value_type),
+                None,
+                Some(&mut size),
+            )
+        };
+        if query_size != ERROR_SUCCESS
+            || size == 0
+            || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        {
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+            return None;
+        }
+
+        let mut buffer = vec![0u16; (size as usize + 1) / 2];
+        let mut read_size = size;
+        let query_data = unsafe {
+            RegQueryValueExW(
+                key,
+                value_ptr,
+                None,
+                Some(&mut value_type),
+                Some(buffer.as_mut_ptr().cast::<u8>()),
+                Some(&mut read_size),
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if query_data != ERROR_SUCCESS {
+            return None;
+        }
+        let mut chars = (read_size as usize / 2).min(buffer.len());
+        while chars > 0 && buffer[chars - 1] == 0 {
+            chars -= 1;
+        }
+        String::from_utf16(&buffer[..chars]).ok()
+    }
+
+    fn split_args(input: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        for ch in input.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                whitespace if whitespace.is_whitespace() && !in_quotes => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
+                }
+                other => current.push(other),
+            }
+        }
+        if !current.is_empty() {
+            args.push(current);
+        }
+        args
+    }
+
+    fn parse_handler_command(command: &str) -> Option<(PathBuf, Vec<String>)> {
+        let trimmed = command.trim();
+        let (executable_raw, rest) = if let Some(stripped) = trimmed.strip_prefix('"') {
+            let end = stripped.find('"')?;
+            (&stripped[..end], &stripped[end + 1..])
+        } else {
+            let lower = trimmed.to_ascii_lowercase();
+            let end = lower.find(".exe")? + 4;
+            (&trimmed[..end], &trimmed[end..])
+        };
+        let expanded = expand_env_vars(executable_raw.trim());
+        let executable = PathBuf::from(expanded.trim_matches('"'));
+        if executable.as_os_str().is_empty() || !executable.is_file() {
+            return None;
+        }
+        Some((executable, split_args(rest)))
+    }
+
+    fn find_protocol_install(provider: &NetdiskProvider) -> Option<NetdiskInstall> {
+        for scheme in provider.protocols {
+            let candidates = [
+                (HKEY_CLASSES_ROOT, format!(r"{scheme}\shell\open\command")),
+                (
+                    HKEY_CURRENT_USER,
+                    format!(r"Software\Classes\{scheme}\shell\open\command"),
+                ),
+                (
+                    HKEY_LOCAL_MACHINE,
+                    format!(r"Software\Classes\{scheme}\shell\open\command"),
+                ),
+            ];
+            for (root, subkey) in candidates {
+                let Some(command) = read_registry_string(root, &subkey, None) else {
+                    continue;
+                };
+                if let Some((executable, args_template)) = parse_handler_command(&command) {
+                    return Some(NetdiskInstall {
+                        executable,
+                        args_template,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn find_app_path_install(provider: &NetdiskProvider) -> Option<NetdiskInstall> {
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            for base in [
+                r"Software\Microsoft\Windows\CurrentVersion\App Paths",
+                r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            ] {
+                for exe_name in provider.executables {
+                    let subkey = format!(r"{base}\{exe_name}");
+                    let Some(raw) = read_registry_string(root, &subkey, None) else {
+                        continue;
+                    };
+                    let expanded = expand_env_vars(raw.trim().trim_matches('"'));
+                    let executable = PathBuf::from(expanded);
+                    if executable.is_file() {
+                        return Some(NetdiskInstall {
+                            executable,
+                            args_template: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        for exe_name in provider.executables {
+            let subkey = format!(r"Applications\{exe_name}\shell\open\command");
+            let Some(command) = read_registry_string(HKEY_CLASSES_ROOT, &subkey, None) else {
+                continue;
+            };
+            if let Some((executable, args_template)) = parse_handler_command(&command) {
+                return Some(NetdiskInstall {
+                    executable,
+                    args_template,
+                });
+            }
+        }
+        None
+    }
+
+    fn find_filesystem_install(provider: &NetdiskProvider) -> Option<NetdiskInstall> {
+        for dir_template in provider.install_dirs {
+            let expanded = expand_env_vars(dir_template);
+            if expanded.contains('%') {
+                continue;
+            }
+            let dir = PathBuf::from(expanded);
+            if !dir.is_absolute() {
+                continue;
+            }
+            for exe_name in provider.executables {
+                let executable = dir.join(exe_name);
+                if executable.is_file() {
+                    return Some(NetdiskInstall {
+                        executable,
+                        args_template: Vec::new(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ALL: SmartToggles = SmartToggles { color: true, path: true, deep_link: true, netdisk: true, url: true };
+
+    fn fake_install() -> NetdiskInstall {
+        NetdiskInstall {
+            executable: std::path::PathBuf::from(r"C:\fixture\NetdiskClient.exe"),
+            args_template: vec!["%1".into()],
+        }
+    }
+
+    fn detect_with_installed(
+        text: &str,
+        toggles: SmartToggles,
+        for_toast: bool,
+        installed_provider: Option<&str>,
+    ) -> Option<SmartAction> {
+        detect_with_lookup(text, toggles, for_toast, |provider| {
+            (installed_provider == Some(provider.id)).then(fake_install)
+        })
+    }
 
     #[test]
     fn hex_color() {
@@ -597,29 +1188,140 @@ mod tests {
     }
 
     #[test]
-    fn github_repo() {
-        let a = detect("https://github.com/yixing233/nexclip/issues", ALL, false).unwrap();
-        assert!(matches!(a.kind, SmartKind::GitHub));
-        assert_eq!(a.title, "GitHub 仓库 · yixing233/nexclip");
-        assert_eq!(serde_json::to_value(&a).unwrap()["kind"], "github");
-        assert_eq!(a.primary.arg, "https://github.com/yixing233/nexclip");
-        assert_eq!(a.secondary.unwrap().arg, "git clone https://github.com/yixing233/nexclip.git");
-        assert_eq!(serde_json::from_str::<SmartKind>("\"git_hub\"").unwrap(), SmartKind::GitHub);
-        // .git 后缀剥离
-        let a = detect("https://github.com/u/r.git", ALL, false).unwrap();
-        assert_eq!(a.title, "GitHub 仓库 · u/r");
+    fn github_url_uses_generic_url_action() {
+        let a = detect_with_installed(
+            "https://github.com/yixing233/nexclip/issues",
+            ALL,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(a.kind, SmartKind::Url);
+        assert_eq!(a.title, "访问 github.com");
+        assert_eq!(a.primary.kind, "open_url");
+        assert_eq!(a.primary.arg, "https://github.com/yixing233/nexclip/issues");
+        assert!(a.secondary.is_none());
+        assert_eq!(serde_json::to_value(&a).unwrap()["kind"], "url");
     }
 
     #[test]
-    fn netdisk_extraction() {
+    fn netdisk_requires_installed_client_and_keeps_action_contract() {
         let text = "链接:https://pan.baidu.com/s/1abc 提取码:ab12 复制这段内容";
-        let a = detect(text, ALL, false).unwrap();
-        assert!(matches!(a.kind, SmartKind::NetDisk));
+        let a = detect_with_installed(text, ALL, false, Some("baidu")).unwrap();
+        assert_eq!(a.kind, SmartKind::NetDisk);
         assert_eq!(a.extraction_code.as_deref(), Some("ab12"));
         assert_eq!(a.title, "百度网盘 · 提取码: ab12");
-        // pwd= 参数形式
-        let a = detect("https://pan.quark.cn/s/1?pwd=xyz9", ALL, false).unwrap();
+        assert_eq!(a.primary.kind, "open_netdisk");
+        let request: NetdiskLaunchRequest = serde_json::from_str(&a.primary.arg).unwrap();
+        assert_eq!(request.provider, "baidu");
+        assert_eq!(request.url, "https://pan.baidu.com/s/1abc?pwd=ab12");
+        assert_eq!(request.code.as_deref(), Some("ab12"));
+        let serialized = serde_json::to_value(&a.primary).unwrap();
+        assert_eq!(serialized.as_object().unwrap().len(), 2);
+        assert_eq!(serialized["kind"], "open_netdisk");
+        assert_eq!(serialized["arg"], a.primary.arg);
+
+        let a = detect_with_installed(
+            "https://pan.quark.cn/s/1?pwd=xyz9",
+            ALL,
+            false,
+            Some("quark"),
+        )
+        .unwrap();
         assert_eq!(a.extraction_code.as_deref(), Some("xyz9"));
+        let request: NetdiskLaunchRequest = serde_json::from_str(&a.primary.arg).unwrap();
+        assert_eq!(request.url, "https://pan.quark.cn/s/1?pwd=xyz9");
+    }
+
+    #[test]
+    fn netdisk_without_client_does_not_create_a_card() {
+        assert!(detect_with_installed("https://pan.baidu.com/s/1abc", ALL, false, None).is_none());
+        assert!(detect_with_installed("pan.baidu.com/s/1abc", ALL, false, None).is_none());
+    }
+
+    #[test]
+    fn netdisk_text_with_code_but_no_link_is_not_a_card() {
+        for input in ["百度网盘 提取码：ab12", "百度网盘 code ab12", "pan.baidu.com 提取码 ab12"] {
+            assert!(
+                detect_with_installed(input, ALL, false, Some("baidu")).is_none(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn netdisk_toggle_and_host_matching() {
+        let off = SmartToggles { netdisk: false, ..ALL };
+        assert!(detect_with_installed(
+            "https://pan.baidu.com/s/1abc",
+            off,
+            true,
+            Some("baidu")
+        )
+        .is_none());
+        assert!(detect_with_installed(
+            "https://pan.baidu.com/s/1abc",
+            ALL,
+            true,
+            Some("baidu")
+        )
+        .is_some());
+        assert_eq!(provider_for_host("www.alipan.com").unwrap().id, "aliyun");
+        assert_eq!(provider_for_host("wwi.lanzoup.com").unwrap().id, "lanzou");
+        assert!(provider_for_host("pan.baidu.com.evil.test").is_none());
+        assert!(provider_for_host("lanzou.evil.com").is_none());
+    }
+
+    #[test]
+    fn netdisk_launch_url_adds_pwd_once() {
+        let url = parse_web_link("https://pan.baidu.com/s/1abc?foo=1").unwrap();
+        assert_eq!(
+            netdisk_launch_url(&url, Some("ab12")),
+            "https://pan.baidu.com/s/1abc?foo=1&pwd=ab12"
+        );
+        let url = parse_web_link("https://pan.baidu.com/s/1abc?pwd=ab12").unwrap();
+        assert_eq!(
+            netdisk_launch_url(&url, Some("ab12")),
+            "https://pan.baidu.com/s/1abc?pwd=ab12"
+        );
+    }
+
+    #[test]
+    fn netdisk_provider_catalog_and_request_validation() {
+        let ids: Vec<&str> = NETDISK_PROVIDERS.iter().map(|provider| provider.id).collect();
+        assert_eq!(
+            ids,
+            vec!["baidu", "aliyun", "quark", "123pan", "lanzou", "115", "tianyi", "xunlei"]
+        );
+        let status = NetdiskProviderStatus {
+            id: "baidu".into(),
+            name: "百度网盘".into(),
+            installed: true,
+        };
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({
+                "id": "baidu",
+                "name": "百度网盘",
+                "installed": true
+            })
+        );
+        let request = NetdiskLaunchRequest {
+            provider: "baidu".into(),
+            url: "https://pan.quark.cn/s/1abc".into(),
+            code: None,
+        };
+        let error = execute_netdisk(&serde_json::to_string(&request).unwrap()).unwrap_err();
+        assert!(error.contains("不匹配"));
+    }
+
+    #[test]
+    fn netdisk_status_query_returns_full_catalog() {
+        let statuses = netdisk_provider_statuses(true);
+        assert_eq!(statuses.len(), NETDISK_PROVIDERS.len());
+        assert_eq!(statuses[0].id, "baidu");
+        assert_eq!(statuses[0].name, "百度网盘");
+        assert_eq!(statuses.last().unwrap().id, "xunlei");
     }
 
     #[test]
@@ -629,6 +1331,8 @@ mod tests {
             (" HTTP://Example.COM:8080/ ", "http://example.com:8080/"),
             ("example.com", "https://example.com/"),
             ("example.com:80/path", "https://example.com:80/path"),
+            ("example.photography", "https://example.photography/"),
+            ("archive.technology/download", "https://archive.technology/download"),
             ("例子.测试", "https://xn--fsqu00a.xn--0zwm56d/"),
             ("192.0.2.1", "http://192.0.2.1/"),
             ("192.0.2.1:443/path", "http://192.0.2.1:443/path"),

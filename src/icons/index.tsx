@@ -12,7 +12,7 @@ import {
   Copy, Image as LucideImage, File as LucideFile, Link as LucideLink, Star,
   Type, Pin, PinOff, Settings as LucideSettings, Trash2, ClipboardPaste,
   Laptop, ArrowUp, LayoutGrid, MessagesSquare, GripVertical, ExternalLink,
-  Pencil, PenLine, FolderOpen, Palette, Send, Loader2, Download, FileUp,
+  Pencil, PenLine, StickyNote, FolderOpen, Palette, Send, Loader2, Download, FileUp,
   CloudUpload, SlidersHorizontal, ClipboardList, Keyboard, Info, QrCode,
   RefreshCw, X,
   MousePointer2, Highlighter as LucideHighlighter, Slash, ArrowUpRight,
@@ -26,7 +26,7 @@ import {
   IconCopy, IconPhoto, IconFile, IconLink, IconStar, IconTypography,
   IconPinned, IconPinnedOff, IconSettings, IconTrash, IconClipboardCopy,
   IconDeviceLaptop, IconArrowUp, IconLayoutGrid, IconMessages, IconGripVertical,
-  IconExternalLink, IconPencil, IconEdit, IconFolderOpen, IconPalette,
+  IconExternalLink, IconPencil, IconEdit, IconNote, IconFolderOpen, IconPalette,
   IconSend, IconLoader2, IconDownload, IconFileUpload, IconCloudUpload,
   IconAdjustmentsHorizontal, IconClipboardList, IconKeyboard, IconInfoCircle,
   IconQrcode, IconRefresh, IconX,
@@ -43,7 +43,7 @@ import {
   Trash as PhTrash, ClipboardText as PhClipboardPaste, Laptop as PhLaptop,
   ArrowUp as PhArrowUp, SquaresFour as PhGrid, Chats as PhChat,
   DotsSixVertical as PhGripVertical, ArrowSquareOut as PhExternalLink,
-  PencilSimple as PhPencil, Pen as PhPenLine, FolderOpen as PhFolderOpen,
+  PencilSimple as PhPencil, Pen as PhPenLine, NoteIcon as PhNote, FolderOpen as PhFolderOpen,
   Palette as PhPalette, PaperPlaneRight as PhSend, CircleNotch as PhSpinner,
   DownloadSimple as PhDownload, UploadSimple as PhFileUpload,
   CloudArrowUp as PhCloudUpload, SlidersHorizontal as PhSliders,
@@ -64,7 +64,7 @@ import {
   RiFileCopyLine, RiImageLine, RiFileLine, RiLink, RiStarLine, RiText,
   RiPushpinLine, RiUnpinLine, RiSettings3Line, RiDeleteBinLine,
   RiClipboardLine, RiMacbookLine, RiArrowUpLine, RiLayoutGridLine,
-  RiChat3Line, RiDraggable, RiExternalLinkLine, RiPencilLine, RiEdit2Line,
+  RiChat3Line, RiDraggable, RiExternalLinkLine, RiPencilLine, RiEdit2Line, RiStickyNoteLine,
   RiFolderOpenLine, RiPaletteLine, RiSendPlane2Line, RiLoader4Line,
   RiDownloadLine, RiUpload2Line, RiUploadCloud2Line, RiEqualizerLine,
   RiKeyboardLine, RiInformationLine, RiQrCodeLine,
@@ -82,7 +82,7 @@ export type IconName =
   | "copy" | "image" | "file" | "link" | "star" | "type"
   | "pin" | "pinOff" | "settings" | "trash" | "clipboardPaste"
   | "laptop" | "smartphone" | "globe" | "arrowUp" | "grid" | "chat" | "gripVertical"
-  | "externalLink" | "pencil" | "penLine" | "draw" | "folderOpen" | "palette"
+  | "externalLink" | "pencil" | "penLine" | "stickyNote" | "draw" | "folderOpen" | "palette"
   | "send" | "spinner" | "download" | "save" | "fileUpload"
   | "cloudUpload" | "sliders" | "clipboardList" | "keyboard" | "info"
   | "qrCode" | "refresh" | "x"
@@ -129,6 +129,7 @@ const MAP: Record<IconName, Record<IconLibraryId, IconComponent>> = {
   externalLink: { lucide: ExternalLink, tabler: IconExternalLink, phosphor: PhExternalLink, remix: RiExternalLinkLine },
   pencil: { lucide: Pencil, tabler: IconPencil, phosphor: PhPencil, remix: RiPencilLine },
   penLine: { lucide: PenLine, tabler: IconEdit, phosphor: PhPenLine, remix: RiEdit2Line },
+  stickyNote: { lucide: StickyNote, tabler: IconNote, phosphor: PhNote, remix: RiStickyNoteLine },
   draw: { lucide: PenLine, tabler: IconBallpen, phosphor: PhPenLine, remix: RiBallPenLine },
   folderOpen: { lucide: FolderOpen, tabler: IconFolderOpen, phosphor: PhFolderOpen, remix: RiFolderOpenLine },
   palette: { lucide: Palette, tabler: IconPalette, phosphor: PhPalette, remix: RiPaletteLine },

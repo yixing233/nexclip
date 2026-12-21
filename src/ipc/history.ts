@@ -32,6 +32,7 @@ export interface HistoryItem {
   /** 图片原始体积超过 10MB:仅本地保存,不参与同步(可能只有降采样预览) */
   oversized: boolean;
   isManual: boolean;
+  textTruncated?: boolean;
 }
 
 export async function historyQuery(params: {
@@ -41,6 +42,7 @@ export async function historyQuery(params: {
   urlOnly?: boolean;
   limit?: number;
   offset?: number;
+  summaries?: boolean;
 }): Promise<HistoryItem[]> {
   return invoke<HistoryItem[]>("history_query", {
     search: params.search ?? null,
@@ -49,7 +51,20 @@ export async function historyQuery(params: {
     urlOnly: params.urlOnly ?? false,
     limit: params.limit ?? 500,
     offset: params.offset ?? 0,
+    summaries: params.summaries ?? false,
   });
+}
+
+export function historyKnownTags(): Promise<string[]> {
+  return invoke<string[]>("history_known_tags");
+}
+
+export function historyDetail(id: number): Promise<HistoryItem> {
+  return invoke("history_detail", { id });
+}
+
+export function historyThumbnail(id: number): Promise<string> {
+  return invoke("history_thumbnail", { id });
 }
 
 export async function historyCount(): Promise<number> {
@@ -58,6 +73,14 @@ export async function historyCount(): Promise<number> {
 
 export async function historyDelete(id: number): Promise<void> {
   await invoke("history_delete", { id });
+}
+
+export async function historyDeleteBatch(ids: number[]): Promise<string> {
+  return invoke<string>("history_delete_batch", { ids });
+}
+
+export async function historyUndoDelete(token: string): Promise<void> {
+  await invoke("history_undo_delete", { token });
 }
 
 export async function historyToggleStar(id: number, starred: boolean): Promise<void> {
@@ -77,14 +100,34 @@ export async function historyUpdateRemark(
   await invoke("history_update_remark", { id, remark });
 }
 
+export async function historyEntryTags(id: number): Promise<string[]> {
+  return invoke<string[]>("history_entry_tags", { id });
+}
+
+export async function historySetTags(id: number, tags: string[]): Promise<void> {
+  await invoke("history_set_tags", { id, tags });
+}
+
 /// 复制条目到剪贴板(Rust 写入线程;支持文本/HTML/文件/图片)
 export async function copyItem(id: number): Promise<void> {
   await invoke("copy_item", { id });
 }
 
 /// 粘贴到目标应用(写剪贴板 + 隐藏弹窗 + SendInput Ctrl+V)
-export async function pasteItem(id: number): Promise<void> {
-  await invoke("paste_item", { id });
+export async function pasteItem(id: number, plainText = false): Promise<void> {
+  await invoke("paste_item", { id, plainText });
+}
+
+export async function pinHistoryItem(id: number): Promise<void> {
+  await invoke("pin_history_item", { id });
+}
+
+export async function historyDragOut(id: number): Promise<void> {
+  await invoke("history_drag_out", { id });
+}
+
+export async function historyOcr(id: number): Promise<string> {
+  return invoke<string>("history_ocr", { id });
 }
 
 /// 图钉开关(后端同步置顶状态,失焦隐藏依赖它)

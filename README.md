@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版：**2.0.3.1**，Windows x64。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.3.1/NexClip_Tauri_2.0.3.1_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.3.1.md)
+当前正式版：**2.0.4**，Windows x64。
+[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.4/NexClip_Tauri_2.0.4_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.4.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -25,6 +25,28 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 - **拼音与全文检索**：拼音首字母与全拼模糊搜索历史记录。
 - **应用内更新**：双通道更新检查（GitHub Releases / 直连服务器），下载进度事件、SHA-256 校验、一键安装。
 
+### 远控软件占用剪贴板（开发版）
+
+在 NexClip 的 **设置 → 剪贴板 → 远控软件 · 禁用本机剪贴板** 中，**UU 远程、向日葵、ToDesk** 各有一个开关。默认开启，沿用之前的受限启动方式。关闭后，该软件下次从 NexClip 启动时保留普通剪贴板权限。开关会自动保存，切换时不会启动或退出软件。
+
+点击软件名称旁的 **受限启动** 或 **普通启动**，也可以右键 NexClip 托盘图标启动对应软件。已经在运行的主控端保持原有权限，请在结束远控后从它的托盘菜单退出，再从 NexClip 启动。
+
+开关控制下次从 NexClip 启动时的行为。**当前权限看软件名称下方的状态**。启动后、设置窗口重新获得焦点或点击开关左侧的 **刷新** 图标时，NexClip 会只读检查当前主控端的 Windows 窗口站权限。刷新不会启动客户端，也不会更改现有进程的权限。
+
+- **已确认：主控端无本机剪贴板访问权限**：当前检查到的主控端窗口站句柄均不含剪贴板权限。
+- **隔离未生效**：开关已打开，当前主控端仍有访问权限。客户端转交启动且没有继承受限句柄时可能发生这种情况。
+- **暂时读不到**：进程还在初始化、系统不允许查询或权限结果不一致。请稍后刷新。
+
+NexClip 在 Windows 的 `Program Files` 和 `Program Files (x86)` 下查找以下主控端。便携版和自定义安装目录可能显示为未找到。
+
+| 软件 | 主控端相对路径 |
+| --- | --- |
+| UU 远程 | `Netease\GameViewer\bin\GameViewer.exe` |
+| [向日葵](https://service.oray.com/question/55153.html) | `Oray\SunLogin\SunloginClient\SunloginClient.exe` 或 `SunLogin\SunloginClient\SunloginClient.exe` |
+| [ToDesk](https://todesk.com/helpcenter/solo-213.html) | `ToDesk\ToDesk.exe` |
+
+受限启动前，NexClip 会先验证 Windows 是否拒绝测试进程打开剪贴板。UU 优先通过同一安装目录的官方启动器启动，检查时只认上表中的主控端。限制作用于直接启动的进程及继承受限窗口站的后续进程。普通快捷方式、开机自启、后台服务或重新取得权限的进程不受保证。NexClip 的「过滤远程控制应用」只影响历史记录采集。
+
 ---
 
 ## 构建与开发
@@ -33,6 +55,7 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 - Windows 10 (1809+) 或 Windows 11
 - Node.js 20.19+ 或 22.12+ 与 npm（本次构建使用 24.16.0）
 - Rust stable（MSVC 工具链；本次构建使用 1.96.0）
+- Visual Studio Build Tools（C++17 与 Windows SDK）
 - WebView2 Runtime（Win11 自带）
 
 ### 常用命令
@@ -44,6 +67,12 @@ npm run tauri dev    # 开发模式（Vite 1420 端口 + Rust 增量编译）
 npm run tauri build  # 打包 NSIS 安装包
 npm run build        # 仅构建前端（tsc --noEmit + vite build）
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# 内置远控剪贴板权限自检（退出码 0 表示通过；只启动测试进程）
+./src-tauri/target/release/nexclip-tauri.exe --nexclip-remote-self-test
+
+# 原生剪贴板占用回归（单独进程运行；验证立即暂停与释放后恢复）
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib platform::monitor::contention_tests::lock_only_clipboard_contention -- --exact --ignored --nocapture --test-threads=1
 
 # 截图界面回归（先启动 Vite；NEXCLIP_PLAYWRIGHT 可指定 Playwright 模块路径）
 node scripts/verify-screenshot.mjs
@@ -98,7 +127,7 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.3.1
+node scripts/publish-direct.mjs --publish 2.0.4
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换

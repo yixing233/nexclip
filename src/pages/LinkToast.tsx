@@ -1,222 +1,381 @@
-import { useEffect, useState } from "react";
-import { Icon } from "../icons";
-import { smartExec, hideToast, type SmartAction } from "../ipc/chat";
-import { subscribeEvent } from "../ipc/events";
-import { useTextOverflow } from "../utils/useTextOverflow";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Tooltip } from "antd";
+import { Icon, type IconName } from "../icons";
+import { hideToast, smartExec, type SmartAction, type SmartActionSpec } from "../ipc/chat";
+import { subscribeEvent } from "../ipc/events";
+import {
+  DEFAULT_TOAST_SECONDS,
+  readToastDurations,
+  subscribeToastDurations,
+  toastDurationMs,
+  type ToastDurationsMap,
+} from "../utils/toastDurations";
+import { useTextOverflow } from "../utils/useTextOverflow";
+import "./LinkToast.css";
 
-/// 智能直达 toast:右下角非激活卡片,6s 倒计时后自动隐藏(后端兜底)
+type ActionRole = "primary" | "secondary";
+
+interface ActiveCard {
+  action: SmartAction;
+  revision: number;
+  durationMs: number;
+  error: string | null;
+}
+
+interface PendingAction {
+  revision: number;
+  role: ActionRole;
+}
+
+function actionLabel(spec: SmartActionSpec, action: SmartAction): string {
+  switch (spec.kind) {
+    case "open_url":
+      return action.kind === "netdisk" ? "打开网盘" : "打开链接";
+    case "open_path":
+    case "locate_path":
+      return "打开所在位置";
+    case "open_file":
+      return "打开文件";
+    case "open_terminal":
+      return "终端";
+    case "copy_text":
+      return "复制";
+    case "open_netdisk":
+    case "open_netdisk_client":
+      return "打开网盘";
+    default:
+      return action.kind === "netdisk" || spec.kind.toLowerCase().includes("netdisk")
+        ? "打开网盘"
+        : "执行";
+  }
+}
+
+function primaryLabel(spec: SmartActionSpec, action: SmartAction): string {
+  if (spec.kind === "copy_text") {
+    return spec.arg.slice(0, 18) || "复制";
+  }
+  return actionLabel(spec, action);
+}
+
+function secondaryLabel(spec: SmartActionSpec, action: SmartAction): string {
+  return actionLabel(spec, action);
+}
+
+function actionIcon(spec: SmartActionSpec, action: SmartAction): IconName {
+  if (spec.kind === "copy_text") return "copy";
+  if (spec.kind === "open_path" || spec.kind === "locate_path") return "folderOpen";
+  if (
+    spec.kind === "open_netdisk" ||
+    spec.kind === "open_netdisk_client" ||
+    action.kind === "netdisk" ||
+    spec.kind.toLowerCase().includes("netdisk")
+  ) {
+    return "globe";
+  }
+  return "externalLink";
+}
+
+function formatError(error: unknown): string {
+  let message = "";
+  if (error instanceof Error) {
+    message = error.message;
+  } else if (typeof error === "string") {
+    message = error;
+  } else if (error && typeof error === "object" && "message" in error) {
+    message = String((error as { message?: unknown }).message ?? "");
+  } else if (error != null) {
+    message = String(error);
+  }
+  return message.replace(/^Error:\s*/i, "").trim() || "未知错误";
+}
+
+/// 智能直达卡片:右下角非激活窗口,按识别类型独立倒计时。
 export default function LinkToast() {
-  const [action, setAction] = useState<SmartAction | null>(null);
-  const [countdown, setCountdown] = useState(6);
-  const { ref: subtitleRef, truncated: subtitleTruncated } = useTextOverflow<HTMLDivElement>(action?.subtitle ?? "");
+  const [initialDurations] = useState(readToastDurations);
+  const durationsRef = useRef<ToastDurationsMap>(initialDurations);
+  const [card, setCard] = useState<ActiveCard | null>(null);
+  const [displaySeconds, setDisplaySeconds] = useState(DEFAULT_TOAST_SECONDS);
+  const [hovered, setHovered] = useState(false);
+  const [pending, setPending] = useState<PendingAction | null>(null);
 
-  useEffect(() => {
-    return subscribeEvent<SmartAction>("smart-action", (e) => {
-      setAction(e.payload);
-      setCountdown(6);
-    });
+  const cardRef = useRef<ActiveCard | null>(null);
+  const pendingRef = useRef<PendingAction | null>(null);
+  const remainingRef = useRef(DEFAULT_TOAST_SECONDS * 1000);
+  const activeRevisionRef = useRef(0);
+  const closingRevisionsRef = useRef(new Set<number>());
+  const progressRef = useRef<HTMLSpanElement>(null);
+
+  const assignPending = useCallback((next: PendingAction | null) => {
+    pendingRef.current = next;
+    setPending(next);
   }, []);
 
-  // 倒计时 → 隐藏
-  useEffect(() => {
-    if (!action) return;
-    const t = window.setInterval(() => {
-      setCountdown((c) => {
-        if (c <= 1) {
-          void hideToast();
-          setAction(null);
-          return 0;
-        }
-        return c - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(t);
-  }, [action]);
+  const paintProgress = useCallback((remaining = remainingRef.current) => {
+    const active = cardRef.current;
+    const progress = progressRef.current;
+    if (!active || !progress) return;
+    const ratio = active.durationMs > 0
+      ? Math.max(0, Math.min(1, remaining / active.durationMs))
+      : 0;
+    progress.style.transform = `scaleX(${ratio})`;
+  }, []);
 
-  const exec = async (spec: SmartAction["primary"]) => {
+  const closeCard = useCallback(async (revision: number) => {
+    if (
+      activeRevisionRef.current !== revision ||
+      closingRevisionsRef.current.has(revision)
+    ) {
+      return;
+    }
+    closingRevisionsRef.current.add(revision);
+    let hideFailed = false;
+    try {
+      await hideToast(revision);
+    } catch (error) {
+      hideFailed = true;
+      if (activeRevisionRef.current === revision && cardRef.current?.revision === revision) {
+        const failed: ActiveCard = {
+          ...cardRef.current,
+          error: `关闭卡片失败：${formatError(error)}`,
+        };
+        cardRef.current = failed;
+        setCard(failed);
+        if (pendingRef.current?.revision === revision) assignPending(null);
+      }
+    } finally {
+      closingRevisionsRef.current.delete(revision);
+    }
+    if (hideFailed) return;
+
+    if (activeRevisionRef.current === revision) {
+      activeRevisionRef.current = 0;
+      cardRef.current = null;
+      assignPending(null);
+      setCard(null);
+      setHovered(false);
+    }
+  }, [assignPending]);
+
+  const { ref: subtitleRef, truncated: subtitleTruncated } = useTextOverflow<HTMLDivElement>(
+    card?.action.subtitle ?? "",
+  );
+
+  useEffect(() => subscribeEvent<SmartAction & { toastRevision: number }>("smart-action", ({ payload }) => {
+    const revision = payload.toastRevision;
+    activeRevisionRef.current = revision;
+    const durationMs = toastDurationMs(payload.kind, durationsRef.current);
+    remainingRef.current = durationMs;
+    const next: ActiveCard = {
+      action: payload,
+      revision,
+      durationMs,
+      error: null,
+    };
+    cardRef.current = next;
+    setCard(next);
+    setDisplaySeconds(Math.max(1, Math.ceil(durationMs / 1000)));
+    assignPending(null);
+    // Intentionally keep hovered state: replacing a card under the pointer stays paused.
+  }), [assignPending]);
+
+  useEffect(() => subscribeToastDurations((nextDurations) => {
+    durationsRef.current = nextDurations;
+    const active = cardRef.current;
+    if (!active) return;
+    const nextDurationMs = toastDurationMs(active.action.kind, nextDurations);
+    if (nextDurationMs === active.durationMs) return;
+    const ratio = active.durationMs > 0
+      ? Math.max(0, Math.min(1, remainingRef.current / active.durationMs))
+      : 1;
+    const nextRemaining = Math.max(0, Math.round(nextDurationMs * ratio));
+    remainingRef.current = nextRemaining;
+    const updated: ActiveCard = { ...active, durationMs: nextDurationMs };
+    cardRef.current = updated;
+    setCard(updated);
+    setDisplaySeconds(Math.ceil(nextRemaining / 1000));
+    paintProgress(nextRemaining);
+  }), [paintProgress]);
+
+  const busyRole = card && pending?.revision === card.revision ? pending.role : null;
+  const paused = hovered || busyRole != null;
+  const activeRevision = card?.revision ?? 0;
+
+  useEffect(() => {
+    if (!activeRevision || paused) return;
+    let frame = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const delta = Math.max(0, now - last);
+      last = now;
+      remainingRef.current = Math.max(0, remainingRef.current - delta);
+      paintProgress();
+      const seconds = Math.ceil(remainingRef.current / 1000);
+      setDisplaySeconds((previous) => (previous === seconds ? previous : seconds));
+      if (remainingRef.current <= 0) {
+        void closeCard(activeRevision);
+        return;
+      }
+      frame = window.requestAnimationFrame(tick);
+    };
+    frame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeRevision, paused, closeCard, paintProgress]);
+
+  const runAction = async (spec: SmartActionSpec, role: ActionRole) => {
+    const active = cardRef.current;
+    if (
+      !active ||
+      activeRevisionRef.current !== active.revision ||
+      pendingRef.current?.revision === active.revision
+    ) {
+      return;
+    }
+    const revision = active.revision;
+    assignPending({ revision, role });
+    if (active.error) {
+      const cleared: ActiveCard = { ...active, error: null };
+      cardRef.current = cleared;
+      setCard(cleared);
+    }
+
     try {
       await smartExec(spec);
-    } finally {
-      await hideToast();
-      setAction(null);
+    } catch (error) {
+      if (activeRevisionRef.current !== revision || cardRef.current?.revision !== revision) {
+        return;
+      }
+      const current = cardRef.current;
+      remainingRef.current = current.durationMs;
+      const failed: ActiveCard = {
+        ...current,
+        error: `操作失败：${formatError(error)}`,
+      };
+      cardRef.current = failed;
+      setCard(failed);
+      setDisplaySeconds(Math.ceil(current.durationMs / 1000));
+      paintProgress(current.durationMs);
+      if (pendingRef.current?.revision === revision) assignPending(null);
+      return;
     }
+
+    if (activeRevisionRef.current !== revision) return;
+    await closeCard(revision);
   };
 
-  if (!action) {
-    return null;
-  }
+  if (!card) return null;
 
+  const { action } = card;
+  const secondary = action.secondary;
   const isColor = action.previewColor != null;
+  const progressRatio = card.durationMs > 0
+    ? Math.max(0, Math.min(1, remainingRef.current / card.durationMs))
+    : 0;
 
   return (
     <div
-      style={{
-        padding: 12,
-        borderRadius: 10,
-        background: "var(--ant-color-bg-container, #fff)",
-        boxShadow: "0 6px 24px rgba(0,0,0,0.22)",
-        border: "1px solid rgba(128,128,128,0.2)",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        height: "100vh",
-        boxSizing: "border-box",
-      }}
+      className={`link-toast${paused ? " is-paused" : ""}`}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      aria-busy={busyRole != null}
     >
-      {/* 头部:标题 + 倒计时 + 关闭 */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <div className="link-toast-header">
         {isColor && (
           <span
-            style={{
-              width: 22,
-              height: 22,
-              borderRadius: 6,
-              background: action.previewColor!,
-              border: "1px solid rgba(128,128,128,0.3)",
-              flexShrink: 0,
-            }}
+            className="link-toast-color-dot"
+            style={{ background: action.previewColor! }}
+            aria-hidden="true"
           />
         )}
+        <span className="link-toast-title" title={action.title}>{action.title}</span>
         <span
-          style={{
-            fontSize: 13,
-            fontWeight: 600,
-            flex: 1,
-            overflow: "hidden",
-            display: "-webkit-box",
-            WebkitLineClamp: 2,
-            WebkitBoxOrient: "vertical",
-            wordBreak: "break-all",
-            lineHeight: 1.4,
-          }}
-          title={action.title}
+          className={`link-toast-countdown${paused ? " is-paused" : ""}`}
+          title={
+            hovered
+              ? "悬停已暂停，移开后继续"
+              : busyRole != null
+                ? "操作处理中，倒计时已暂停"
+                : "自动关闭倒计时"
+          }
+          aria-label={`剩余 ${displaySeconds} 秒${paused ? "，倒计时已暂停" : ""}`}
         >
-          {action.title}
+          {displaySeconds}s
         </span>
-        <span style={{ fontSize: 11, color: "var(--ant-color-text-tertiary, #999)" }}>{countdown}s</span>
         <button
-          onClick={() => {
-            void hideToast();
-            setAction(null);
-          }}
-          style={{ border: "none", background: "transparent", cursor: "pointer", color: "var(--ant-color-text-tertiary, #999)", padding: 2, display: "flex" }}
+          type="button"
+          className="link-toast-close"
+          aria-label="关闭智能直达卡片"
+          onClick={() => void closeCard(card.revision)}
         >
           <Icon name="x" size={14} />
         </button>
       </div>
 
       <Tooltip title={subtitleTruncated ? action.subtitle : null} mouseEnterDelay={0.4}>
-      <div
-        ref={subtitleRef}
-        style={{
-          fontSize: 11.5,
-          color: "var(--ant-color-text-tertiary, #888)",
-          // 长链接允许换行(最多两行),不再单行截断
-          overflow: "hidden",
-          display: "-webkit-box",
-          WebkitLineClamp: 2,
-          WebkitBoxOrient: "vertical",
-          wordBreak: "break-all",
-          lineHeight: 1.5,
-        }}
-      >
-        {action.subtitle}
-      </div>
+        <div ref={subtitleRef} className="link-toast-subtitle">{action.subtitle}</div>
       </Tooltip>
 
-      {/* 颜色三格式 */}
       {isColor && (
-        <div style={{ display: "flex", gap: 6, fontSize: 11, fontFamily: "monospace" }}>
-          <span style={{ background: "rgba(128,128,128,0.1)", padding: "2px 6px", borderRadius: 4 }}>
-            {action.hexColor}
-          </span>
-          <span style={{ background: "rgba(128,128,128,0.1)", padding: "2px 6px", borderRadius: 4 }}>
-            {action.rgbColor}
-          </span>
-          <span style={{ background: "rgba(128,128,128,0.1)", padding: "2px 6px", borderRadius: 4 }}>
-            {action.hslColor}
-          </span>
+        <div className="link-toast-color-formats">
+          {[action.hexColor, action.rgbColor, action.hslColor].map((value, index) => (
+            value ? (
+              <span key={index} title={value}>{value}</span>
+            ) : null
+          ))}
         </div>
       )}
 
-      {/* 提取码 */}
       {action.extractionCode && (
-        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-          提取码:
-          <span
-            style={{
-              fontFamily: "monospace",
-              fontWeight: 700,
-              fontSize: 14,
-              background: "rgba(37,99,235,0.1)",
-              color: "var(--ant-color-primary, #2563eb)",
-              padding: "2px 8px",
-              borderRadius: 4,
-            }}
-          >
-            {action.extractionCode}
-          </span>
+        <div className="link-toast-extraction">
+          <span>提取码</span>
+          <strong>{action.extractionCode}</strong>
         </div>
       )}
 
-      {/* 按钮区 */}
-      <div style={{ display: "flex", gap: 8, marginTop: "auto" }}>
+      {card.error && (
+        <div className="link-toast-error" role="alert" title={card.error}>
+          {card.error}
+        </div>
+      )}
+
+      <div className="link-toast-actions">
         <button
-          onClick={() => void exec(action.primary)}
-          style={{
-            flex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 6,
-            padding: "7px 0",
-            border: "none",
-            borderRadius: 7,
-            background: "var(--ant-color-primary, #2563EB)",
-            color: "#fff",
-            fontSize: 12.5,
-            fontWeight: 600,
-            cursor: "pointer",
-          }}
+          type="button"
+          className="link-toast-action link-toast-primary"
+          disabled={busyRole != null}
+          aria-busy={busyRole === "primary"}
+          onClick={() => void runAction(action.primary, "primary")}
         >
-          <Icon name="externalLink" size={13} />
-          {action.primary.kind === "copy_text" ? (
-            <>
-              <Icon name="copy" size={12} /> {action.primary.arg.slice(0, 18)}
-            </>
+          {busyRole === "primary" ? (
+            <Icon name="spinner" size={13} className="link-toast-spin" />
           ) : (
-            action.primary.kind === "open_url"
-              ? "打开链接"
-              : action.primary.kind === "open_path"
-                ? "打开文件夹"
-                : action.primary.kind === "locate_path"
-                  ? "定位文件"
-                  : action.primary.kind === "open_file"
-                    ? "打开文件"
-                    : "执行"
+            <Icon name={actionIcon(action.primary, action)} size={13} />
           )}
+          <span className="link-toast-action-label">
+            {primaryLabel(action.primary, action)}
+          </span>
         </button>
-        {action.secondary && (
+        {secondary && (
           <button
-            onClick={() => void exec(action.secondary!)}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 5,
-              padding: "7px 10px",
-              border: "1px solid rgba(128,128,128,0.3)",
-              borderRadius: 7,
-              background: "transparent",
-              color: "var(--ant-color-text, #333)",
-              fontSize: 12,
-              cursor: "pointer",
-            }}
+            type="button"
+            className="link-toast-action link-toast-secondary"
+            disabled={busyRole != null}
+            aria-busy={busyRole === "secondary"}
+            onClick={() => void runAction(secondary, "secondary")}
           >
-            {action.secondary.kind === "copy_text" ? <Icon name="copy" size={12} /> : <Icon name="externalLink" size={12} />}
-            {action.secondary.kind === "copy_text" ? "复制" : "终端"}
+            {busyRole === "secondary" ? (
+              <Icon name="spinner" size={12} className="link-toast-spin" />
+            ) : (
+              <Icon name={actionIcon(secondary, action)} size={12} />
+            )}
+            <span className="link-toast-action-label">
+              {secondaryLabel(secondary, action)}
+            </span>
           </button>
         )}
+      </div>
+
+      <div className="link-toast-progress" aria-hidden="true">
+        <span ref={progressRef} style={{ transform: `scaleX(${progressRatio})` }} />
       </div>
     </div>
   );

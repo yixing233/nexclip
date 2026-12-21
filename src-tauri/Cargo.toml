@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.3+1"
+version = "2.0.4"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -9,6 +9,7 @@ name = "nexclip_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
@@ -47,9 +48,20 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Globalization",
+    "Storage_Streams",
+    "Foundation_Collections",
+    "Win32_System_WinRT",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemServices",
+    "implement",
 ] }
+windows-core = "0.58"
 xcap = "0.9"
 base64 = "0.22"
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util"] }
 
 [profile.release]
 opt-level = "s"

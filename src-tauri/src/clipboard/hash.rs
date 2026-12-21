@@ -12,20 +12,10 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// 文本内容哈希。html 非空时把它一并纳入(\u0001 分隔),
-/// 使同一段文字的"纯文本版"与"富文本版"成为两条独立记录,
-/// 而不会互相 TouchByHash 置顶把富文本吃掉。
-pub fn hash_text(text: &str, html: Option<&str>) -> String {
-    match html {
-        Some(h) if !h.is_empty() => {
-            let mut joined = String::with_capacity(text.len() + h.len() + 1);
-            joined.push_str(text);
-            joined.push('\u{0001}');
-            joined.push_str(h);
-            hash_bytes(joined.as_bytes())
-        }
-        _ => hash_bytes(text.as_bytes()),
-    }
+/// 文本内容哈希。身份只取可见文本,富文本 HTML 作为随行属性保存,
+/// 使同一段文字的纯文本版与富文本版归并为同一条记录。
+pub fn hash_text(text: &str, _html: Option<&str>) -> String {
+    hash_bytes(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -42,9 +32,11 @@ mod tests {
     }
 
     #[test]
-    fn hash_text_html_separates() {
+    fn hash_text_ignores_html() {
         let plain = hash_text("hello", None);
         assert_eq!(plain, hash_text("hello", Some("")));
-        assert_ne!(plain, hash_text("hello", Some("<b>hello</b>")));
+        assert_eq!(plain, hash_text("hello", Some("<b>hello</b>")));
+        assert_eq!(plain, hash_bytes(b"hello"));
+        assert_ne!(plain, hash_text("hello!", None));
     }
 }
