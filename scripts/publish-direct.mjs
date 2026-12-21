@@ -14,10 +14,12 @@ function sha256(bytes) {
 }
 
 function validateRelease(release) {
+  const installerUrl = `${origin}/releases/${release.filename}`;
+  const cacheBustedUrl = `${installerUrl}?v=${release.sha256?.slice(0, 12)}`;
   if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(release.version)
     || release.tag_name !== `v${release.version}`
     || release.filename !== `NexClip_Tauri_${release.version}_x64-setup.exe`
-    || release.url !== `${origin}/releases/${release.filename}`
+    || (release.url !== installerUrl && release.url !== cacheBustedUrl)
     || !/^[a-f0-9]{64}$/.test(release.sha256)
     || !Number.isSafeInteger(release.size) || release.size <= 0) {
     throw new Error("Invalid Tauri release metadata");
@@ -90,7 +92,7 @@ async function publish(version, host = "root@47.116.39.247") {
     version, tag_name: `v${version}`, name: `NexClip Tauri v${version} - Windows`,
     body: readFileSync(new URL(`../docs/releases/v${version}.md`, import.meta.url), "utf8").trim(),
     html_url: `https://github.com/${repository}/releases/tag/v${version}`,
-    filename, url: `${origin}/releases/${filename}`, size: bytes.length,
+    filename, url: `${origin}/releases/${filename}?v=${digest.slice(0, 12)}`, size: bytes.length,
     file_size_bytes: bytes.length, sha256: digest,
   };
   validateRelease(release);

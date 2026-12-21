@@ -35,6 +35,13 @@ test("publishes Tauri without changing old or unknown channels and keeps a backu
   assert.equal(existsSync(join(data.directory, data.stagedName)), false);
 });
 
+test("accepts a content-hash query to refresh cached installer URLs", (t) => {
+  const data = fixture(t);
+  data.release.url += `?v=${data.release.sha256.slice(0, 12)}`;
+  assert.equal(activateRelease(data).version, data.release.version);
+  assert.deepEqual(JSON.parse(readFileSync(join(data.directory, "version.json"))).windowsTauri, data.release);
+});
+
 test("corrupt uploads leave the manifest and published installer untouched", (t) => {
   const data = fixture(t);
   writeFileSync(join(data.directory, data.stagedName), "corrupt");
