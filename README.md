@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版：**2.0.5**，Windows x64。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.5/NexClip_Tauri_2.0.5_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.5.md)
+当前正式版：**2.0.4**，Windows x64。
+[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.4/NexClip_Tauri_2.0.4_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.4.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
