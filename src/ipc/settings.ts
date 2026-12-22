@@ -219,8 +219,8 @@ export async function syncPairRevoke(code: string): Promise<void> {
 }
 
 /// 6 位码确认配对(成功后自动重连推送)
-export async function syncPairConfirm(code: string): Promise<void> {
-  await invoke("sync_pair_confirm", { code });
+export async function syncPairConfirm(code: string, authorizationCode: string): Promise<void> {
+  await invoke("sync_pair_confirm", { code, authorizationCode });
 }
 
 export async function syncTestConnection(): Promise<[boolean, string]> {

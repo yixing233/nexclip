@@ -448,6 +448,8 @@ async fn pump_once(
     event_tx: mpsc::Sender<PushEvent>,
     state_tx: mpsc::Sender<PushState>,
 ) -> Result<(), String> {
+    let mut params = params;
+    params.server_url = super::route::canonical(&params.server_url).to_string();
     if super::route::prefer_direct(&params.server_url) {
         let mut direct = params.clone();
         direct.server_url = super::route::DIRECT.into();

@@ -820,7 +820,12 @@ pub fn settings_set(
     }
 
     if let Some(v) = patch.server_url {
-        next.server_url = v.trim().trim_end_matches('/').to_string();
+        let url = v.trim().trim_end_matches('/');
+        if crate::sync::route::canonical(url) != crate::sync::route::canonical(&current.server_url) {
+            next.auth_token.clear();
+            next.is_paired = false;
+        }
+        next.server_url = url.to_string();
     }
     if let Some(v) = patch.device_name {
         let v = v.trim().to_string();
@@ -1572,23 +1577,25 @@ pub async fn sync_pair_revoke(state: State<'_, SharedState>, code: String) -> Re
         .map_err(|e| e.to_string())
 }
 
-/// 确认配对:6 位码 → 保存设备令牌 → 重连推送 + 刷新设备列表。
+/// 服务器授权或配对成功后保存设备令牌。
 #[tauri::command]
 pub async fn sync_pair_confirm(
     app: tauri::AppHandle,
     state: State<'_, SharedState>,
     code: String,
+    authorization_code: Option<String>,
 ) -> Result<(), String> {
-    let (server_url, device_id, device_name) = {
+    let (server_url, device_id, device_name, current_token) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         (
             guard.settings.server_url.clone(),
             guard.settings.device_id.clone(),
             guard.settings.device_name.clone(),
+            guard.settings.auth_token.clone(),
         )
     };
     let (token, _status, _user) = crate::sync::api::pair(
-        &server_url, &code, &device_id, &device_name, "Windows",
+        &server_url, &code, &device_id, &device_name, authorization_code.as_deref().unwrap_or(""), &current_token,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -1597,6 +1604,10 @@ pub async fn sync_pair_confirm(
     }
     {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.settings.server_url != server_url || guard.settings.device_id != device_id
+            || guard.settings.auth_token != current_token {
+            return Err("服务器或设备已变更，请重新授权".into());
+        }
         guard.settings.auth_token = token;
         guard.settings.is_paired = true;
         crate::settings::save_settings(&guard.settings);

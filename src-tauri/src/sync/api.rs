@@ -154,6 +154,11 @@ pub(super) fn direct_client() -> Result<&'static reqwest::Client, ApiError> {
 async fn execute(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
     let (standard, request) = req.build_split();
     let mut request = request?;
+    if request.url().origin().ascii_serialization() == route::DIRECT
+        && request.url().username().is_empty() && request.url().password().is_none()
+        && request.url().path().starts_with("/api/") {
+        let _ = request.url_mut().set_host(Some("nexclip.157342.xyz"));
+    }
     let Some(url) = route::direct_url(request.url()) else {
         return standard.execute(request).await;
     };
@@ -1139,17 +1144,18 @@ pub async fn revoke_pairing_code(
     Err(read_error_detail(resp).await)
 }
 
-/// POST /api/pair:6 位码配对,返回 (deviceToken, status, userId)。
+/// Activate a device or join an existing group. Never persist the activation code.
 pub async fn pair(
-    server_url: &str, code: &str, device_id: &str, device_name: &str, platform: &str,
+    server_url: &str, code: &str, device_id: &str, device_name: &str,
+    authorization_code: &str, current_token: &str,
 ) -> Result<(String, String, String), ApiError> {
     let payload = serde_json::json!({
         "code": code.trim(), "deviceId": device_id,
-        "deviceName": device_name, "platform": platform,
+        "deviceName": device_name, "platform": "Windows", "authorizationCode": authorization_code.trim(),
     });
     let json: serde_json::Value = send_json(
-        client()?.post(endpoint(server_url, "/api/pair")).json(&payload),
-        "", "",
+        client()?.post(endpoint(server_url, if code.trim().is_empty() { "/api/pair/activate" } else { "/api/pair" })).json(&payload),
+        device_id, current_token,
     ).await?;
     Ok((
         json.get("deviceToken").and_then(|v| v.as_str()).unwrap_or("").to_string(),

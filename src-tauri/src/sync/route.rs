@@ -1,10 +1,19 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const ORIGINAL: &str = "https://nexclip.157342.xyz";
+pub(crate) const ORIGINAL: &str = "https://nexclip.157342.xyz";
 pub(super) const DIRECT: &str = "https://sync.157342.xyz";
 const BACKOFF: Duration = Duration::from_secs(60);
 static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn canonical(origin: &str) -> &str {
+    let url = origin.trim_end_matches('/');
+    if url.eq_ignore_ascii_case(DIRECT) || url.eq_ignore_ascii_case(ORIGINAL) {
+        ORIGINAL
+    } else {
+        url
+    }
+}
 
 pub(super) fn prefer_direct(origin: &str) -> bool {
     origin.trim_end_matches('/').eq_ignore_ascii_case(ORIGINAL)
@@ -33,7 +42,7 @@ pub(super) fn direct_url(url: &reqwest::Url) -> Option<reqwest::Url> {
     let path = url.path().strip_prefix("/api/")?.split('/').next()?;
     if !matches!(
         path,
-        "clipboard" | "images" | "devices" | "health" | "pairing-codes" | "pair"
+        "clipboard" | "images" | "devices" | "health" | "pairing-codes" | "pair" | "files" | "file-offers"
     ) {
         return None;
     }
@@ -47,6 +56,8 @@ mod tests {
     use super::*;
     #[test]
     fn only_hosted_sync_traffic_is_routed() {
+        assert_eq!(canonical(DIRECT), ORIGINAL);
+        assert_eq!(canonical("https://sync.157342.xyz/custom"), "https://sync.157342.xyz/custom");
         let url = reqwest::Url::parse("https://nexclip.157342.xyz/api/clipboard/history?limit=100")
             .unwrap();
         assert_eq!(

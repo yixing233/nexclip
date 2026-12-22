@@ -281,6 +281,8 @@ function SyncSection({
   const { message } = AntApp.useApp();
   const [syncState, setSyncState] = useState<SyncState | null>(null);
   const [pairing, setPairing] = useState<PairingCode | null>(null);
+  const [authorizationCode, setAuthorizationCode] = useState("");
+  const [activating, setActivating] = useState(false);
   // 设备列表手动刷新(从服务端拉真值)
   const [refreshingDevices, setRefreshingDevices] = useState(false);
   const refreshDevices = async () => {
@@ -431,13 +433,16 @@ function SyncSection({
 
   const confirmPair = async () => {
     if (!await commitAddress()) return;
-    if (!/^\d{6}$/.test(codeInput.trim())) {
+    if (activating) return;
+    if (codeInput && !/^\d{6}$/.test(codeInput.trim())) {
       void message.error("请输入 6 位数字配对码");
       return;
     }
     try {
-      await syncPairConfirm(codeInput.trim());
-      void message.success("配对成功!推送通道已连接");
+      setActivating(true);
+      await syncPairConfirm(codeInput.trim(), authorizationCode.trim());
+      setAuthorizationCode("");
+      void message.success(codeInput ? "已加入同步组" : "服务器授权成功");
       setPairing(null);
       setCodeInput("");
       await onRefreshSettings();
@@ -445,6 +450,8 @@ function SyncSection({
       await onDevicesChanged();
     } catch (e) {
       void message.error(String(e));
+    } finally {
+      setActivating(false);
     }
   };
 
@@ -459,11 +466,11 @@ function SyncSection({
             aria-label="服务器地址"
             readOnly={savingAddress}
             value={addressDraft ?? s.serverUrl}
-            onChange={(e) => setAddressDraft(e.target.value)}
+            onChange={(e) => { setAuthorizationCode(""); setCodeInput(""); setAddressDraft(e.target.value); }}
             onBlur={() => void commitAddress()}
             onPressEnter={(e) => { if (!e.nativeEvent.isComposing) e.currentTarget.blur(); }}
             onKeyDown={(e) => { if (e.key === "Escape") setAddressDraft(null); }}
-            placeholder="http://127.0.0.1:5033"
+            placeholder="https://sync.157342.xyz"
           />
           <Button size="small" loading={testing} onClick={() => void doTest()}>
             测试
@@ -524,17 +531,22 @@ function SyncSection({
       </Row>
 
       </div>
-      <SectionTitle>配对</SectionTitle>
+      <SectionTitle>服务器授权与配对</SectionTitle>
       <div className="settings-group">
+      <Row title="服务器授权码" desc={s.isPaired ? "已有设备凭据。仅在需要更换授权时填写" : "向管理员获取。单独激活会创建新组，加入已有组请同时填写配对码"}>
+        <Input.Password autoComplete="off" style={{ width: 230 }} placeholder="管理员签发的授权码"
+          value={authorizationCode} onChange={e => setAuthorizationCode(e.target.value)}
+          onPressEnter={() => { if (authorizationCode.trim()) void confirmPair(); }} />
+      </Row>
       <Row
         title="生成配对码"
-        desc="给其他设备用:在其上输入此码或扫 QR,即可加入同步(已配对设备也可邀请新设备)"
+        desc="配对码仅用于加入此同步组，新设备还需服务器授权"
       >
         <Button size="small" icon={<Icon name="qrCode" size={13} />} onClick={() => void startPair()}>
           生成配对码
         </Button>
       </Row>
-      <Row title="输入配对码" desc="在下方输入另一台设备生成的 6 位配对码,完成本设备配对">
+      <Row title="配对码（可选）" desc="加入已有组时，填写该组设备生成的 6 位码">
         <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
           <Input
             className="settings-mono-input"
@@ -546,8 +558,8 @@ function SyncSection({
             onPressEnter={() => void confirmPair()}
             style={{ width: 150 }}
           />
-          <Button className="settings-pair-button" size="small" type="primary" disabled={!/^\d{6}$/.test(codeInput)} onClick={() => void confirmPair()}>
-            配对
+          <Button className="settings-pair-button" size="small" type="primary" loading={activating} disabled={codeInput ? !/^\d{6}$/.test(codeInput) : !authorizationCode.trim()} onClick={() => void confirmPair()}>
+            {codeInput ? "加入" : "授权"}
           </Button>
         </span>
       </Row>

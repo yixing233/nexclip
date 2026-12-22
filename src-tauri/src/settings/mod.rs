@@ -160,7 +160,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            server_url: "http://127.0.0.1:5033".into(),
+            server_url: "https://sync.157342.xyz".into(),
             auth_token: String::new(),
             is_paired: false,
             device_id: String::new(),
@@ -229,7 +229,7 @@ impl Settings {
             self.device_name = machine_name();
         }
         if self.server_url.trim().is_empty() {
-            self.server_url = "http://127.0.0.1:5033".into();
+            self.server_url = "https://sync.157342.xyz".into();
         }
     }
 }
@@ -681,7 +681,7 @@ mod tests {
     fn missing_fields_fall_back_to_defaults() {
         let dto: SettingsDto = serde_json::from_str("{}").unwrap();
         let s = dto_to_settings(dto, Settings::default());
-        assert_eq!(s.server_url, "http://127.0.0.1:5033");
+        assert_eq!(s.server_url, "https://sync.157342.xyz");
         assert_eq!(s.hotkey, "Alt+V");
         assert_eq!(s.hotkey_annotation, "Ctrl+Alt+D");
         assert_eq!(s.max_history, 200);

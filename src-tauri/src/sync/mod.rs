@@ -12,4 +12,4 @@ pub mod api;
 pub mod engine;
 pub mod local_transfer;
 pub mod push;
-mod route;
+pub(crate) mod route;
