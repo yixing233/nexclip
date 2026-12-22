@@ -244,7 +244,25 @@ object SyncSettings {
 
     /** 服务器地址(默认本机联调地址,可在设置页修改) */
     fun serverUrl(context: Context): String =
-        prefs(context).getString(KEY_SERVER_URL, "http://192.168.0.102:5033") ?: "http://192.168.0.102:5033"
+        prefs(context).getString(KEY_SERVER_URL, null)?.takeIf { it.isNotBlank() } ?: "https://sync.157342.xyz"
+
+    fun sameServer(a: String, b: String): Boolean {
+        fun canonical(url: String) = when (val origin = url.trim().trimEnd('/')) {
+            "https://nexclip.157342.xyz" -> "https://sync.157342.xyz"
+            else -> origin
+        }
+        return canonical(a) == canonical(b)
+    }
+
+    fun tokenFor(context: Context, url: String) =
+        if (sameServer(url, serverUrl(context))) deviceToken(context) else ""
+
+    fun saveServer(context: Context, url: String, token: String? = null) {
+        val editor = prefs(context).edit().putString(KEY_SERVER_URL, url)
+        if (token != null) editor.putString(KEY_DEVICE_TOKEN, token).putBoolean(KEY_PAIRED, true)
+        else if (!sameServer(url, serverUrl(context))) editor.remove(KEY_DEVICE_TOKEN).putBoolean(KEY_PAIRED, false)
+        editor.apply()
+    }
 
     /** 是否已完成配对且拥有有效设备凭证。 */
     /**

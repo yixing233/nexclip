@@ -53,7 +53,13 @@ internal class DirectSyncRoute(private val now: () -> Long = System::nanoTime) :
     }
 
     override fun intercept(chain: Interceptor.Chain): Response {
-        val original = chain.request()
+        val incoming = chain.request()
+        val url = incoming.url
+        val original = if (url.isHttps && url.host == "sync.157342.xyz" && url.port == 443 &&
+            url.username.isEmpty() && url.password.isEmpty() &&
+            (url.encodedPath.startsWith("/api/") || url.encodedPath.startsWith("/hubs/clipboard"))) {
+            incoming.newBuilder().url(url.newBuilder().host("nexclip.157342.xyz").build()).build()
+        } else incoming
         val direct = directUrl(original.url) ?: return chain.proceed(original)
         val request = original.newBuilder().url(direct).build()
         val response = try {

@@ -13,8 +13,8 @@ android {
         applicationId = "clip.yixing.sync"
         minSdk = 31
         targetSdk = 36
-        versionCode = 14
-        versionName = "20261222.01"
+        versionCode = 15
+        versionName = "20261222.02"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -778,9 +778,7 @@ internal fun SettingsPage(
                                 Button(
                                     onClick = {
                                         val newUrl = urlState.text.toString().trim()
-                                        prefs.edit()
-                                            .putString(SyncSettings.KEY_SERVER_URL, newUrl)
-                                            .apply()
+                                        SyncSettings.saveServer(context, newUrl)
                                         scope.launch { snackbarHostState.showAppSnack("已保存", SnackType.Success) }
                                         devicesReload++
                                         if (ClipboardMonitorService.isRunning.value) {
@@ -802,7 +800,7 @@ internal fun SettingsPage(
                                             return@Button
                                         }
                                         testing = true
-                                        val api = SyncApi(url, SyncSettings.ensureDeviceId(context), SyncSettings.deviceToken(context))
+                                        val api = SyncApi(url, SyncSettings.ensureDeviceId(context), SyncSettings.tokenFor(context, url))
                                         scope.launch {
                                             val (ok, msg) = withContext(Dispatchers.IO) {
                                                 api.testConnection()
@@ -840,7 +838,7 @@ internal fun SettingsPage(
                                         }
                                         generatingCode = true
                                         val genDeviceId = SyncSettings.ensureDeviceId(context)
-                                        val api = SyncApi(url, genDeviceId, SyncSettings.deviceToken(context))
+                                        val api = SyncApi(url, genDeviceId, SyncSettings.tokenFor(context, url))
                                         scope.launch {
                                             val result = withContext(Dispatchers.IO) {
                                                 runCatching { api.createPairingCode(genDeviceId, SyncSettings.deviceName(context)) }
@@ -874,7 +872,7 @@ internal fun SettingsPage(
                                     colors = ButtonDefaults.buttonColorsPrimary(),
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(if (pairing) "配对中…" else "输入配对码")
+                                    Text(if (pairing) "连接中…" else "授权与配对")
                                 }
                             }
                             if (pairing) {
@@ -902,7 +900,7 @@ internal fun SettingsPage(
                             }
                         ) {
                             if (!SyncSettings.isPaired(context) || SyncSettings.deviceToken(context).isBlank()) {
-                                Text("当前未加入任何设备组。可在上方生成配对码或输入其他设备的配对码接入。", fontSize = 13.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
+                                Text("首次使用请点「授权与配对」，输入管理员签发的服务器授权码。", fontSize = 13.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
                             } else if (devices.isEmpty() && !devicesLoading && devicesError == null) {
                                 Text("设备组中暂无其他设备。", fontSize = 13.sp, color = MiuixTheme.colorScheme.onBackgroundVariant)
                             }
@@ -1367,7 +1365,7 @@ internal fun SettingsPage(
                                                     generatingCode = true
                                                     val genDeviceId = SyncSettings.ensureDeviceId(context)
                                                     val genDeviceName = SyncSettings.deviceName(context)
-                                                    val api = SyncApi(url, genDeviceId, SyncSettings.deviceToken(context))
+                                                    val api = SyncApi(url, genDeviceId, SyncSettings.tokenFor(context, url))
                                                     scope.launch {
                                                         val r = withContext(Dispatchers.IO) {
                                                             runCatching { api.createPairingCode(genDeviceId, genDeviceName) }
@@ -1413,7 +1411,7 @@ internal fun SettingsPage(
                                                     modifier = Modifier.size(16.dp)
                                                 )
                                                 Spacer(Modifier.width(6.dp))
-                                                Text(if (pairing) "配对中…" else "开始配对")
+                                                Text(if (pairing) "连接中…" else "授权与配对")
                                             }
                                         }
                                         if (pairing) {
@@ -1453,7 +1451,7 @@ internal fun SettingsPage(
                                         if (!SyncSettings.isPaired(context) || SyncSettings.deviceToken(context).isBlank()) {
                                             Spacer(Modifier.height(8.dp))
                                             Text(
-                                                text = "当前未加入任何设备组。请点击上方「生成配对码」或「输入配对码」接入。",
+                                                text = "首次使用请点「授权与配对」，输入管理员签发的服务器授权码。",
                                                 fontSize = 13.sp,
                                                 color = MiuixTheme.colorScheme.onBackgroundVariant
                                             )
@@ -2124,16 +2122,17 @@ internal fun SettingsPage(
         }
     }
 
-    // 配对对话框 (6 位纯数字配对码或扫码接入)
+    val authorizationState = remember(showPairDialog) { TextFieldState() }
     WindowDialog(
         show = showPairDialog,
-        title = "开始配对",
-        summary = "输入 6 位配对码或点击下方「扫一扫」快速接入设备组",
+        title = "授权与配对",
+        summary = "首次使用请向管理员获取授权码。单独授权创建新组，加入已有组请同时填配对码。已授权设备可只填配对码。",
         onDismissRequest = { showPairDialog = false }
     ) {
+        AuthorizationField(authorizationState)
         TextField(
             state = dialogCodeState,
-            label = "6 位数字配对码",
+            label = "6 位配对码（可选）",
             useLabelAsPlaceholder = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth()
@@ -2185,27 +2184,26 @@ internal fun SettingsPage(
                         scope.launch { snackbarHostState.showAppSnack("请先填写服务器地址", SnackType.Info) }
                         return@Button
                     }
-                    if (code.isEmpty()) {
-                        scope.launch { snackbarHostState.showAppSnack("请输入 6 位配对码", SnackType.Info) }
+                    val authorization = authorizationState.text.toString().trim()
+                    if ((code.isEmpty() && authorization.isEmpty()) || (code.isNotEmpty() && !Regex("[0-9]{6}").matches(code))) {
+                        scope.launch { snackbarHostState.showAppSnack("请输入授权码或有效的 6 位配对码", SnackType.Info) }
                         return@Button
                     }
                     pairing = true
                     showPairDialog = false
                     val deviceId = SyncSettings.ensureDeviceId(context)
                     val genDevName = SyncSettings.deviceName(context)
-                    val api = SyncApi(url, deviceId, SyncSettings.deviceToken(context))
+                    val api = SyncApi(url, deviceId, SyncSettings.tokenFor(context, url))
                     scope.launch {
                         val directRes = withContext(Dispatchers.IO) {
-                            runCatching { api.pair(code, deviceId, genDevName) }
+                            runCatching { api.pair(code, deviceId, genDevName, authorizationCode = authorization) }
                         }
                         pairing = false
                         if (directRes.isSuccess && !directRes.getOrNull()?.deviceToken.isNullOrBlank()) {
                             val token = directRes.getOrNull()!!.deviceToken!!
-                            prefs.edit().putString(SyncSettings.KEY_SERVER_URL, url).apply()
-                            SyncSettings.setDeviceToken(context, token)
-                            SyncSettings.setPaired(context, true)
+                            SyncSettings.saveServer(context, url, token)
                             dialogCodeState.clearText()
-                            snackbarHostState.showAppSnack("配对成功！已加入设备组", SnackType.Success)
+                            snackbarHostState.showAppSnack(if (code.isEmpty()) "服务器授权成功" else "已加入设备组", SnackType.Success)
                             devicesReload++
                             autoRefreshUntil = System.currentTimeMillis() + 60_000L
                             if (ClipboardMonitorService.isRunning.value) {
@@ -2287,7 +2285,7 @@ internal fun SettingsPage(
 
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "在另一台设备上输入上述 6 位数字配对码即可直接连接。\n关闭对话框后配对码立即失效。",
+                    text = "新设备还需服务器授权码。关闭对话框后配对码立即失效。",
                     color = MiuixTheme.colorScheme.onBackgroundVariant,
                     fontSize = 12.sp,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center

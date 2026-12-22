@@ -43,7 +43,7 @@ class SyncTransportTest {
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .code(200).message("OK").body("ok".toResponseBody()).build()
         }.build()
-        val request = Request.Builder().url("https://nexclip.157342.xyz/api/health").build()
+        val request = Request.Builder().url("https://sync.157342.xyz/api/health").build()
         repeat(3) { i ->
             if (i == 2) clock = TimeUnit.SECONDS.toNanos(61)
             client.newCall(request).execute().use { assertTrue(it.isSuccessful) }

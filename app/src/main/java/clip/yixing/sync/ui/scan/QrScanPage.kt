@@ -339,11 +339,13 @@ fun QrScanPage(
             val result = pendingResult
             if (result != null) {
                 val urlState = remember(result) {
-                    TextFieldState(result.serverUrl ?: SyncSettings.serverUrl(context))
+                    val current = SyncSettings.serverUrl(context)
+                    TextFieldState(result.serverUrl?.takeUnless { SyncSettings.sameServer(it, current) } ?: current)
                 }
                 val codeState = remember(result) {
                     TextFieldState(result.pairCode)
                 }
+                val authorization = remember(result, urlState.text.toString()) { TextFieldState() }
 
                 Box(
                     modifier = Modifier
@@ -396,6 +398,7 @@ fun QrScanPage(
                             )
                             Spacer(Modifier.height(10.dp))
 
+                            clip.yixing.sync.ui.AuthorizationField(authorization)
                             TextField(
                                 state = codeState,
                                 label = "配对码",
@@ -436,9 +439,10 @@ fun QrScanPage(
                                             try {
                                                 val devId = SyncSettings.ensureDeviceId(context)
                                                 val devName = SyncSettings.deviceName(context)
-                                                val api = SyncApi(sUrl, devId, "")
+                                                val api = SyncApi(sUrl, devId, SyncSettings.tokenFor(context, sUrl))
+                                                val license = authorization.text.toString()
                                                 val directRes = withContext(Dispatchers.IO) {
-                                                    api.pair(pCode, devId, devName)
+                                                    api.pair(pCode, devId, devName, authorizationCode = license)
                                                 }
 
                                                 if (directRes.deviceToken.isNullOrBlank()) {
@@ -446,9 +450,7 @@ fun QrScanPage(
                                                 }
 
                                                 // 保存配置并自动开启服务
-                                                SyncSettings.prefs(context).edit().putString(SyncSettings.KEY_SERVER_URL, sUrl).apply()
-                                                SyncSettings.setDeviceToken(context, directRes.deviceToken)
-                                                SyncSettings.setPaired(context, true)
+                                                SyncSettings.saveServer(context, sUrl, directRes.deviceToken)
                                                 ClipboardMonitorService.start(context)
 
                                                 snackbarHostState?.showAppSnack("配对成功！已连接到服务", SnackType.Success)

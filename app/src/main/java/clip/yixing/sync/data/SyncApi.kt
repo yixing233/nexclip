@@ -321,14 +321,16 @@ class SyncApi(
     }
 
     /** POST /api/pair → 6 位纯数字验证码 / 扫码单向即入配对 (无需二次确认) */
-    fun pair(code: String, deviceId: String, deviceName: String, platform: String = "Android"): PairStatus {
+    fun pair(code: String, deviceId: String, deviceName: String, platform: String = "Android",
+             authorizationCode: String = ""): PairStatus {
         val json = JSONObject().apply {
             put("code", code.trim())
+            put("authorizationCode", authorizationCode.trim())
             put("deviceId", deviceId)
             put("deviceName", deviceName)
             put("platform", platform)
         }.toString()
-        val req = builder("POST", "/api/pair")
+        val req = builder("POST", if (code.isBlank()) "/api/pair/activate" else "/api/pair")
             .header("Content-Type", "application/json")
             .post(json.toRequestBody("application/json".toMediaType()))
             .build()
