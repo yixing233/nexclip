@@ -20,7 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 
 // 16 CSS px 在 200% 缩放下仍有足够像素。
 const SIZE: i32 = 32;
-const FRAME_BYTES: usize = (SIZE * SIZE * 4) as usize;
 
 fn icon_path(executable_path: &str) -> Option<PathBuf> {
     let meta = fs::metadata(executable_path).ok()?;
@@ -120,10 +119,39 @@ fn extract_icon_png(executable_path: &str) -> Option<Vec<u8>> {
 
 /// 让 Windows 合成 Alpha 或 AND/XOR 遮罩。上下两块分别使用黑、白背景。
 unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
+    let img = icon_image(icon, SIZE)?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
+}
+
+/// 快照当前鼠标指针，坐标扣除热点。系统拥有 hCursor，只释放 GetIconInfo 返回的位图。
+pub fn cursor_image() -> Option<(image::RgbaImage, i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO};
+    use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW};
+    unsafe {
+        let mut cursor = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        GetCursorInfo(&mut cursor).ok()?;
+        if cursor.flags != CURSOR_SHOWING { return None; }
+        let icon = HICON(cursor.hCursor.0);
+        let mut info = ICONINFO::default();
+        GetIconInfo(icon, &mut info).ok()?;
+        let _mask = Owned::new(info.hbmMask);
+        let _color = Owned::new(info.hbmColor);
+        let mut bitmap = BITMAP::default();
+        GetObjectW(info.hbmMask, std::mem::size_of::<BITMAP>() as i32, Some((&mut bitmap as *mut BITMAP).cast()));
+        if !(1..=512).contains(&bitmap.bmWidth) { return None; }
+        Some((icon_image(icon, bitmap.bmWidth)?, cursor.ptScreenPos.x - info.xHotspot as i32,
+              cursor.ptScreenPos.y - info.yHotspot as i32))
+    }
+}
+
+unsafe fn icon_image(icon: HICON, size: i32) -> Option<image::RgbaImage> {
+    let frame_bytes = (size * size * 4) as usize;
     let mut info = BITMAPINFO::default();
     info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = SIZE;
-    info.bmiHeader.biHeight = -2 * SIZE;
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -2 * size;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
 
@@ -134,8 +162,8 @@ unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
         return None;
     }
     let pixels = bits.cast::<u8>();
-    pixels.write_bytes(0, FRAME_BYTES);
-    pixels.add(FRAME_BYTES).write_bytes(255, FRAME_BYTES);
+    pixels.write_bytes(0, frame_bytes);
+    pixels.add(frame_bytes).write_bytes(255, frame_bytes);
 
     let dc = CreateCompatibleDC(None);
     if dc.is_invalid() {
@@ -143,8 +171,8 @@ unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
     }
     let previous = SelectObject(dc, *bitmap);
     let rendered = !previous.is_invalid()
-        && DrawIconEx(dc, 0, 0, icon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok()
-        && DrawIconEx(dc, 0, SIZE, icon, SIZE, SIZE, 0, None, DI_NORMAL).is_ok();
+        && DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).is_ok()
+        && DrawIconEx(dc, 0, size, icon, size, size, 0, None, DI_NORMAL).is_ok();
     let flushed = GdiFlush().as_bool();
     if !previous.is_invalid() {
         let _ = SelectObject(dc, previous);
@@ -155,9 +183,9 @@ unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
     }
 
     // DIB 为 32bpp、行宽四字节对齐，bitmap 持有内存直到 PNG 编码完成。
-    let frames = std::slice::from_raw_parts(pixels, 2 * FRAME_BYTES);
-    let (black, white) = frames.split_at(FRAME_BYTES);
-    let mut img = image::RgbaImage::new(SIZE as u32, SIZE as u32);
+    let frames = std::slice::from_raw_parts(pixels, 2 * frame_bytes);
+    let (black, white) = frames.split_at(frame_bytes);
+    let mut img = image::RgbaImage::new(size as u32, size as u32);
     for ((out, dark), light) in img
         .pixels_mut()
         .zip(black.chunks_exact(4))
@@ -168,9 +196,7 @@ unsafe fn hicon_to_png(icon: HICON) -> Option<Vec<u8>> {
     if img.pixels().all(|px| px[3] == 0) {
         return None;
     }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
-    Some(buf.into_inner())
+    Some(img)
 }
 
 fn straight_rgba(black: &[u8], white: &[u8]) -> image::Rgba<u8> {

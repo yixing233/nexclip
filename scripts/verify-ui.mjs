@@ -35,9 +35,9 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
     state.settings = {
       themeMode: "light", iconLibrary: "lucide", rememberScrollPosition, isPaired: true,
       serverUrl: "http://fixture", deviceId: "self", deviceName: "Desktop", customFilteredProcesses: [],
-      remoteClipboardIsolation: { uu: true, sunlogin: true, todesk: true },
+      remoteClipboardIsolation: { uu: true, sunlogin: true, todesk: true }, uuFollowStartup: false,
       richTextEnabled: true, hotkeys: {}, maxHistory: 1000, storageDir: "", pasteKey: "CtrlV",
-      hotkeyScreenshot: "F1", retentionDays: 0,
+      hotkeyScreenshot: "F1", hotkeyAnnotation: "Ctrl+Alt+D", retentionDays: 0,
     };
     window.isTauri = true;
     state.view = { filters: { source: "Legacy missing source" }, category: "all", search: "", selectedId: null, scroll: { top: 0, count: 50 } };
@@ -64,6 +64,7 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
           return;
         }
         if (cmd === "history_cleanup_count") return 17;
+        if (cmd === "list_user_processes") return [{ name: "test.exe", display: "Test", icon: "/app-icon.png" }];
         if (cmd === "privacy_status") return { monitorEnabled: true, captureEnabled: true, temporarilyPaused: false,
           remainingPauseSeconds: 0, sensitiveClearEnabled: false, sensitiveClearDelaySeconds: 30,
           sensitiveClearMinDelaySeconds: 5, sensitiveClearMaxDelaySeconds: 600 };
@@ -337,7 +338,7 @@ async function verifyHistoryTools() {
   await page.keyboard.press("Alt+1");
   assert.deepEqual(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "paste_item").map(({args}) => [args.id, !!args.plainText])), [[159,true],[160,false]]);
   await card(158).click({ button: "right" });
-  await page.getByRole("menuitem", { name: /识别图片文字/ }).click();
+  await page.getByRole("menuitem", { name: "提取文本", exact: true }).click();
   const ocr = page.getByRole("dialog", { name: "OCR 识别结果" });
   await ocr.getByText("OCR fixture result").waitFor();
   await ocr.getByRole("button", { name: /^关\s*闭$/ }).click();
@@ -421,6 +422,14 @@ async function verifySettingsEdits() {
   await page.evaluate(() => { fixture.settingsError = null; });
   await row.getByRole("button", { name: "恢复默认快捷键 F1" }).click();
   assert.equal(await recorder.inputValue(), "F1");
+  const annotation = page.locator(".settings-row").filter({ has: page.getByText("全局批注", { exact: true }) });
+  const shortcut = annotation.getByRole("textbox");
+  await shortcut.click();
+  await shortcut.press("Control+Shift+F9");
+  assert.equal(await shortcut.inputValue(), "Ctrl+Shift+F9");
+  assert.deepEqual((await writes()).at(-1), { hotkeyAnnotation: "Ctrl+Shift+F9" });
+  await annotation.getByRole("button", { name: "恢复默认快捷键 Ctrl+Alt+D" }).click();
+  assert.equal(await shortcut.inputValue(), "Ctrl+Alt+D");
   await page.close();
   results.push("Capacity and retention wait for Apply and cleanup confirmation, while recording, rejection and reset update shortcuts immediately");
 }
@@ -437,7 +446,15 @@ async function verifyRemoteClipboard() {
   const refresh = (name) => page.getByRole("button", { name: "刷新 " + name + " 客户端状态", exact: true });
   const launches = () => page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "launch_remote_client")
     .map(({ args }) => args));
+  const follow = page.getByRole("switch", { name: "UU 远程跟随 NexClip 启动", exact: true });
   for (const row of [uu, sun, desk]) await row.getByText(/未找到主控端/).waitFor();
+  assert.equal(await follow.isChecked(), false);
+  await follow.click();
+  assert.equal(await follow.isChecked(), true);
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "settings_set").map(c => c.args.patch)),
+    [{ uuFollowStartup: true }]);
+  assert.deepEqual(await launches(), []);
+  await page.locator(".settings-group").filter({ has: follow }).screenshot({ path: ".zcode/ui-regression/uu-follow-startup.png" });
   for (const name of ["UU 远程", "向日葵", "ToDesk"]) assert.ok(await refresh(name).isEnabled());
   await page.evaluate(() => { fixture.remoteStatus.uu = "running"; window.dispatchEvent(new Event("focus")); });
   await uu.getByText(/暂时读不到/).waitFor();
@@ -459,6 +476,11 @@ async function verifyRemoteClipboard() {
   await page.getByText("通用", { exact: true }).click();
   await page.getByText("剪贴板", { exact: true }).click();
   await desk.getByText(/保留剪贴板权限/).waitFor();
+  assert.equal(await follow.isChecked(), true);
+  await follow.click();
+  assert.equal(await page.evaluate(() => fixture.settings.uuFollowStartup), false);
+  assert.deepEqual(await launches(), [{ client: "uu" }]);
+  results.push("UU follow startup is opt-in, saves independently of clipboard isolation and never launches on toggle");
   await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-switches.png" });
   assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: true, todesk: false });
   results.push("Remote switches: change just one saved launch preference without starting a process");
@@ -501,6 +523,10 @@ async function verifyRemoteClipboard() {
   await launch("UU 远程").click();
   await page.evaluate(() => fixture.completeLaunch.uu());
   await uu.getByText(/隔离未生效：主控端仍有本机剪贴板访问权限/).waitFor();
+  await uu.getByText(/从 UU 托盘退出/).waitFor();
+  await page.evaluate(() => { fixture.remoteStatus.uu = "limited"; });
+  await refresh("UU 远程").click();
+  await uu.getByText(/仅限制剪贴板读写，主控端仍可能占用剪贴板/).waitFor();
   assert.equal(await launch("UU 远程").count(), 0);
   assert.equal(await uu.getByText(/已确认/).count(), 0);
   const beforeRefresh = await launches();
@@ -510,7 +536,7 @@ async function verifyRemoteClipboard() {
   await refresh("UU 远程").click();
   await uu.getByText(/暂时读不到/).waitFor();
   assert.equal(await uu.getByText(/隔离未生效/).count(), 0);
-  results.push("UU handoff reports an actual permission grant even when isolation is enabled; unknown readings clear stale results");
+  results.push("UU distinguishes full access, read/write limits and unknown status after handoff");
   await page.evaluate(() => {
     fixture.remoteQueryError.uu = "检查主控端运行状态失败";
     fixture.remoteStatus.todesk = "running";
@@ -533,9 +559,9 @@ async function verifyRemoteClipboard() {
   await page.evaluate(() => fixture.completeLaunch.uu());
   await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
   assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: false, todesk: true });
-  assert.equal(await page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "settings_set").length), 3);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "settings_set").length), 5);
   await page.close();
-  results.push("Remote tray events preserve the next-launch switches and update only their own client");
+  results.push("Remote status events preserve the next-launch switches and update only their own client");
 }
 
 async function verifyHistoryWithoutFilters() {
@@ -625,7 +651,120 @@ async function verifyHistoryRefreshKeepsScroll() {
   results.push("Clipboard updates preserve the visible history position even when reopen-scroll is disabled");
 }
 
-try {
+async function verifyAppIcons() {
+  const check = async (icon, size) => {
+    await icon.waitFor();
+    const actual = await icon.evaluate(async img => {
+      await img.decode();
+      return [img.width, img.height, getComputedStyle(img).borderRadius];
+    });
+    assert.deepEqual(actual, [size, size, "25%"]);
+  };
+  const main = await openPage();
+  await main.locator('.entry-card[data-id="160"]').waitFor();
+  await main.evaluate(() => {
+    Object.assign(fixture.history[0], { sourceAppIcon: "/app-icon.png", sourceAppName: "Test" });
+    fixture.emit("clipboard-changed", null);
+  });
+  await check(main.locator('.entry-card[data-id="160"] img.app-icon'), 16);
+  await main.close();
+
+  const settings = await openPage("settings", 860);
+  await settings.getByRole("menuitem", { name: "剪贴板", exact: true }).click();
+  await settings.locator(".custom-filter-select").click();
+  await check(settings.locator(".ant-select-dropdown img.app-icon"), 16);
+  await settings.keyboard.press("Escape");
+  await settings.getByRole("menuitem", { name: "关于", exact: true }).click();
+  await check(settings.getByAltText("NexClip", { exact: true }), 72);
+  await settings.close();
+  results.push("Source, process list and About icons use the same corner radius");
+}
+
+async function verifyGlobalAnnotation() {
+  const page = await openPage("annotation", 860);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const bar = page.getByRole("toolbar", { name: "全局批注" });
+  const button = name => bar.getByRole("button", { name, exact: true });
+  await bar.waitFor();
+  await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "plugin:window|set_focus"));
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgba(0, 0, 0, 0)");
+  assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd.startsWith("screenshot_"))), false);
+  assert.equal(await bar.locator('[data-screenshot-part="annotation-toolbar-row"] button[aria-pressed]').count(), 6);
+  const drag = async (x, y, x2, y2) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x2, y2, { steps: 10 });
+    await page.mouse.up();
+  };
+  const ink = async () => page.locator(".konvajs-content canvas").last().evaluate(async canvas => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data
+      .reduce((count, value, i) => count + (i % 4 === 3 && value > 0 ? 1 : 0), 0);
+  });
+  let count = 0;
+  for (const [index, name] of ["画笔", "直线", "矩形", "椭圆", "箭头"].entries()) {
+    if (index) await button(name).click();
+    assert.equal(await button(name).getAttribute("aria-pressed"), "true");
+    const x = 45 + 160 * index;
+    if (name === "椭圆") await page.keyboard.down("Shift");
+    await drag(x, 175, x + 115, 260);
+    await page.keyboard.up("Shift");
+    const next = await ink();
+    assert.ok(next > count, name);
+    count = next;
+  }
+  await button("清空批注").click();
+  assert.equal(await ink(), 0);
+  await page.keyboard.press("Control+z");
+  assert.equal(await ink(), count);
+  await page.keyboard.press("Control+Shift+z");
+  assert.equal(await ink(), 0);
+  await button("撤销 (Ctrl+Z)").click();
+  await button("激光笔").click();
+  await button("颜色 #0099ff").click();
+  await page.evaluate(() => {
+    document.body.style.background = "linear-gradient(to right, #fff 50%, #161b25 50%)";
+  });
+  await page.mouse.move(100, 390);
+  await page.mouse.down();
+  for (let i = 1; i <= 20; i++) {
+    await page.mouse.move(100 + 33 * i, 390 - 40 * Math.sin(i * Math.PI / 10));
+  }
+  await page.mouse.up();
+  const trail = page.locator("svg[data-laser-trail]");
+  assert.ok(await trail.evaluate(svg => {
+    const beams = [...svg.querySelectorAll('g polyline[stroke="#0099ff"]')];
+    const cores = [...svg.querySelectorAll(':scope > polyline[stroke="#fff"]')];
+    return beams.length > 0 && beams.length === cores.length && beams.every((beam, i) =>
+      getComputedStyle(beam).filter.includes("drop-shadow")
+      && parseFloat(getComputedStyle(cores[i]).strokeWidth) < parseFloat(getComputedStyle(beam).strokeWidth)
+      && beam.points.length > 1 && beam.getAttribute("points") === cores[i].getAttribute("points"));
+  }), "Laser segments have a colored glow and a narrower white core following the same path");
+  await page.screenshot({ path: ".zcode/ui-regression/global-annotation.png" });
+  await trail.locator("polyline").first().waitFor({ state: "detached" });
+  assert.equal(await ink(), count);
+  assert.equal(await button("重做 (Ctrl+Shift+Z)").isEnabled(), true);
+  const grip = await bar.getByTitle("拖动工具栏").boundingBox();
+  await drag(grip.x + 5, grip.y + 5, 820, 550);
+  const panel = await bar.locator('[data-screenshot-part="annotation-property-panel"]').boundingBox();
+  assert.ok(panel.x + panel.width <= 860 && panel.y < (await bar.boundingBox()).y);
+  await page.setViewportSize({ width: 360, height: 440 });
+  await bar.locator('[data-layout-mode="scroll"]').waitFor();
+  const narrow = await bar.boundingBox();
+  assert.ok(narrow.x >= 0 && narrow.x + narrow.width <= 360 && narrow.y + narrow.height <= 440);
+  await button("退出批注 (Esc)").click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "plugin:window|close"));
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => fixture.calls.filter(c => c.cmd === "plugin:window|close").length === 2);
+  assert.deepEqual(errors, []);
+  await page.close();
+  results.push("Global annotation draws on a live overlay, undoes clear, fades laser trails, moves the toolbar and exits");
+}
+
+async function verifyAll() {
+  await verifyAppIcons();
+  await verifyGlobalAnnotation();
   await verifyToastReplacement();
   await verifyHistoryTools();
   await verifyHistoryWithoutFilters();
@@ -651,8 +790,8 @@ try {
   await chatTab(page).click();
   await page.locator('.chat-scroll').waitFor();
   await page.waitForTimeout(750);
-  await page.getByRole("button", { name: "清空记录" }).hover();
-  const clearTooltip = page.locator('.ant-tooltip').filter({ hasText: "清空记录" }).last();
+  await page.getByRole("button", { name: "清空聊天记录" }).hover();
+  const clearTooltip = page.locator('.ant-tooltip').filter({ hasText: "清空聊天记录" }).last();
   await clearTooltip.waitFor();
   const tooltipBounds = await clearTooltip.boundingBox();
   const viewportWidth = await page.evaluate(() => window.innerWidth);
@@ -660,12 +799,20 @@ try {
     `clear-history tooltip exceeds the viewport: ${JSON.stringify(tooltipBounds)}`);
   await page.mouse.move(0, 0);
   const ids = await page.locator('[data-chat-id]').evaluateAll((nodes) => nodes.map((node) => node.dataset.chatId));
-  assert.deepEqual(ids.slice(-3), ["t-29", "f-file-a", "t-30"]);
-  const ownFile = page.locator('[data-chat-id="f-file-a"]');
-  assert.equal(await ownFile.locator('div').nth(0).evaluate((el) => el.style.alignItems), "flex-end");
+  assert.deepEqual(ids.slice(-3), ["t-28", "t-29", "t-30"]);
+  const modal = page.getByRole("dialog", { name: "文件互传" });
+  const historyFile = name => modal.locator(".file-transfer-history-item").filter({ hasText: name });
+  const closeTransfer = async () => {
+    await modal.locator(".ant-modal-close").click();
+    await modal.waitFor({ state: "hidden" });
+  };
+  await page.locator(".chat-composer").getByRole("button", { name: "发送文件", exact: true }).click();
+  const ownFile = historyFile("before-last.bin");
+  await ownFile.getByText("发出", { exact: true }).waitFor();
   assert.match(await ownFile.innerText(), /\d{2}:\d{2}:\d{2}/);
   assert.equal(await ownFile.locator('svg.lucide-file').count(), 1, "unknown extension uses fallback icon");
-  results.push("Mixed timeline, self file alignment and timestamps");
+  await closeTransfer();
+  results.push("Chat keeps message order and file transfer history shows direction, timestamps and file type");
 
   const chatScroll = page.locator('.chat-scroll');
   assert.ok(await chatScroll.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 3));
@@ -706,20 +853,29 @@ try {
   await chatTab(page).click();
   await page.waitForTimeout(300);
   assert.equal(await count(page, "tauri://drag-drop"), 1);
-  await page.evaluate(() => fixture.emit("tauri://drag-drop", { paths: ["fixture.bin"], position: { x: 0, y: 0 } }));
-  await page.waitForTimeout(150);
+  const dropAndConfirm = async (path, before) => {
+    await page.evaluate(p => fixture.emit("tauri://drag-drop", { paths: [p], position: { x: 0, y: 0 } }), path);
+    await modal.locator(".file-transfer-modal-file").filter({ hasText: path.split("/").pop() }).waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "sync_send_file").length), before);
+    await modal.getByRole("button", { name: "发送文件", exact: true }).click();
+    await historyFile(path.split("/").pop()).waitFor();
+  };
+  await dropAndConfirm("fixture.bin", 0);
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "sync_send_file").length), 1);
   await ownFile.waitFor();
-  results.push("Rapid chat remount keeps one drag listener and one upload, files persist");
+  await closeTransfer();
+  results.push("Rapid chat remount keeps one drag listener, requires send confirmation and preserves file history");
 
   await page.getByRole("button", { name: "添加图片" }).click();
-  await page.locator('[data-chat-id="f-file-3"] svg.lucide-file-image').waitFor();
+  await historyFile("photo.png").locator("svg.lucide-file-image").waitFor();
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "sync_send_file").length), 2);
   results.push("Picked images upload as files and render the image type icon");
+  await closeTransfer();
 
-  await page.evaluate(() => fixture.emit("tauri://drag-drop", { paths: ["C:/fixture/diagram.svg"], position: { x: 0, y: 0 } }));
-  await page.locator('[data-chat-id="f-file-4"] svg.lucide-file-svg').waitFor();
+  await dropAndConfirm("C:/fixture/diagram.svg", 2);
+  await historyFile("diagram.svg").locator("svg.lucide-file-svg").waitFor();
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "sync_send_file").length), 3);
+  await closeTransfer();
   results.push("Dropped files render their matching type icons");
 
   await page.screenshot({ path: new URL("chat-desktop.png", output).pathname.replace(/^\/(\w:)/, "$1") });
@@ -1013,6 +1169,16 @@ try {
   assert.equal(await count(settings, "sync-state"), 1);
   await settings.close();
   results.push("Toast and settings late listener cleanup");
+}
+
+try {
+  if (process.argv.includes("--remote-clipboard")) await verifyRemoteClipboard();
+  else if (process.argv.includes("--app-icons")) await verifyAppIcons();
+  else if (process.argv.includes("--annotation")) {
+    await verifyGlobalAnnotation();
+    await verifySettingsEdits();
+  }
+  else await verifyAll();
   console.log(JSON.stringify({ passed: results.length, checks: results }, null, 2));
 } finally {
   await browser.close();

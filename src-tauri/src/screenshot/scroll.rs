@@ -57,7 +57,7 @@ pub fn start(
         match result {
             Ok(png) => {
                 let _ = crate::platform::writer::submit(
-                    crate::platform::writer::WritePayload::Image { png },
+                    crate::platform::writer::WritePayload::Screenshot { png },
                     8000,
                 );
             }

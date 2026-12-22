@@ -292,6 +292,7 @@ pub(crate) fn build_hotkey_specs(s: &settings::Settings) -> Vec<platform::hotkey
         (HotkeyAction::ScreenshotScreen, s.hotkey_screenshot_screen.as_str()),
         (HotkeyAction::ScreenshotWindow, s.hotkey_screenshot_window.as_str()),
         (HotkeyAction::PinFromClipboard, s.hotkey_pin.as_str()),
+        (HotkeyAction::GlobalAnnotation, s.hotkey_annotation.as_str()),
     ]
     .into_iter()
     .filter_map(|(action, value)| match parse_hotkey(value) {
@@ -365,6 +366,7 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
     let hot_app = app.clone();
     let specs = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        platform::hotkey::set_excluded_apps(&guard.settings.capture_options.excluded_apps);
         build_hotkey_specs(&guard.settings)
     };
     if let Err(e) = platform::hotkey::start(specs, move |action| {
@@ -432,6 +434,14 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
                     screenshot::quick_capture_window(&hot_app);
                 }
             }
+            platform::hotkey::HotkeyAction::GlobalAnnotation => {
+                let app = hot_app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = screenshot::toggle_annotation(&app) {
+                        log::warn!("切换全局批注失败: {error}");
+                    }
+                });
+            }
             platform::hotkey::HotkeyAction::PinFromClipboard => {
                 // 剪贴板贴图:异步命令,投递到 tokio 运行时(不阻塞热键线程)
                 let pin_app = hot_app.clone();
@@ -451,6 +461,12 @@ fn start_platform(app: &AppHandle, state: Arc<Mutex<AppState>>) {
 }
 
 /// 截图功能开关(热键线程用)。
+fn capture_options(app: &AppHandle) -> settings::CaptureOptions {
+    let state = app.state::<Arc<Mutex<AppState>>>();
+    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    guard.settings.capture_options.clone()
+}
+
 fn screenshot_enabled(app: &AppHandle) -> bool {
     let guard = app.state::<Arc<Mutex<AppState>>>();
     let guard = guard.lock().unwrap_or_else(|p| p.into_inner());
@@ -470,7 +486,10 @@ fn setup_tray(app: &AppHandle) {
         .tooltip("NexClip - 剪贴板同步")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_target_before_main(app),
-            "screenshot" => screenshot::begin_capture(app),
+            "screenshot" if screenshot_enabled(app) => screenshot::begin_capture(app),
+            id @ ("delay-3" | "delay-5" | "delay-10") if screenshot_enabled(app) => {
+                screenshot::delay_capture(app, if id == "delay-3" { 3 } else if id == "delay-5" { 5 } else { 10 });
+            }
             "toggle_monitor" => {
                 // 剪贴板监听启停:切换设置并持久化(capture 入口按此开关过滤)
                 {
@@ -503,7 +522,7 @@ fn setup_tray(app: &AppHandle) {
             _ => {}
         });
     if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(rounded_tray_icon(icon));
+        builder = builder.icon(icon.clone());
     }
     builder
         .on_tray_icon_event(|tray, event| {
@@ -520,44 +539,25 @@ fn setup_tray(app: &AppHandle) {
         .unwrap_or_else(|e| log::error!("托盘创建失败: {e}"));
 }
 
-fn rounded_tray_icon(icon: &tauri::image::Image<'_>) -> tauri::image::Image<'static> {
-    let (width, height) = (icon.width(), icon.height());
-    let radius = width.min(height) as f32 * 0.25;
-    let (half_width, half_height) = (width as f32 / 2.0, height as f32 / 2.0);
-    let mut rgba = icon.rgba().to_vec();
-
-    for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
-        let x = (index % width as usize) as f32 + 0.5;
-        let y = (index / width as usize) as f32 + 0.5;
-        let dx = (x - half_width).abs() - (half_width - radius);
-        let dy = (y - half_height).abs() - (half_height - radius);
-        if dx > 0.0 && dy > 0.0 {
-            let coverage = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-            pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
-        }
-    }
-
-    tauri::image::Image::new_owned(rgba, width, height)
-}
-
 #[cfg(test)]
-mod tray_icon_tests {
-    use super::rounded_tray_icon;
-    use tauri::image::Image;
-
+mod app_icon_tests {
     #[test]
-    fn tray_icon_has_smooth_transparent_corners_at_small_sizes() {
-        for size in [16, 20, 24, 32] {
-            let source = Image::new_owned([16, 24, 32, 200].repeat(size * size), size as u32, size as u32);
-            let rounded = rounded_tray_icon(&source);
-            let alpha = |x: usize, y: usize| rounded.rgba()[(y * size + x) * 4 + 3];
-
+    fn packaged_icons_have_smooth_transparent_corners() {
+        let icons = ico::IconDir::read(std::io::Cursor::new(include_bytes!("../icons/icon.ico"))).unwrap();
+        for size in [16, 20, 24, 30, 32, 40, 48, 64, 128, 256] {
+            assert!(icons.entries().iter().any(|entry| entry.width() == size), "missing {size}px");
+        }
+        for entry in icons.entries() {
+            let icon = entry.decode().unwrap();
+            assert_eq!(icon.width(), icon.height());
+            let size = icon.width() as usize;
+            let alpha = |x: usize, y: usize| icon.rgba_data()[(y * size + x) * 4 + 3];
             for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
                 assert_eq!(alpha(x, y), 0, "corner at {size}px");
             }
-            assert_eq!(alpha(size / 2, 0), 200, "edge at {size}px");
-            assert_eq!(alpha(size / 2, size / 2), 200, "center at {size}px");
-            assert!(rounded.rgba().chunks_exact(4).any(|pixel| (1..200).contains(&pixel[3])));
+            assert_eq!(alpha(size / 4, 0), 255, "edge at {size}px");
+            assert_eq!(alpha(size / 2, size / 2), 255, "center at {size}px");
+            assert!(icon.rgba_data().chunks_exact(4).any(|pixel| (1..255).contains(&pixel[3])));
         }
     }
 }
@@ -572,7 +572,12 @@ fn build_tray_menu(app: &AppHandle) -> Result<tauri::menu::Menu<tauri::Wry>, tau
         (settings.hotkey_screenshot.clone(), settings.monitor_enabled)
     };
     let show = MenuItem::with_id(app, "show", "显示剪贴板", true, None::<&str>)?;
-    let shot = MenuItem::with_id(app, "screenshot", format!("截图 ({screenshot_hotkey})"), true, None::<&str>)?;
+    let enabled = screenshot_enabled(app);
+    let shot = MenuItem::with_id(app, "screenshot", format!("截图 ({screenshot_hotkey})"), enabled, None::<&str>)?;
+    let delay = tauri::menu::Submenu::new(app, "延时截图", enabled)?;
+    for seconds in [3, 5, 10] {
+        delay.append(&MenuItem::with_id(app, format!("delay-{seconds}"), format!("{seconds} 秒"), true, None::<&str>)?)?;
+    }
     let monitor = CheckMenuItem::with_id(
         app, "toggle_monitor", "剪贴板监听", true, monitor_enabled, None::<&str>,
     )?;
@@ -580,9 +585,7 @@ fn build_tray_menu(app: &AppHandle) -> Result<tauri::menu::Menu<tauri::Wry>, tau
     let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
     let check_update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &shot, &monitor])?;
-    menu.append_items(&[&restart, &check_update, &settings_item, &quit])?;
-    Ok(menu)
+    Menu::with_items(app, &[&show, &shot, &delay, &monitor, &restart, &check_update, &settings_item, &quit])
 }
 
 /// 重建托盘菜单。调用前应释放 AppState 锁。
@@ -757,6 +760,7 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Destroyed => {
                     commands::clear_pin_close_requested(&pin_id);
+                    commands::deselect_pin(&app, &pin_id);
                     commands::forget_pin_tools(&pin_id);
                     if let Some(t) = app.get_webview_window(&format!("pin-tools-{pin_id}")) {
                         let _ = t.close();
@@ -788,6 +792,8 @@ pub fn run() {
             let handle = app.handle().clone();
             commands::start_pin_visibility_guard(handle.clone());
             start_platform(&handle, setup_state.clone());
+            // 仅在主实例启动时跟随一次，呼出剪贴板或保存设置时不触发。
+            platform::remote_clipboard::start_uu_if_enabled(&handle);
             // 恢复上次窗口尺寸
             {
                 let (ww, hh) = {
@@ -950,6 +956,7 @@ pub fn run() {
             commands::screenshot_overlay_ready,
             commands::screenshot_cancel,
             commands::screenshot_copy,
+            screenshot::screenshot_refresh,
             commands::screenshot_ocr,
             commands::screenshot_save,
             commands::screenshot_pin,
@@ -965,6 +972,7 @@ pub fn run() {
             commands::pin_annotation_get,
             commands::pin_edit_state,
             commands::pin_apply_adjustments,
+            commands::pin_transform,
             commands::pin_tools_show,
             commands::pin_tools_state,
             commands::pin_tools_present,
@@ -973,6 +981,9 @@ pub fn run() {
             commands::pin_show_context_menu,
             commands::pin_replace_from_clipboard,
             commands::pin_replace_from_file,
+            commands::pin_replace_image_data,
+            commands::pin_selection,
+            commands::pin_move_selection,
             commands::pin_open_folder,
             commands::pin_set_scale,
             commands::pin_set_scale_abs,

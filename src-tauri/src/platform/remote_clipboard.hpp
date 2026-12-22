@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <ole2.h>
 #include <strsafe.h>
 #include "station_access.hpp"
@@ -11,6 +12,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace {
 constexpr wchar_t probeArg[] = L"--nexclip-remote-probe";
@@ -46,13 +48,13 @@ struct Handle {
 class Attributes {
 public:
     LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
-    Attributes() {
+    explicit Attributes(DWORD count = 1) {
         SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        InitializeProcThreadAttributeList(nullptr, count, 0, &size);
         if (!size) throw Failure{L"获取启动参数大小失败", GetLastError()};
         list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(HeapAlloc(GetProcessHeap(), 0, size));
         if (!list) throw Failure{L"分配启动参数失败", ERROR_OUTOFMEMORY};
-        if (!InitializeProcThreadAttributeList(list, 1, 0, &size)) {
+        if (!InitializeProcThreadAttributeList(list, count, 0, &size)) {
             const auto error = GetLastError();
             HeapFree(GetProcessHeap(), 0, list);
             throw Failure{L"初始化启动参数失败", error};
@@ -64,12 +66,22 @@ public:
     }
 };
 
-HANDLE createClientProcess(const wchar_t* path, bool probe, STARTUPINFOW& startup, bool restricted) {
+enum class LaunchMode { Manual, Probe, UuAutoRun };
+
+HANDLE createClientProcess(const wchar_t* path, LaunchMode mode, STARTUPINFOW& startup, bool restricted) {
     PROCESS_INFORMATION child{};
+    const bool probe = mode == LaunchMode::Probe;
+    const wchar_t* argument = probe ? probeArg : L"";
+    if (mode == LaunchMode::UuAutoRun) {
+        // Use UU's own login startup mode. Keep the normal tray and session indicators.
+        argument = L"--auto-run";
+        startup.dwFlags |= STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_SHOWMINNOACTIVE;
+    }
     wchar_t command[MAX_PATH + ARRAYSIZE(probeArg) + 4];
     wchar_t directory[MAX_PATH];
     if (FAILED(StringCchPrintfW(command, ARRAYSIZE(command), L"\"%ls\"%ls%ls", path,
-                               probe ? L" " : L"", probe ? probeArg : L""))) {
+                               *argument ? L" " : L"", argument))) {
         throw Failure{L"程序路径过长", ERROR_FILENAME_EXCED_RANGE};
     }
     if (FAILED(StringCchCopyW(directory, ARRAYSIZE(directory), path)))
@@ -85,15 +97,35 @@ HANDLE createClientProcess(const wchar_t* path, bool probe, STARTUPINFOW& startu
     return child.hProcess;
 }
 
-HANDLE launch(const wchar_t* path, bool probe, bool restricted = true) {
+// UU can start a new controller without inheriting any handles. Install the
+// job at process creation so that handoff still carries read/write limits.
+// A job alone cannot prevent OpenClipboard, so never report it as Restricted.
+HANDLE clipboardJob() {
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) throw Failure{L"创建 UU 剪贴板限制失败", GetLastError()};
+    JOBOBJECT_BASIC_UI_RESTRICTIONS limits{
+        JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+    };
+    if (!SetInformationJobObject(job, JobObjectBasicUIRestrictions, &limits, sizeof(limits))) {
+        const auto error = GetLastError();
+        CloseHandle(job);
+        throw Failure{L"设置 UU 剪贴板读写限制失败", error};
+    }
+    return job;
+}
+
+HANDLE launch(const wchar_t* path, LaunchMode mode, bool restricted, HANDLE job = nullptr) {
     if (!restricted) {
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
-        return createClientProcess(path, probe, startup, false);
+        return createClientProcess(path, mode, startup, false);
     }
     Station station;
     if (!station.value) throw Failure{L"打开受限窗口站失败", GetLastError()};
-    Attributes attributes;
+    Attributes attributes(job ? 2 : 1);
+    if (job && !UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                           &job, sizeof(job), nullptr, nullptr))
+        throw Failure{L"应用 UU 剪贴板读写限制失败", GetLastError()};
     if (!UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    &station.value, sizeof(station.value), nullptr, nullptr))
         throw Failure{L"指定要继承的窗口站失败", GetLastError()};
@@ -105,7 +137,7 @@ HANDLE launch(const wchar_t* path, bool probe, bool restricted = true) {
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.lpDesktop = desktop;
     startup.lpAttributeList = attributes.list;
-    return createClientProcess(path, probe, startup.StartupInfo, true);
+    return createClientProcess(path, mode, startup.StartupInfo, true);
 }
 
 // Exercise a GUI thread with OLE, both with and without a window handle.
@@ -128,16 +160,17 @@ int probeChild() {
     else if (!denied(window)) result = 12;
     else if (!denied(nullptr)) result = 13;
     else if (GetClipboardSequenceNumber() != 0) result = 14;
+    else if (stationAccess(GetCurrentProcess()) != ClipboardAccess::Denied) result = 15;
     if (window) DestroyWindow(window);
     OleUninitialize();
     return result;
 }
 
-void verifyLaunch() {
+void verifyLaunch(HANDLE job = nullptr) {
     wchar_t self[MAX_PATH];
     DWORD size = GetModuleFileNameW(nullptr, self, MAX_PATH);
     if (!size || size >= MAX_PATH) throw Failure{L"获取自检程序路径失败", GetLastError()};
-    Handle probe{launch(self, true)};
+    Handle probe{launch(self, LaunchMode::Probe, true, job)};
     DWORD result = 0;
     const DWORD wait = WaitForSingleObject(probe.value, 5000);
     if (wait == WAIT_TIMEOUT) throw Failure{L"剪贴板权限自检超时，已取消启动", WAIT_TIMEOUT};
@@ -148,9 +181,9 @@ void verifyLaunch() {
 
 // Values are shared with remote_clipboard.rs. Running means we can detect the
 // client but cannot establish its clipboard rights from the current snapshot.
-enum Status { Ready, Missing, Running, Starting, Restricted, Failed, Unrestricted };
+enum Status { Ready, Missing, Running, Starting, Restricted, Failed, Unrestricted, Limited };
 
-Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
+Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath, HANDLE job = nullptr) {
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session))
         throw Failure{L"查询当前会话失败", GetLastError()};
@@ -179,7 +212,10 @@ Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
         const auto access = stationAccess(process.value);
         if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT || access == ClipboardAccess::Unknown)
             return Running;
-        const Status current = access == ClipboardAccess::Denied ? Restricted : Unrestricted;
+        BOOL member = FALSE;
+        if (job && !IsProcessInJob(process.value, job, &member)) return Running;
+        const Status current = access == ClipboardAccess::Denied ? Restricted :
+                               member ? Limited : Unrestricted;
         if (result != Ready && result != current) return Running;
         result = current;
     } while (Process32NextW(processes.value, &entry));
@@ -190,8 +226,8 @@ Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
 bool findInRoot(const ClientSpec& spec, const wchar_t* root, wchar_t (&client)[MAX_PATH]) {
     for (const auto directory : spec.directories) {
         if (!directory) continue;
-        if (FAILED(StringCchPrintfW(client, ARRAYSIZE(client), L"%ls\\%ls\\%ls",
-                                    root, directory, spec.executable)))
+        if (FAILED(StringCchPrintfW(client, ARRAYSIZE(client), L"%ls\\%ls%ls%ls",
+                                    root, directory, *directory ? L"\\" : L"", spec.executable)))
             throw Failure{L"远控软件安装路径过长", ERROR_FILENAME_EXCED_RANGE};
         const DWORD attributes = GetFileAttributesW(client);
         if (attributes != INVALID_FILE_ATTRIBUTES) {
@@ -205,7 +241,44 @@ bool findInRoot(const ClientSpec& spec, const wchar_t* root, wchar_t (&client)[M
     return false;
 }
 
-bool findClient(const ClientSpec& spec, wchar_t (&client)[MAX_PATH], wchar_t* entry = nullptr) {
+// Only use the machine-installed service to locate UU. Do not execute its
+// command line or trust per-user uninstall commands as launch targets.
+bool uuServiceDirectory(const wchar_t* command, wchar_t (&root)[MAX_PATH]) {
+    if (!*command || (*command == L'"' && !wcschr(command + 1, L'"'))) return false;
+    int count = 0;
+    auto args = CommandLineToArgvW(command, &count);
+    if (!args) return false;
+    const bool copied = count && SUCCEEDED(StringCchCopyW(root, MAX_PATH, args[0]));
+    LocalFree(args);
+    if (!copied || !iswalpha(root[0]) || root[1] != L':' || root[2] != L'\\' ||
+        wcschr(root + 2, L':')) return false;
+    wchar_t canonical[MAX_PATH];
+    const auto length = GetFullPathNameW(root, MAX_PATH, canonical, nullptr);
+    if (!length || length >= MAX_PATH || _wcsicmp(canonical, root)) return false;
+    auto slash = wcsrchr(root, L'\\');
+    if (!slash || _wcsicmp(slash + 1, L"GameViewerService.exe")) return false;
+    *slash = 0;
+    return true;
+}
+
+bool findRegisteredUu(wchar_t (&client)[MAX_PATH], wchar_t* entry) {
+    wchar_t command[MAX_PATH + 128], root[MAX_PATH];
+    DWORD size = sizeof(command);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SYSTEM\CurrentControlSet\Services\GameViewerService)",
+                     L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, command, &size)
+            != ERROR_SUCCESS || !uuServiceDirectory(command, root)) return false;
+    if (!findInRoot({clients[Uu].executable, {L"bin"}}, root, client)) return false;
+    if (entry) {
+        wchar_t launcher[MAX_PATH];
+        const bool useLauncher = findInRoot({clients[Uu].executable, {L""}}, root, launcher);
+        StringCchCopyW(entry, MAX_PATH, useLauncher ? launcher : client);
+    }
+    return true;
+}
+
+bool findClient(Client id, wchar_t (&client)[MAX_PATH], wchar_t* entry = nullptr) {
+    if (id == Uu && findRegisteredUu(client, entry)) return true;
+    const auto& spec = clients[id];
     constexpr int folders[] = {CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86};
     for (const int folder : folders) {
         wchar_t root[MAX_PATH];
@@ -231,15 +304,22 @@ struct LockGuard {
 
 // Wait for the GUI to initialize or an early relaunch to finish. Neither the
 // original process's survival nor a matching PID proves a permission grant.
-Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path, bool restricted) {
+Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path, bool restricted,
+                     HANDLE job = nullptr) {
     const DWORD wait = WaitForSingleObject(initial, restricted ? 5000 : 1000);
     if (wait == WAIT_FAILED) throw Failure{L"检查主控端运行状态失败", GetLastError()};
     const auto deadline = GetTickCount64() + 4000;
+    Status previous = Ready;
     for (;;) {
-        const auto status = runningStatus(spec, path);
-        if (status == Restricted || status == Unrestricted) return status;
+        const auto status = runningStatus(spec, path, job);
+        // UU can briefly expose the inherited station before the controller
+        // finishes initialization. Confirm the result in a second snapshot.
+        if (status == Restricted || status == Limited || status == Unrestricted) {
+            if (!job || status == previous) return status;
+        }
+        previous = status;
         if (GetTickCount64() >= deadline) {
-            if (status == Running) return Running;
+            if (status != Ready) return Running;
             DWORD exitCode = 0;
             GetExitCodeProcess(initial, &exitCode);
             throw Failure{L"未检测到运行中的主控端，请刷新状态或检查客户端安装。", exitCode};
@@ -248,37 +328,45 @@ Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path
     }
 }
 
-Status clientStatus(Client id, bool start, bool restricted = true) {
+Status clientStatus(Client id, bool start, bool restricted, bool autoRun) {
     struct ClientLocks {
         SRWLOCK launch = SRWLOCK_INIT;
         SRWLOCK state = SRWLOCK_INIT;
+        Handle job{};
     };
     static ClientLocks locks[ClientCount];
-    auto& [launchLock, stateLock] = locks[id];
+    auto& [launchLock, stateLock, job] = locks[id];
     const auto& spec = clients[id];
-    // Coalesce simultaneous launches from the tray and settings. A read-only
+    // Coalesce simultaneous launches from startup and settings. A read-only
     // query must never swallow a real launch request.
     if (start && !TryAcquireSRWLockExclusive(&launchLock)) return Starting;
     LockGuard request{start ? &launchLock : nullptr};
     AcquireSRWLockExclusive(&stateLock);
     LockGuard state{&stateLock};
     wchar_t client[MAX_PATH], entry[MAX_PATH];
-    if (!findClient(spec, client, start ? entry : nullptr)) return Missing;
-    const Status current = runningStatus(spec, client);
+    if (!findClient(id, client, start ? entry : nullptr)) return Missing;
+    const Status current = runningStatus(spec, client, job.value);
     if (!start || current != Ready) return current;
+    if (job.value) {
+        CloseHandle(job.value);
+        job.value = nullptr;
+    }
     if (restricted) {
-        verifyLaunch();
+        if (id == Uu) job.value = clipboardJob();
+        verifyLaunch(job.value);
         // The client may have started automatically while the probe was running.
         const Status rechecked = runningStatus(spec, client);
         if (rechecked != Ready) return rechecked;
     }
-    Handle initial{launch(entry, false, restricted)};
-    return observeLaunch(initial.value, spec, client, restricted);
+    const auto mode = autoRun && id == Uu ? LaunchMode::UuAutoRun : LaunchMode::Manual;
+    Handle initial{launch(entry, mode, restricted, job.value)};
+    return observeLaunch(initial.value, spec, client, restricted, job.value);
 }
 
-int checkedStatus(Client id, bool start, wchar_t* message, size_t capacity, bool restricted = true) noexcept {
+int checkedStatus(Client id, bool start, wchar_t* message, size_t capacity, bool restricted = true,
+                  bool autoRun = false) noexcept {
     try {
-        return clientStatus(id, start, restricted);
+        return clientStatus(id, start, restricted, autoRun);
     } catch (const Failure& failure) {
         if (failure.error)
             StringCchPrintfW(message, capacity, L"%ls（错误码 %lu）", failure.message, failure.error);

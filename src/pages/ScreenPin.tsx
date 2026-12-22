@@ -1,9 +1,13 @@
 // 贴图窗口(图片 + 可选标注编辑层),label = pin-{id}。
 // 编辑态由工具条窗口 pin-tools-{id} 通过 pin:edit 事件切换。
 import { useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
+import { subscribeEvent } from "../ipc/events";
+import { pinDropData } from "../utils/pinDrop";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
+import PinRegion, { type PinRegionBounds } from "../components/PinRegion";
 import { pinIdFromLabel, pinImageUrl } from "../ipc/screenshot";
 import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
 import PinContextMenu from "../components/PinContextMenu";
@@ -24,6 +28,59 @@ export default function ScreenPin() {
   const [src, setSrc] = useState<string | null>(null);
   const [text, setText] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const [region, setRegion] = useState<"crop" | "mini" | null>(null);
+  const [mini, setMini] = useState<{ width: number; height: number; x: number; y: number } | null>(null);
+  const [problem, setProblem] = useState("");
+  const [dropping, setDropping] = useState(false);
+  const [selection, setSelection] = useState<string[]>([]);
+  const [opacity, setOpacity] = useState(100);
+  const selected = !!pinId && selection.includes(pinId);
+  const moving = useRef<{ x: number; y: number } | null>(null);
+  const pendingMove = useRef({ dx: 0, dy: 0, sending: false });
+  useEffect(() => subscribeEvent<string[]>("pin:selection", e => setSelection(e.payload)), []);
+  useEffect(() => subscribeEvent<{ ids: string[]; value: number }>("pin:opacity", e => {
+    if (pinId && e.payload.ids.includes(pinId)) setOpacity(e.payload.value);
+  }), [pinId]);
+  const moveSelected = async (e: React.PointerEvent) => {
+    const origin = moving.current;
+    if (!origin) return;
+    const pending = pendingMove.current;
+    pending.dx += (e.screenX - origin.x) * devicePixelRatio;
+    pending.dy += (e.screenY - origin.y) * devicePixelRatio;
+    moving.current = { x: e.screenX, y: e.screenY };
+    if (pending.sending) return;
+    pending.sending = true;
+    try {
+      while (Math.round(pending.dx) || Math.round(pending.dy)) {
+        const dx = Math.round(pending.dx), dy = Math.round(pending.dy);
+        pending.dx -= dx;
+        pending.dy -= dy;
+        await invoke("pin_move_selection", { dx, dy });
+      }
+    } catch (error) { setProblem(String(error)); }
+    finally { pending.sending = false; }
+  };
+  useEffect(() => {
+    if (!problem) return;
+    const timer = setTimeout(() => setProblem(""), 4000);
+    return () => clearTimeout(timer);
+  }, [problem]);
+  const restoreMini = async () => {
+    if (!mini) return;
+    await getCurrentWindow().setSize(new LogicalSize(mini.width, mini.height));
+    setMini(null);
+  };
+  const applyRegion = async (bounds: PinRegionBounds) => {
+    if (region === "crop") {
+      await invoke("pin_transform", { pinId, action: "crop", region: bounds });
+    } else {
+      const [left, top, right, bottom] = bounds;
+      const width = window.innerWidth, height = window.innerHeight;
+      await getCurrentWindow().setSize(new LogicalSize(Math.round(width * (right - left)), Math.round(height * (bottom - top))));
+      setMini({ width, height, x: left * width, y: top * height });
+    }
+    setRegion(null);
+  };
   const [tool, setTool] = useState<Tool>("select");
   const [annConfig, setAnnConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
   const [editor, setEditor] = useState<AnnotationEditor | null>(null);
@@ -95,19 +152,29 @@ export default function ScreenPin() {
   useEffect(() => {
     if (!pinId) return;
     const onWheel = (e: WheelEvent) => {
-      if (editing) return;
+      if (editing || region || mini) return;
       e.preventDefault();
+      if (selected && selection.length > 1 && e.ctrlKey) {
+        const value = Math.max(10, Math.min(100, opacity + (e.deltaY < 0 ? 5 : -5)));
+        void emit("pin:opacity", { ids: selection, value });
+        return;
+      }
       void invoke("pin_set_scale", { pinId, scale: e.deltaY < 0 ? 1.08 : 1 / 1.08 }).catch(() => {});
     };
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => window.removeEventListener("wheel", onWheel);
-  }, [pinId, editing]);
+  }, [pinId, editing, region, mini, selected, selection, opacity]);
 
   // 快捷键
   useEffect(() => {
     if (!pinId) return;
     const onKey = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return;
+      if (region) return;
+      if (mini) {
+        if (e.key === "Escape") void restoreMini().catch((e) => setProblem(String(e)));
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
       if (editing) {
@@ -124,7 +191,15 @@ export default function ScreenPin() {
         }
         return;
       }
-      if (e.key === "Escape") {
+      if (selected && e.key === "Delete") {
+        e.preventDefault();
+        for (const id of selection) removePinFromGroup(id);
+        void Promise.all(selection.filter(id => id !== pinId).map(id => invoke("pin_close", { pinId: id })))
+          .then(closePin).catch(error => setProblem(String(error)));
+      } else if (selection.length && e.key === "Escape") {
+        e.preventDefault();
+        void invoke("pin_selection", { clear: true });
+      } else if (e.key === "Escape") {
         e.preventDefault();
         closePin();
       } else if (!mod && !e.altKey && key === "e") {
@@ -141,7 +216,7 @@ export default function ScreenPin() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pinId, editing, editor]);
+  }, [pinId, editing, editor, region, mini, selected, selection]);
 
   // 进入编辑:等图片就绪后创建 Konva 画布(尺寸=窗口 CSS 尺寸)
   useEffect(() => {
@@ -303,6 +378,24 @@ export default function ScreenPin() {
   const runPinMenuAction = (key: string) => {
     if (!pinId) return;
     switch (key) {
+      case "topmost": {
+        const win = getCurrentWindow();
+        void win.isAlwaysOnTop().then((on) => win.setAlwaysOnTop(!on)).catch((e) => setProblem(String(e)));
+        break;
+      }
+      case "crop":
+      case "mini":
+        if (!editing && src) {
+          void setToolsVisibility(false);
+          setRegion(key);
+        }
+        break;
+      case "rotate-left":
+      case "rotate-right":
+      case "mirror-x":
+      case "mirror-y":
+        if (!editing && src) void invoke("pin_transform", { pinId, action: key }).catch((e) => setProblem(String(e)));
+        break;
       case "copy":
         void invoke("pin_copy", { pinId }).catch(() => {});
         break;
@@ -398,8 +491,45 @@ export default function ScreenPin() {
           position: "relative", background: "transparent",
           cursor: editing ? "default" : "move",
         }}
-        data-tauri-drag-region={editing ? undefined : true}
-        onDoubleClick={() => { if (!editing) closePin(); }}
+        onPointerDown={e => {
+          if (editing || region || e.button !== 0) return;
+          if (e.ctrlKey && !mini) {
+            e.preventDefault();
+            void invoke("pin_selection", { clear: false });
+          } else if (selected && !mini) {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            moving.current = { x: e.screenX, y: e.screenY };
+          } else if (e.detail < 2) {
+            void getCurrentWindow().startDragging().catch(error => setProblem(String(error)));
+          }
+        }}
+        onPointerMove={moveSelected}
+        onLostPointerCapture={() => { moving.current = null; }}
+        onDragOver={e => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = editing || region || mini ? "none" : "copy";
+        }}
+        onDrop={e => {
+          e.preventDefault();
+          if (editing || region || mini || dropping) return;
+          setDropping(true);
+          void pinDropData(e.dataTransfer)
+            .then(data => invoke("pin_replace_image_data", { pinId, data }))
+            .catch(error => setProblem(String(error)))
+            .finally(() => setDropping(false));
+        }}
+        onContextMenu={(e) => {
+          if (region || mini) {
+            e.preventDefault();
+            if (mini) void restoreMini().catch((error) => setProblem(String(error)));
+            else setRegion(null);
+          }
+        }}
+        onDoubleClick={e => {
+          if (e.ctrlKey || selected) return;
+          if (mini) void restoreMini().catch((e) => setProblem(String(e)));
+          else if (!editing && !region) closePin();
+        }}
       >
       {src && (
         <img
@@ -413,8 +543,9 @@ export default function ScreenPin() {
           })}
           style={{
             width: "100%", height: "100%", objectFit: "fill",
-            display: "block", userSelect: "none",
-            pointerEvents: editing ? "none" : "none",
+            display: "block", userSelect: "none", opacity: opacity / 100,
+            pointerEvents: "none",
+            ...(mini ? { width: mini.width, height: mini.height, transform: `translate(${-mini.x}px,${-mini.y}px)` } : {}),
           }}
         />
       )}
@@ -423,7 +554,7 @@ export default function ScreenPin() {
           ref={textRef}
           style={{
             position: "absolute", inset: 0, boxSizing: "border-box", margin: 0, padding: 18,
-            overflow: "hidden", background: "#fff", color: "#202124",
+            overflow: "hidden", background: "#fff", color: "#202124", opacity: opacity / 100,
             font: "20px/1.4 'Microsoft YaHei UI', 'Segoe UI', sans-serif",
             whiteSpace: "pre-wrap", overflowWrap: "anywhere", userSelect: "none",
             pointerEvents: "none",
@@ -431,6 +562,16 @@ export default function ScreenPin() {
         >{text}</pre>
       )}
 
+      {selected && !editing && !region && !mini && (
+        <div style={{ position: "absolute", inset: 0, pointerEvents: "none", border: "2px solid #4685ff" }}>
+          <span style={{ background: "#2866d7", color: "white", padding: "2px 6px", fontSize: 12 }}>
+            已选 {selection.length} 张{selection.length > 1 ? " · " + opacity + "%" : ""}
+          </span>
+        </div>
+      )}
+      {dropping && <div style={{ position: "absolute", inset: 0, background: "#17191e99", color: "white", display: "grid", placeItems: "center" }}>加载图片中…</div>}
+      {region && <PinRegion mode={region} cancel={() => setRegion(null)} apply={applyRegion} />}
+      {problem && <div role="alert" style={{ position: "absolute", inset: "auto 0 0", background: "#191d23eb", color: "#fff", padding: 6 }}>{problem}</div>}
       {/* 编辑:Konva 标注层覆盖整图 */}
       {editing && (
         <div

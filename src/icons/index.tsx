@@ -14,12 +14,12 @@ import {
   Laptop, ArrowUp, LayoutGrid, MessagesSquare, GripVertical, ExternalLink,
   Pencil, PenLine, StickyNote, FolderOpen, Palette, Send, Loader2, Download, FileUp,
   CloudUpload, SlidersHorizontal, ClipboardList, Keyboard, Info, QrCode,
-  RefreshCw, X,
+  RefreshCw, X, ChevronDown, ScanText,
   MousePointer2, Highlighter as LucideHighlighter, Slash, ArrowUpRight,
   Square as LucideSquare, Circle as LucideCircle, Droplet, Lightbulb,
-  Ruler, Eraser, Undo2, Redo2, Check, Camera, Pipette, MoveVertical,
+  Eraser, Undo2, Redo2, Check, Camera, Pipette, GalleryVertical,
   Minus, Plus, Radius, Search, SquareRoundCorner, Save,
-  Smartphone, Globe,
+  Smartphone, Globe, Crosshair,
 } from "lucide-react";
 
 import {
@@ -29,12 +29,12 @@ import {
   IconExternalLink, IconPencil, IconEdit, IconNote, IconFolderOpen, IconPalette,
   IconSend, IconLoader2, IconDownload, IconFileUpload, IconCloudUpload,
   IconAdjustmentsHorizontal, IconClipboardList, IconKeyboard, IconInfoCircle,
-  IconQrcode, IconRefresh, IconX,
+  IconQrcode, IconRefresh, IconX, IconChevronDown, IconTextRecognition,
   IconPointer, IconHighlight, IconSlash, IconArrowUpRight, IconSquare,
-  IconCircle, IconDroplet, IconBulb, IconRuler, IconEraser,
+  IconCircle, IconDroplet, IconBulb, IconEraser,
   IconArrowBackUp, IconArrowForwardUp, IconCheck, IconCamera, IconColorPicker,
-  IconArrowsVertical, IconMinus, IconPlus, IconSearch, IconBorderCornerRounded,
-  IconDeviceMobile, IconWorld, IconDeviceFloppy, IconBallpen,
+  IconCarouselVertical, IconMinus, IconPlus, IconSearch, IconBorderCornerRounded,
+  IconDeviceMobile, IconWorld, IconDeviceFloppy, IconBallpen, IconFocus2,
 } from "@tabler/icons-react";
 
 import {
@@ -48,15 +48,15 @@ import {
   DownloadSimple as PhDownload, UploadSimple as PhFileUpload,
   CloudArrowUp as PhCloudUpload, SlidersHorizontal as PhSliders,
   Keyboard as PhKeyboard, Info as PhInfo, QrCode as PhQrCode,
-  ArrowsClockwise as PhRefresh, X as PhX,
+  ArrowsClockwise as PhRefresh, X as PhX, CaretDown as PhCaretDown, Scan as PhScan,
   CornersOut as PhCornersOut,
   FloppyDisk as PhFloppy,
-  DeviceMobile as PhSmartphone, Globe as PhGlobe,
+  DeviceMobile as PhSmartphone, Globe as PhGlobe, Crosshair as PhCrosshair,
   Cursor as PhCursor, Highlighter as PhHighlighter, LineSegment as PhLineSegment,
   ArrowUpRight as PhArrowUpRight, Square as PhSquare, Circle as PhCircle,
-  Drop as PhDrop, Lightbulb as PhLightbulb, Ruler as PhRuler, Eraser as PhEraser,
+  Drop as PhDrop, Lightbulb as PhLightbulb, Eraser as PhEraser,
   ArrowUUpLeft as PhUndo, ArrowUUpRight as PhRedo, Check as PhCheck,
-  Camera as PhCamera, Eyedropper as PhPipette, ArrowsVertical as PhScrollShot,
+  Camera as PhCamera, Eyedropper as PhPipette, Rows as PhRows,
   Minus as PhMinus, Plus as PhPlus, MagnifyingGlass as PhMagnifyingGlass,
 } from "@phosphor-icons/react";
 
@@ -68,12 +68,12 @@ import {
   RiFolderOpenLine, RiPaletteLine, RiSendPlane2Line, RiLoader4Line,
   RiDownloadLine, RiUpload2Line, RiUploadCloud2Line, RiEqualizerLine,
   RiKeyboardLine, RiInformationLine, RiQrCodeLine,
-  RiRefreshLine, RiCloseLine,
-  RiSmartphoneLine, RiGlobalLine,
+  RiRefreshLine, RiCloseLine, RiArrowDownSLine, RiCharacterRecognitionLine,
+  RiSmartphoneLine, RiGlobalLine, RiFocus2Line,
   RiCursorLine, RiMarkPenLine, RiSubtractLine, RiArrowRightUpLine,
   RiSquareLine, RiCircleLine, RiDropLine, RiFocus3Line,
-  RiRulerLine, RiEraserLine, RiArrowGoBackLine, RiArrowGoForwardLine,
-  RiCheckLine, RiCameraLine, RiDropperLine, RiArrowUpDownLine, RiAddLine,
+  RiEraserLine, RiArrowGoBackLine, RiArrowGoForwardLine,
+  RiCheckLine, RiCameraLine, RiDropperLine, RiLayoutRowLine, RiAddLine,
   RiSearchLine, RiRoundedCorner, RiSaveLine, RiBallPenLine,
 } from "@remixicon/react";
 
@@ -85,11 +85,11 @@ export type IconName =
   | "externalLink" | "pencil" | "penLine" | "stickyNote" | "draw" | "folderOpen" | "palette"
   | "send" | "spinner" | "download" | "save" | "fileUpload"
   | "cloudUpload" | "sliders" | "clipboardList" | "keyboard" | "info"
-  | "qrCode" | "refresh" | "x"
+  | "qrCode" | "refresh" | "x" | "chevronDown"
   // 截图工具
   | "select" | "highlight" | "line" | "arrowUpRight" | "square" | "circle"
-  | "blur" | "spotlight" | "measure" | "eraser" | "undo" | "redo"
-  | "check" | "camera" | "pipette" | "scrollShot" | "radius"
+  | "blur" | "spotlight" | "laser" | "eraser" | "undo" | "redo"
+  | "check" | "camera" | "pipette" | "scrollShot" | "radius" | "ocr"
   | "minus" | "add" | "search";
 
 export type IconLibraryId = "lucide" | "tabler" | "phosphor" | "remix";
@@ -146,6 +146,7 @@ const MAP: Record<IconName, Record<IconLibraryId, IconComponent>> = {
   qrCode: { lucide: QrCode, tabler: IconQrcode, phosphor: PhQrCode, remix: RiQrCodeLine },
   refresh: { lucide: RefreshCw, tabler: IconRefresh, phosphor: PhRefresh, remix: RiRefreshLine },
   x: { lucide: X, tabler: IconX, phosphor: PhX, remix: RiCloseLine },
+  chevronDown: { lucide: ChevronDown, tabler: IconChevronDown, phosphor: PhCaretDown, remix: RiArrowDownSLine },
   // 截图工具
   select: { lucide: MousePointer2, tabler: IconPointer, phosphor: PhCursor, remix: RiCursorLine },
   highlight: { lucide: LucideHighlighter, tabler: IconHighlight, phosphor: PhHighlighter, remix: RiMarkPenLine },
@@ -155,14 +156,15 @@ const MAP: Record<IconName, Record<IconLibraryId, IconComponent>> = {
   circle: { lucide: LucideCircle, tabler: IconCircle, phosphor: PhCircle, remix: RiCircleLine },
   blur: { lucide: Droplet, tabler: IconDroplet, phosphor: PhDrop, remix: RiDropLine },
   spotlight: { lucide: Lightbulb, tabler: IconBulb, phosphor: PhLightbulb, remix: RiFocus3Line },
-  measure: { lucide: Ruler, tabler: IconRuler, phosphor: PhRuler, remix: RiRulerLine },
+  laser: { lucide: Crosshair, tabler: IconFocus2, phosphor: PhCrosshair, remix: RiFocus2Line },
   eraser: { lucide: Eraser, tabler: IconEraser, phosphor: PhEraser, remix: RiEraserLine },
   undo: { lucide: Undo2, tabler: IconArrowBackUp, phosphor: PhUndo, remix: RiArrowGoBackLine },
   redo: { lucide: Redo2, tabler: IconArrowForwardUp, phosphor: PhRedo, remix: RiArrowGoForwardLine },
   check: { lucide: Check, tabler: IconCheck, phosphor: PhCheck, remix: RiCheckLine },
   camera: { lucide: Camera, tabler: IconCamera, phosphor: PhCamera, remix: RiCameraLine },
+  ocr: { lucide: ScanText, tabler: IconTextRecognition, phosphor: PhScan, remix: RiCharacterRecognitionLine },
   pipette: { lucide: Pipette, tabler: IconColorPicker, phosphor: PhPipette, remix: RiDropperLine },
-  scrollShot: { lucide: MoveVertical, tabler: IconArrowsVertical, phosphor: PhScrollShot, remix: RiArrowUpDownLine },
+  scrollShot: { lucide: GalleryVertical, tabler: IconCarouselVertical, phosphor: PhRows, remix: RiLayoutRowLine },
   radius: { lucide: SquareRoundCorner, tabler: IconBorderCornerRounded, phosphor: PhCornersOut, remix: RiRoundedCorner },
   minus: { lucide: Minus, tabler: IconMinus, phosphor: PhMinus, remix: RiSubtractLine },
   add: { lucide: Plus, tabler: IconPlus, phosphor: PhPlus, remix: RiAddLine },

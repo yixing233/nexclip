@@ -14,14 +14,14 @@ const payload = (revision) => ({
   monitorWidth: 800, monitorHeight: 600, scaleFactor: 1, windows: [],
 });
 
-async function openPage(pending = null) {
+async function openPage(pending = null, monitorId = 0) {
   const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
   const requests = [];
   await page.route("**/fixture-frame-*.png", (route) => { requests.push(route); });
-  await page.addInitScript((pending) => {
+  await page.addInitScript(({ pending, label }) => {
     const state = window.fixture = { calls: [], listeners: new Map(), callbacks: new Map(), next: 1, pending };
     window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "overlay-0" }, currentWebview: { label: "overlay-0" } },
+      metadata: { currentWindow: { label }, currentWebview: { label } },
       transformCallback(fn) { const id = state.next++; state.callbacks.set(id, fn); return id; },
       unregisterCallback(id) { state.callbacks.delete(id); },
       convertFileSrc(path) { return path; },
@@ -46,23 +46,78 @@ async function openPage(pending = null) {
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
       unregisterListener(_event, id) { state.listeners.delete(id); },
     };
-    state.emit = (event, payload) => {
+    state.emit = (event, payload, target) => {
       for (const [id, listener] of state.listeners) {
+        // Tauri emit_to also reaches global (Any) listeners in other WebViews.
+        if (target && listener.target.kind !== "Any" && listener.target.label !== target) continue;
         if (listener.event === event) state.callbacks.get(listener.handler)?.({ event, id, payload });
       }
     };
-  }, pending);
+  }, { pending, label: `overlay-${monitorId}` });
   await page.goto(baseUrl);
   await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "screenshot_pending_start"));
   await page.waitForTimeout(120);
   return { page, requests };
 }
 
-const emit = (page, event, payload) => page.evaluate(({ event, payload }) => fixture.emit(event, payload), { event, payload });
+const emit = (page, event, payload, target) => page.evaluate(
+  (args) => fixture.emit(...args), [event, payload, target],
+);
 const ready = (page) => page.evaluate(() => fixture.calls.filter((call) => call.cmd === "screenshot_overlay_ready").map((call) => call.args.revision));
 const frame = (page) => page.locator('img[src*="fixture-frame-"]');
 
 try {
+  const screens = await Promise.all([0, 1].map(async (id) => {
+    const { page } = await openPage(null, id);
+    const target = await page.evaluate(() =>
+      [...fixture.listeners.values()].find((item) => item.event === "screenshot:start").target);
+    assert.equal(target.label, `overlay-${id}`);
+    await page.route("**/fixture-frame-*.png", (route) => route.fulfill({ contentType: "image/png", body: pixel }));
+    return page;
+  }));
+  for (const [revision, order] of [[1, [0, 1]], [2, [1, 0]]]) {
+    // A broadcast with a foreign frame must not consume the local revision.
+    if (revision === 2) await emit(screens[1], "screenshot:start", payload(revision));
+    for (const monitorId of order) {
+      const start = {
+        ...payload(revision), monitorId, monitorX: monitorId === 1 ? -1200 : 0,
+        monitorWidth: monitorId === 1 ? 1200 : 800, monitorHeight: monitorId === 1 ? 900 : 600,
+        scaleFactor: monitorId === 1 ? 1.5 : 1,
+        frameUrl: `${baseUrl}/fixture-frame-${revision}-${monitorId}.png`,
+      };
+      await Promise.all(screens.map((page) => emit(page, "screenshot:start", start, `overlay-${monitorId}`)));
+    }
+    for (const [id, page] of screens.entries()) {
+      await page.waitForFunction((rev) => fixture.calls.some((c) =>
+        c.cmd === "screenshot_overlay_ready" && c.args.revision === rev), revision);
+      const replies = await page.evaluate((rev) => fixture.calls.filter((c) =>
+        c.cmd === "screenshot_overlay_ready" && c.args.revision === rev).map((c) => c.args.monitorId), revision);
+      assert.deepEqual(replies, [id], `overlay-${id} must acknowledge only its own monitor`);
+      assert.equal(await frame(page).getAttribute("src"), `${baseUrl}/fixture-frame-${revision}-${id}.png`);
+      await emit(page, "screenshot:end", revision);
+      await frame(page).waitFor({ state: "detached" });
+    }
+  }
+  await Promise.all(screens.map((page) => page.close()));
+  results.push("Two overlays acknowledge their own frames in either delivery order and reset together");
+
+  {
+    const { page } = await openPage();
+    await page.route("**/fixture-frame-*.png", (route) => route.fulfill({ contentType: "image/png", body: pixel }));
+    await emit(page, "screenshot:flash", { monitorId: 0, durationMs: 300, scaleFactor: 1 });
+    await emit(page, "screenshot:start", payload(1));
+    await frame(page).waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(await frame(page).count(), 1, "a previous flash must not hide the new session");
+    await emit(page, "scroll:progress", { done: true, aborted: false, rounds: 2, height: 900 });
+    await emit(page, "screenshot:end", 1);
+    await emit(page, "screenshot:start", payload(2));
+    await page.waitForTimeout(900);
+    assert.equal(await frame(page).count(), 1, "old scroll completion must not hide the new session");
+    await page.close();
+    results.push("Flash and scroll completion cannot reset a newer selection");
+  }
+
   const { page } = await openPage(payload(1));
   await frame(page).waitFor();
   assert.equal(await page.getByText("截图初始化中…", { exact: false }).count(), 0);

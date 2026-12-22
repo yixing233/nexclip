@@ -907,7 +907,7 @@ function RemoteClipboardRow({ client, name, isolated, onChange }: {
     if (start) setError("");
     try {
       let result = start ? await launchRemoteClient(client) : await remoteClipboardStatus(client);
-      // A concurrent tray launch owns the native lock. A status read waits for its result.
+      // 跟随启动仍在进行时，只读查询会等待这次启动结束。
       if (result === "starting") result = await remoteClipboardStatus(client);
       if (request.current === id) {
         setStatus(result);
@@ -942,12 +942,14 @@ function RemoteClipboardRow({ client, name, isolated, onChange }: {
 
   const descriptions = {
     checking: "正在检测主控端…",
-    missing: "默认安装目录中未找到主控端",
+    missing: client === "uu" ? "未找到主控端，请检查 UU 远程安装目录" : "默认安装目录中未找到主控端",
     ready: isolated ? "受限启动后会检查主控端的剪贴板权限" : "从 NexClip 启动时保留剪贴板权限",
     running: "正在运行，暂时读不到主控端的剪贴板权限，请稍后刷新",
     starting: isolated ? "正在验证剪贴板权限并启动主控端…" : "正在启动主控端…",
     restricted: isolated ? "已确认：主控端无本机剪贴板访问权限" : "本次仍受限，下次从 NexClip 启动时恢复普通权限",
-    unrestricted: isolated ? "隔离未生效：主控端仍有本机剪贴板访问权限" : "主控端有本机剪贴板访问权限",
+    limited: "仅限制剪贴板读写，主控端仍可能占用剪贴板",
+    unrestricted: isolated ? "隔离未生效：主控端仍有本机剪贴板访问权限" +
+      (client === "uu" ? "。请结束远控后从 UU 托盘退出，再在此受限启动" : "") : "主控端有本机剪贴板访问权限",
   };
   const canStart = status === "ready" || status === "starting";
   const action = isolated ? "受限启动" : "普通启动";
@@ -962,7 +964,7 @@ function RemoteClipboardRow({ client, name, isolated, onChange }: {
         </Button>
       )}</>}
       desc={<span role="status">{error ? <Text type="danger">{error}</Text>
-        : status === "unrestricted" && isolated ? <Text type="warning">{descriptions[status]}</Text>
+        : status === "limited" || (status === "unrestricted" && isolated) ? <Text type="warning">{descriptions[status]}</Text>
         : descriptions[status]}</span>}
     >
       <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
@@ -1332,8 +1334,10 @@ function ClipboardSection({
             <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "2px 0" }}>
               {opt.data.icon ? (
                 <img
+                  className="app-icon"
                   src={convertFileSrc(opt.data.icon)}
-                  style={{ width: 16, height: 16, borderRadius: 3, flexShrink: 0 }}
+                  width={16}
+                  height={16}
                   onError={(e) => { (e.target as HTMLImageElement).style.display = "none"; }}
                 />
               ) : (
@@ -1349,6 +1353,14 @@ function ClipboardSection({
           )}
         />
       </div>
+      </div>
+      <SectionTitle>远控软件</SectionTitle>
+      <div className="settings-group">
+        <Row title="UU 远程跟随 NexClip 启动"
+          desc="下次启动 NexClip 时在后台启动 UU 远程，沿用下方的剪贴板权限。已运行时跳过。">
+          <Switch size="small" aria-label="UU 远程跟随 NexClip 启动" checked={s.uuFollowStartup}
+            onChange={checked => void patch({ uuFollowStartup: checked })} />
+        </Row>
       </div>
       <SectionTitle>远控软件 · 禁用本机剪贴板</SectionTitle>
       <div className="settings-group">
@@ -1521,12 +1533,45 @@ function ScreenshotSection({
   patch: (p: SettingsPatch) => Promise<void>;
   applyPatch: (p: SettingsPatch) => Promise<boolean>;
 }) {
+  const prefs = s.captureOptions ?? { cursor: false, excludedApps: [], pinCorner: "", zoom: 8, grid: false };
+  const update = (change: Partial<SettingsDto["captureOptions"]>) =>
+    void patch({ captureOptions: { ...prefs, ...change } });
   return (
     <>
       <SectionTitle>截图</SectionTitle>
       <div className="settings-group">
         <Row title="启用截图" desc="关闭后截图快捷键、托盘菜单与设置入口均不生效" emphasized>
           <Toggle checked={s.screenshotEnabled} onChange={(v) => void patch({ screenshotEnabled: v })} />
+        </Row>
+        <Row title="截取鼠标指针" desc="在选区、整屏和活动窗口截图中保留指针">
+          <Toggle checked={prefs.cursor} onChange={cursor => update({ cursor })} />
+        </Row>
+        <Row title="取色放大镜" desc="框选和取色时的局部放大倍数">
+          <Select value={prefs.zoom} style={{ width: 110 }} onChange={zoom => update({ zoom })}
+            options={[0,4,8,12,16].map(value => ({ value, label: value ? value + "×" : "隐藏" }))} />
+        </Row>
+        {!!prefs.zoom && <Row title="像素网格" desc="在取色放大镜内显示像素边界">
+          <Toggle checked={prefs.grid} onChange={grid => update({ grid })} />
+        </Row>}
+        <Row title="贴图触发角" desc="鼠标在屏幕角落停留约半秒，隐藏或恢复全部贴图">
+          <Select value={prefs.pinCorner} style={{ width: 110 }} onChange={pinCorner => update({ pinCorner })}
+            options={["", "nw", "ne", "sw", "se"].map((value, i) => ({ value, label: ["关闭","左上角","右上角","左下角","右下角"][i] }))} />
+        </Row>
+        <Row title="忽略快捷键的应用" desc="前台进程匹配时，暂停 NexClip 全局快捷键。输入程序名并按回车">
+          <Select mode="tags" placeholder="例如 game.exe" style={{ width: 230 }} maxTagCount="responsive"
+            tokenSeparators={[",", "，", ";"]} value={prefs.excludedApps} onChange={excludedApps => update({ excludedApps })} />
+        </Row>
+        <Row title="延时截图" desc="右键托盘图标可选择 3、5 或 10 秒，再按截图快捷键取消">
+          <span className="settings-shortcut-hint">托盘菜单</span>
+        </Row>
+        <Row title="快速框选" desc="进入截图后按住 Ctrl 拖动，松开鼠标直接复制">
+          <span className="settings-shortcut-hint">Ctrl + 拖动</span>
+        </Row>
+        <Row title="智能选区" desc="指向按钮、面板或窗口自动框选，单击确认。滚轮向上扩大一级，向下缩小一级，也可以直接拖动框选">
+          <span className="settings-shortcut-hint">滚轮</span>
+        </Row>
+        <Row title="多选贴图" desc="按住 Ctrl 单击贴图，拖动可一起移动。Ctrl + 滚轮调节多张贴图透明度，Delete 关闭所选，Esc 取消选择">
+          <span className="settings-shortcut-hint">Ctrl + 单击</span>
         </Row>
       </div>
       <OcrEngines
@@ -1556,6 +1601,13 @@ function ScreenshotSection({
             onCommit={(v) => applyPatch({ hotkeyScreenshotWindow: v })}
           />
         </Row>
+        <Row title="全局批注" desc="在光标所在屏幕上绘制或使用激光笔，再按快捷键或 Esc 清空并退出">
+          <HotkeyInput
+            value={s.hotkeyAnnotation}
+            defaultValue="Ctrl+Alt+D"
+            onCommit={(v) => applyPatch({ hotkeyAnnotation: v })}
+          />
+        </Row>
         <Row title="剪贴板贴图" desc="把剪贴板里的图片贴到屏幕">
           <HotkeyInput
             value={s.hotkeyPin}
@@ -1575,8 +1627,8 @@ function ScreenshotSection({
         <Row title="取消截图" desc="Esc 或右键;会话中再按截图快捷键也可强制取消">
           <span className="settings-shortcut-hint" style={hintStyle}>Esc</span>
         </Row>
-        <Row title="移动/调整选区" desc="拖动选区边缘移动;拖四角/四边手柄调整大小">
-          <span className="settings-shortcut-hint" style={hintStyle}>边缘拖动 / 手柄</span>
+        <Row title="微调选区" desc="方向键移动 1 像素，按住 Shift 调整宽高，按住 Ctrl 步长变为 10 像素">
+          <span className="settings-shortcut-hint" style={hintStyle}>方向键 / Shift / Ctrl</span>
         </Row>
       </div>
     </>
@@ -1757,11 +1809,12 @@ function AboutSection({
       <div className="settings-group">
       <div style={{ textAlign: "center", padding: "28px 0 8px" }}>
         <img
+          className="app-icon"
           src="app-icon.png"
           alt="NexClip"
           width={72}
           height={72}
-          style={{ borderRadius: 16, marginBottom: 10 }}
+          style={{ marginBottom: 10 }}
         />
         <div style={{ fontSize: 22, fontWeight: 700, letterSpacing: 1 }}>NexClip</div>
         <div style={{ fontSize: 12, color: "var(--ant-color-text-tertiary, #999)", marginTop: 4 }}>

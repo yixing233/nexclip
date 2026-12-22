@@ -86,6 +86,50 @@ async function draw(page, start, end) {
 try {
   for (const dpi of [1, 2]) {
     const page = await openEditor(dpi);
+    const latest = () => page.evaluate(() => JSON.parse(fixture.editor.serialize()).nodes.at(-1));
+    await page.evaluate(() => {
+      fixture.reset({ rectRadius: 12, shapeLines: { rect: "dashed", arrow: "dotted" }, arrowDirection: "both" });
+      fixture.editor.setTool("rect");
+    });
+    await draw(page, [100, 100], [370, 260]);
+    const rect = await latest();
+    assert.equal(rect.attrs.cornerRadius, 12);
+    assert.ok(rect.attrs.dash.length);
+    await page.evaluate(() => fixture.editor.setTool("select"));
+    await page.mouse.click(101, 160);
+    const handle = await page.evaluate(() => {
+      const tr = fixture.editor.transformer;
+      return tr.nodes().length && tr.rotateEnabled() && tr.findOne(".rotater").getAbsolutePosition();
+    });
+    assert.ok(handle, "selected rectangle has a rotation handle");
+    await draw(page, [handle.x, handle.y], [410, 175]);
+    assert.ok(Math.abs((await latest()).attrs.rotation) > 10, "dragging the handle rotates the shape");
+    await page.evaluate(() => fixture.editor.setTool("arrow"));
+    await draw(page, [90, 320], [410, 350]);
+    const arrow = await latest();
+    assert.equal(arrow.children.length, 3);
+    assert.ok(arrow.children[0].attrs.dash.length);
+    await page.evaluate(() => {
+      fixture.editor.setConfig({ textBackground: "#00000099", outlineWidth: 3, outlineColor: "#00ff00" });
+      fixture.editor.setTool("text");
+    });
+    await page.mouse.click(150, 390);
+    await page.keyboard.type("NexClip");
+    await page.keyboard.press("Enter");
+    const text = await latest();
+    assert.equal(text.attrs.__background, "#00000099");
+    assert.equal(text.attrs.stroke, "#00ff00");
+    assert.equal(text.attrs.strokeWidth, 3);
+    const original = await page.evaluate(() => fixture.editor.toDataURL());
+    await page.evaluate(() => fixture.reset({}, fixture.editor.serialize()));
+    assert.ok(await page.evaluate(src => fixture.editor.toDataURL() === src, original), "restored shape pixels");
+    await page.evaluate(() => {
+      fixture.editor.setConfig({ blurShape: "circle" });
+      fixture.editor.setTool("blur");
+    });
+    await draw(page, [160, 200], [240, 250]);
+    assert.equal((await latest()).className, "Ellipse");
+    results.push(`${dpi}x display: rounded rectangle, rotation, two-headed arrow, styled text and elliptical mosaic`);
     for (const width of [1, 4, 20]) {
       for (const [name, end] of [["horizontal", [620, 60]], ["vertical", [60, 440]], ["diagonal", [620, 440]]]) {
         await page.evaluate((strokeWidth) => fixture.reset({ strokeWidth }), width);

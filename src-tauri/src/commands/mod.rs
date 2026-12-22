@@ -47,8 +47,9 @@ fn restore_pin_window_if_hidden(window: &tauri::WebviewWindow<tauri::Wry>) {
     if !visible || cloaked {
         let _ = window.show();
     }
-    let _ = window.set_always_on_top(true);
-    force_pin_window_visible_and_topmost(window, cloaked);
+    if window.is_always_on_top().unwrap_or(true) {
+        force_pin_window_visible_and_topmost(window, cloaked);
+    }
 }
 
 fn pin_window_is_cloaked(window: &tauri::WebviewWindow<tauri::Wry>) -> bool {
@@ -138,16 +139,56 @@ fn disable_pin_window_rounding(window: &tauri::WebviewWindow<tauri::Wry>) {
 #[cfg(not(windows))]
 fn disable_pin_window_rounding(_window: &tauri::WebviewWindow<tauri::Wry>) {}
 
+fn at_pin_corner(corner: &str) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    if !matches!(corner, "nw" | "sw" | "ne" | "se") { return false; }
+    unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_err() { return false; }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() { return false; }
+        let r = info.rcMonitor;
+        let x = if corner.ends_with('w') { r.left } else { r.right - 1 };
+        let y = if corner.starts_with('n') { r.top } else { r.bottom - 1 };
+        (p.x - x).abs() < 3 && (p.y - y).abs() < 3
+    }
+}
+
 pub fn start_pin_visibility_guard(app: AppHandle) {
     use tauri::Manager;
 
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hidden = std::collections::HashSet::<String>::new();
+        let mut ticks = 0u8;
 
         loop {
             interval.tick().await;
-            for (label, window) in app.webview_windows() {
+            let windows = app.webview_windows();
+            if !windows.keys().any(|k| k.starts_with("pin-")) {
+                hidden.clear();
+                ticks = 0;
+                continue;
+            }
+            let corner = crate::capture_options(&app).pin_corner;
+            let hit = !crate::screenshot::in_session() && at_pin_corner(&corner);
+            ticks = if hit { ticks.saturating_add(1) } else { 0 };
+            hidden.retain(|k| windows.contains_key(k));
+            if corner.is_empty() || (ticks == 6 && !hidden.is_empty()) {
+                hidden.clear();
+            } else if ticks == 6 {
+                for (label, window) in &windows {
+                    if label.starts_with("pin-") && !label.starts_with("pin-tools-") && window.hide().is_ok() {
+                        hidden.insert(label.clone());
+                        if let Some(tools) = windows.get(&format!("pin-tools-{}", &label[4..])) { let _ = tools.hide(); }
+                    }
+                }
+            }
+            for (label, window) in windows {
+                if hidden.contains(&label) { continue; }
                 let Some(pin_id) = label.strip_prefix("pin-") else { continue };
                 if pin_id.starts_with("tools-") {
                     continue;
@@ -506,7 +547,9 @@ pub struct SettingsDto {
     pub hotkey_screenshot_screen: String,
     pub hotkey_screenshot_window: String,
     pub hotkey_pin: String,
+    pub hotkey_annotation: String,
     pub screenshot_enabled: bool,
+    pub capture_options: settings::CaptureOptions,
     pub screenshot_save_dir: String,
     pub ocr_engine: String,
     pub theme_mode: String,
@@ -514,6 +557,7 @@ pub struct SettingsDto {
     pub monitor_enabled: bool,
     pub app_filter_enabled: bool,
     pub remote_clipboard_isolation: settings::RemoteClipboardIsolation,
+    pub uu_follow_startup: bool,
     pub custom_filtered_processes: Vec<String>,
     pub auto_paste: bool,
     pub notify_enabled: bool,
@@ -557,7 +601,9 @@ pub fn settings_get(state: State<SharedState>) -> Result<SettingsDto, String> {
         hotkey_screenshot_screen: s.hotkey_screenshot_screen.clone(),
         hotkey_screenshot_window: s.hotkey_screenshot_window.clone(),
         hotkey_pin: s.hotkey_pin.clone(),
+        hotkey_annotation: s.hotkey_annotation.clone(),
         screenshot_enabled: s.screenshot_enabled,
+        capture_options: s.capture_options.clone(),
         screenshot_save_dir: s.screenshot_save_dir.clone(),
         ocr_engine: s.ocr_engine.clone(),
         theme_mode: s.theme_mode.clone(),
@@ -565,6 +611,7 @@ pub fn settings_get(state: State<SharedState>) -> Result<SettingsDto, String> {
         monitor_enabled: s.monitor_enabled,
         app_filter_enabled: s.app_filter_enabled,
         remote_clipboard_isolation: s.remote_clipboard_isolation,
+        uu_follow_startup: s.uu_follow_startup,
         custom_filtered_processes: s.custom_filtered_processes.clone(),
         auto_paste: s.auto_paste,
         notify_enabled: s.notify_enabled,
@@ -607,7 +654,9 @@ pub struct SettingsPatch {
     pub hotkey_screenshot_screen: Option<String>,
     pub hotkey_screenshot_window: Option<String>,
     pub hotkey_pin: Option<String>,
+    pub hotkey_annotation: Option<String>,
     pub screenshot_enabled: Option<bool>,
+    pub capture_options: Option<settings::CaptureOptions>,
     pub screenshot_save_dir: Option<String>,
     pub ocr_engine: Option<String>,
     pub theme_mode: Option<String>,
@@ -615,6 +664,7 @@ pub struct SettingsPatch {
     pub monitor_enabled: Option<bool>,
     pub app_filter_enabled: Option<bool>,
     pub remote_clipboard_isolation: Option<settings::RemoteClipboardIsolation>,
+    pub uu_follow_startup: Option<bool>,
     pub custom_filtered_processes: Option<Vec<String>>,
     pub auto_paste: Option<bool>,
     pub notify_enabled: Option<bool>,
@@ -652,7 +702,9 @@ impl Default for SettingsPatch {
             hotkey_screenshot_screen: None,
             hotkey_screenshot_window: None,
             hotkey_pin: None,
+            hotkey_annotation: None,
             screenshot_enabled: None,
+            capture_options: None,
             screenshot_save_dir: None,
             ocr_engine: None,
             theme_mode: None,
@@ -660,6 +712,7 @@ impl Default for SettingsPatch {
             monitor_enabled: None,
             app_filter_enabled: None,
             remote_clipboard_isolation: None,
+            uu_follow_startup: None,
             custom_filtered_processes: None,
             auto_paste: None,
             notify_enabled: None,
@@ -725,13 +778,16 @@ pub fn settings_set(
         }
     }
 
-    let tray_needs_update = patch.hotkey_screenshot.is_some()
+    let tray_needs_update = patch.hotkey_screenshot.is_some() || patch.screenshot_enabled.is_some()
         || patch.monitor_enabled.is_some();
     let autostart_changed = patch.boot_start_enabled.is_some();
 
     let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
     let crate::AppState { settings: current, history, sync_status: _ } = &mut *guard;
     let mut next = current.clone();
+    if let Some(options) = patch.capture_options {
+        next.capture_options = options;
+    }
     if let Some(engine) = patch.ocr_engine {
         crate::ocr_engines::validate_selection(&engine)?;
         next.ocr_engine = engine;
@@ -746,6 +802,7 @@ pub fn settings_set(
     apply_hotkey_setting(&mut next.hotkey_screenshot_screen, patch.hotkey_screenshot_screen.as_deref(), "截取光标所在屏幕")?;
     apply_hotkey_setting(&mut next.hotkey_screenshot_window, patch.hotkey_screenshot_window.as_deref(), "截取活动窗口")?;
     apply_hotkey_setting(&mut next.hotkey_pin, patch.hotkey_pin.as_deref(), "剪贴板贴图")?;
+    apply_hotkey_setting(&mut next.hotkey_annotation, patch.hotkey_annotation.as_deref(), "全局批注")?;
     let hotkeys_changed = current.hotkey != next.hotkey
         || current.hotkey_settings != next.hotkey_settings
         || current.hotkey_open_url != next.hotkey_open_url
@@ -753,7 +810,8 @@ pub fn settings_set(
         || current.hotkey_screenshot != next.hotkey_screenshot
         || current.hotkey_screenshot_screen != next.hotkey_screenshot_screen
         || current.hotkey_screenshot_window != next.hotkey_screenshot_window
-        || current.hotkey_pin != next.hotkey_pin;
+        || current.hotkey_pin != next.hotkey_pin
+        || current.hotkey_annotation != next.hotkey_annotation;
     if hotkeys_changed {
         crate::platform::hotkey::reload(crate::build_hotkey_specs(&next))?;
     }
@@ -791,6 +849,9 @@ pub fn settings_set(
     }
     if let Some(v) = patch.remote_clipboard_isolation {
         next.remote_clipboard_isolation = v;
+    }
+    if let Some(v) = patch.uu_follow_startup {
+        next.uu_follow_startup = v;
     }
     if let Some(v) = patch.custom_filtered_processes {
         // 去空白、去重(忽略大小写),与旧版一致
@@ -925,6 +986,7 @@ pub fn settings_set(
 
     *current = next;
     settings::save_settings(current);
+    crate::platform::hotkey::set_excluded_apps(&current.capture_options.excluded_apps);
     // The tray reads the current preferences; release AppState before rebuilding it.
     drop(guard);
     if tray_needs_update {
@@ -2392,6 +2454,7 @@ fn screenshot_crop(
     annotation_png: Option<&[u8]>,
     adjustments: Option<&crate::screenshot::Adjustments>,
     corner_radius: u32,
+    background: Option<&str>,
 ) -> Result<image::RgbaImage, String> {
     let sess = crate::screenshot::session_frames_public();
     let frame = sess
@@ -2402,7 +2465,18 @@ fn screenshot_crop(
     if phys.2 == 0 || phys.3 == 0 {
         return Err("选区为空".into());
     }
-    let mut img = crate::screenshot::crop_rgba(&frame, phys).ok_or("裁剪失败")?;
+    let mut img = match background {
+        None | Some("desktop") => crate::screenshot::crop_rgba(&frame, phys).ok_or("裁剪失败")?,
+        Some(mode) => {
+            let color = match mode {
+                "transparent" => [0; 4],
+                "white" => [255; 4],
+                "black" => [0, 0, 0, 255],
+                _ => return Err("未知画板背景".into()),
+            };
+            image::RgbaImage::from_pixel(phys.2, phys.3, image::Rgba(color))
+        }
+    };
     if let Some(adj) = adjustments {
         crate::screenshot::apply_adjustments(&mut img, adj);
     }
@@ -2412,19 +2486,12 @@ fn screenshot_crop(
     Ok(img)
 }
 
-/// 屏幕点所在窗口(悬停实时查询,O(1),比预枚举快得多)。
 #[tauri::command]
-pub fn window_at_point(x: i32, y: i32) -> Option<crate::screenshot::WindowRectDto> {
-    crate::screenshot::window_probe::window_at_point(x, y).map(|w| {
-        crate::screenshot::WindowRectDto {
-            x: w.x,
-            y: w.y,
-            width: w.width,
-            height: w.height,
-            title: w.title,
-            app: w.app,
-        }
-    })
+pub async fn window_at_point(
+    window: tauri::WebviewWindow, x: i32, y: i32, revision: u64, detailed: bool,
+) -> Option<Vec<[i32; 4]>> {
+    let overlay = window.hwnd().ok()?.0 as isize;
+    crate::screenshot::element_probe::path_at(x, y, overlay, revision, detailed).await
 }
 
 /// overlay 预加载冻结帧完成回报(握手,全部就绪后统一显示)。
@@ -2455,6 +2522,7 @@ pub async fn screenshot_copy(
     annotation_png: Option<String>,
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
+    background: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ann = annotation_png
@@ -2473,9 +2541,10 @@ pub async fn screenshot_copy(
             ann.as_deref(),
             adjustments.as_ref(),
             corner_radius.unwrap_or(0),
+            background.as_deref(),
         )?;
         let png = crate::screenshot::encode_png(&img)?;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png }, 5000)
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -2493,7 +2562,7 @@ pub async fn screenshot_ocr(
     let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
     drop(state);
     tauri::async_runtime::spawn_blocking(move || {
-        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
+        let img = screenshot_crop(monitor_id, &rect, None, None, 0, None)?;
         let png = crate::screenshot::encode_png(&img)?;
         crate::clipboard_tools::ocr_png(&engine, &png)
             .map_err(|error| format!("截图 OCR 失败: {error}"))
@@ -2512,11 +2581,12 @@ pub fn screenshot_save(
     annotation_png: Option<String>,
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
+    background: Option<String>,
 ) -> Result<Option<String>, String> {
     let ann = annotation_png.as_deref().and_then(|s| {
         if s.is_empty() { None } else { Some(decode_data_url(s)) }
     }).transpose()?;
-    let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), adjustments.as_ref(), corner_radius.unwrap_or(0))?;
+    let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), adjustments.as_ref(), corner_radius.unwrap_or(0), background.as_deref())?;
     let last_dir = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         guard.settings.screenshot_save_dir.clone()
@@ -2595,6 +2665,7 @@ pub async fn screenshot_pin(
     monitor_id: u32,
     rect: ScreenshotRect,
     annotation_png: Option<String>,
+    background: Option<String>,
 ) -> Result<(), String> {
     log::info!("贴图开始: monitor={monitor_id} rect={:?}", (rect.x, rect.y, rect.width, rect.height));
     let ann = annotation_png.as_deref().and_then(|s| {
@@ -2617,7 +2688,7 @@ pub async fn screenshot_pin(
     let pin_id = uuid::Uuid::new_v4().simple().to_string();
     let pin_id_task = pin_id.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32), String> {
-        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0)?;
+        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0, background.as_deref())?;
         let path = crate::screenshot::pin_path(&pin_id_task);
         let png = crate::screenshot::encode_png(&img)?;
         std::fs::write(&path, png).map_err(|e| format!("贴图缓存写入失败: {e}"))?;
@@ -2678,6 +2749,7 @@ fn spawn_pin_windows(
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("NexClip 贴图")
+            .disable_drag_drop_handler()
             .decorations(false)
             .resizable(false)
             .skip_taskbar(true)
@@ -3088,6 +3160,54 @@ where
     Ok(())
 }
 
+fn transform_pin_image(
+    image: &image::RgbaImage, action: &str, region: Option<[f64; 4]>,
+) -> Result<image::RgbaImage, String> {
+    use image::imageops;
+    Ok(match action {
+        "rotate-left" => imageops::rotate270(image),
+        "rotate-right" => imageops::rotate90(image),
+        "mirror-x" => imageops::flip_horizontal(image),
+        "mirror-y" => imageops::flip_vertical(image),
+        "crop" => {
+            // 归一化边界映射到原图像素，不依赖贴图缩放比例或屏幕 DPI。
+            let [left, top, right, bottom] = region.ok_or("未指定裁剪范围")?;
+            let edge = |n: f64, max: u32| (n.clamp(0., 1.) * max as f64).round() as u32;
+            let (x, y) = (edge(left, image.width()), edge(top, image.height()));
+            let (r, b) = (edge(right, image.width()), edge(bottom, image.height()));
+            if r <= x || b <= y { return Err("裁剪区域过小".into()); }
+            imageops::crop_imm(image, x, y, r - x, b - y).to_image()
+        }
+        _ => return Err("未知的图像操作".into()),
+    })
+}
+
+#[tauri::command]
+pub async fn pin_transform(
+    app: AppHandle, pin_id: String, action: String, region: Option<[f64; 4]>,
+) -> Result<(), String> {
+    let id = pin_id.clone();
+    replace_pin_from_decoded(app, pin_id, move || {
+        let image = crate::screenshot::pin_composited(&id)?;
+        transform_pin_image(&image, &action, region)
+    }).await
+}
+
+#[test]
+fn pin_transforms_respect_source_pixels() {
+    let src = image::RgbaImage::from_fn(10, 20, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let cropped = transform_pin_image(&src, "crop", Some([0.1, 0.2, 0.9, 0.5])).unwrap();
+    assert_eq!(cropped.dimensions(), (8, 6));
+    assert_eq!(cropped.get_pixel(0, 0), src.get_pixel(1, 4));
+    assert!(transform_pin_image(&src, "crop", Some([0.9, 0.5, 0., 1.])).is_err());
+    let rotated = transform_pin_image(&src, "rotate-right", None).unwrap();
+    assert_eq!(transform_pin_image(&rotated, "rotate-left", None).unwrap(), src);
+    for mirror in ["mirror-x", "mirror-y"] {
+        let flipped = transform_pin_image(&src, mirror, None).unwrap();
+        assert_eq!(transform_pin_image(&flipped, mirror, None).unwrap(), src);
+    }
+}
+
 /// 用剪贴板图片替换现有贴图。
 #[tauri::command]
 pub async fn pin_replace_from_clipboard(
@@ -3106,6 +3226,66 @@ pub async fn pin_replace_from_clipboard(
             .map_err(|error| format!("图片解码失败: {error}"))
     })
     .await
+}
+
+/// 只保留本次运行中选中的窗口，窗口销毁时同步移除。
+static SELECTED_PINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn deselect_pin(app: &AppHandle, id: &str) {
+    let mut selected = SELECTED_PINS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = selected.iter().position(|s| s == id) {
+        selected.swap_remove(i);
+        let ids = selected.clone();
+        drop(selected);
+        let _ = app.emit("pin:selection", ids);
+    }
+}
+
+#[tauri::command]
+pub fn pin_selection(app: AppHandle, window: tauri::WebviewWindow, clear: bool) {
+    let Some(id) = window.label().strip_prefix("pin-") else { return };
+    let mut selected = SELECTED_PINS.lock().unwrap_or_else(|p| p.into_inner());
+    if clear {
+        selected.clear();
+    } else if let Some(i) = selected.iter().position(|s| s == id) {
+        selected.swap_remove(i);
+    } else {
+        selected.push(id.to_owned());
+    }
+    let ids = selected.clone();
+    drop(selected);
+    let _ = app.emit("pin:selection", ids);
+}
+
+#[tauri::command]
+pub fn pin_move_selection(app: AppHandle, window: tauri::WebviewWindow, dx: i32, dy: i32) {
+    use tauri::Manager;
+    let ids = SELECTED_PINS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if !ids.iter().any(|id| window.label() == format!("pin-{id}")) { return; }
+    for id in ids {
+        if let Some(pin) = app.get_webview_window(&format!("pin-{id}")) {
+            if let Ok(pos) = pin.outer_position() {
+                let _ = pin.set_position(tauri::PhysicalPosition::new(
+                    pos.x.saturating_add(dx), pos.y.saturating_add(dy),
+                ));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pin_replace_image_data(app: AppHandle, pin_id: String, data: String) -> Result<(), String> {
+    replace_pin_from_decoded(app, pin_id, move || {
+        if data.len() > 32 * 1024 * 1024 || !data.starts_with("data:image/") {
+            return Err("请拖入不超过 24 MB 的图片".into());
+        }
+        let bytes = decode_data_url(&data)?;
+        let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format().map_err(|e| e.to_string())?;
+        let (w, h) = reader.into_dimensions().map_err(|_| "图片格式不支持")?;
+        if w as u64 * h as u64 > 40_000_000 { return Err("图片像素过多".into()); }
+        image::load_from_memory(&bytes).map(|img| img.into_rgba8()).map_err(|e| e.to_string())
+    }).await
 }
 
 /// 用选中的图片文件替换现有贴图。
@@ -3799,6 +3979,11 @@ pub fn pin_show_context_menu(
     append(&separator()?)?;
     append(&check_item("tools", "显示工具条", tools_visible, None)?)?;
     append(&check_item("shadow", "窗口阴影", shadow_enabled, None)?)?;
+    append(&check_item("topmost", "保持置顶", window.is_always_on_top().unwrap_or(true), None)?)?;
+    if original_width.is_some() && !editing {
+        append(&item("crop", "裁剪贴图…", true, None)?)?;
+        append(&item("mini", "局部缩略图…", true, None)?)?;
+    }
     append(&separator()?)?;
 
     let scale_submenu = Submenu::with_items(
@@ -3821,6 +4006,10 @@ pub fn pin_show_context_menu(
         &[
             &item("image:adjust", "图像调整…", true, None)?,
             &item("image:grayscale", "转换为灰度", true, None)?,
+            &item("rotate-left", "向左旋转 90°", original_width.is_some() && !editing, None)?,
+            &item("rotate-right", "向右旋转 90°", original_width.is_some() && !editing, None)?,
+            &item("mirror-x", "水平镜像", original_width.is_some() && !editing, None)?,
+            &item("mirror-y", "垂直镜像", original_width.is_some() && !editing, None)?,
         ],
     )
     .map_err(|error| format!("创建图像处理子菜单失败: {error}"))?;
@@ -4192,7 +4381,7 @@ pub async fn pin_copy(pin_id: String) -> Result<(), String> {
         // 输出 = 原图 + 标注层合成
         let img = crate::screenshot::pin_composited(&pin_id)?;
         let png = crate::screenshot::encode_png(&img)?;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Image { png }, 5000)
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png }, 5000)
     })
     .await
     .map_err(|error| error.to_string())?

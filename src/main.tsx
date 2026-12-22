@@ -85,7 +85,7 @@ function Root({ windowLabel }: { windowLabel: string }) {
   // 值与 antd 算法一致:深色 layout #000 / 浅色 #f5f5f5,卡片 container 色 #1f1f1f/#fff 自然分层
   // 注意:截图覆盖窗/贴图窗是透明窗,必须保持 body 透明(否则贴图的圆角透明像素露出黑底)
   useEffect(() => {
-    const transparent = windowLabel.startsWith("pin-") || windowLabel.startsWith("overlay-");
+    const transparent = windowLabel === "annotation" || windowLabel.startsWith("pin-") || windowLabel.startsWith("overlay-");
     if (transparent) {
       document.body.style.backgroundColor = "transparent";
       document.documentElement.style.backgroundColor = "transparent";

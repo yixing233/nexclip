@@ -742,8 +742,11 @@ impl ClipboardSnapshot {
 
 unsafe fn read_locked(rich_text: bool) -> ClipboardSnapshot {
     let mut snapshot = ClipboardSnapshot::default();
-    // 1. 文件(CF_HDROP):仅元数据
-    if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+    // 自己的截图同时提供文件和位图。历史和同步需要实际图片，不能使用临时文件路径。
+    let screenshot = IsClipboardFormatAvailable(super::writer::screenshot_format()).is_ok()
+        && (IsClipboardFormatAvailable(register_png_format()).is_ok()
+            || IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok());
+    if !screenshot && IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
         match GetClipboardData(CF_HDROP.0 as u32) {
             Ok(handle) => {
                 let files = read_hdrop(HANDLE(handle.0));
@@ -917,7 +920,8 @@ pub(crate) fn busy_message(holder: Option<&str>) -> String {
         .and_then(|path| path.rsplit(['\\', '/']).next())
         .unwrap_or("其他程序");
     let label = match name.to_ascii_lowercase().as_str() {
-        "gameviewer.exe" | "gameviewerserver.exe" => "UU 远程",
+        "gameviewer.exe" => "UU 远程主控端",
+        "gameviewerserver.exe" => "UU 远程被控端",
         "sunloginclient.exe" => "向日葵",
         "todesk.exe" => "ToDesk",
         "todesk_service.exe" => "ToDesk 服务",
@@ -1125,7 +1129,8 @@ mod tests {
         assert!(busy_message(Some("todesk.exe")).contains("ToDesk"));
         assert!(busy_message(Some("ToDesk_Service.exe")).contains("ToDesk 服务"));
         assert!(
-            busy_message(Some(r"C:\Netease\GameViewer\bin\GameViewer.exe")).contains("UU 远程")
+            busy_message(Some(r"C:\Netease\GameViewer\bin\GameViewer.exe")).contains("UU 远程主控端")
         );
+        assert!(busy_message(Some("GAMEVIEWERSERVER.EXE")).contains("UU 远程被控端"));
     }
 }

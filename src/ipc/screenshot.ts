@@ -72,12 +72,14 @@ export async function screenshotCopy(
   rect: ScreenshotRect,
   annotationPng: string | null,
   cornerRadius?: number,
+  background?: string,
 ): Promise<void> {
   await invoke("screenshot_copy", {
     monitorId,
     rect,
     annotationPng,
     cornerRadius: cornerRadius ?? 0,
+    background,
   });
 }
 
@@ -86,12 +88,14 @@ export async function screenshotSave(
   rect: ScreenshotRect,
   annotationPng: string | null,
   cornerRadius?: number,
+  background?: string,
 ): Promise<string | null> {
   return invoke<string | null>("screenshot_save", {
     monitorId,
     rect,
     annotationPng,
     cornerRadius: cornerRadius ?? 0,
+    background,
   });
 }
 
@@ -99,11 +103,13 @@ export async function screenshotPin(
   monitorId: number,
   rect: ScreenshotRect,
   annotationPng: string | null,
+  background?: string,
 ): Promise<void> {
   await invoke("screenshot_pin", {
     monitorId,
     rect,
     annotationPng,
+    background,
   });
 }
 

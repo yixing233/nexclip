@@ -1842,11 +1842,11 @@ function SourceIcon({ item }: { item: HistoryItem }) {
   if (item.sourceAppIcon && failedSource !== item.sourceAppIcon) {
     return (
       <img
+        className="app-icon"
         src={imageSrc(item.sourceAppIcon)}
         alt=""
         width={16}
         height={16}
-        style={{ objectFit: "contain", flexShrink: 0 }}
         onError={() => setFailedSource(item.sourceAppIcon ?? null)}
       />
     );

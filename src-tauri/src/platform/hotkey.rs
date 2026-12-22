@@ -5,6 +5,7 @@
 //! 因此重注册通过 WM_APP_RELOAD 投递回热键线程执行,不跨线程拿 HWND。
 
 use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows::core::PCWSTR;
@@ -38,6 +39,7 @@ pub enum HotkeyAction {
     ScreenshotWindow,
     /// 把剪贴板里的图片贴到屏幕(F3)
     PinFromClipboard,
+    GlobalAnnotation,
 }
 
 /// 单个热键:修饰键 + 虚拟键码。
@@ -116,6 +118,7 @@ fn spec_id(spec: &HotkeySpec) -> i32 {
         HotkeyAction::ScreenshotScreen => 6,
         HotkeyAction::ScreenshotWindow => 7,
         HotkeyAction::PinFromClipboard => 8,
+        HotkeyAction::GlobalAnnotation => 9,
     }
 }
 
@@ -129,6 +132,7 @@ fn action_label(action: HotkeyAction) -> &'static str {
         HotkeyAction::ScreenshotScreen => "截取光标所在屏幕",
         HotkeyAction::ScreenshotWindow => "截取活动窗口",
         HotkeyAction::PinFromClipboard => "剪贴板贴图",
+        HotkeyAction::GlobalAnnotation => "全局批注",
     }
 }
 
@@ -189,6 +193,55 @@ static PENDING_RELOAD: Mutex<
     Option<(Vec<HotkeySpec>, mpsc::SyncSender<Result<(), String>>)>,
 > = Mutex::new(None);
 const WM_APP_RELOAD: u32 = WM_APP + 1;
+const WM_APP_FOREGROUND: u32 = WM_APP + 2;
+static EXCLUDED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+fn notify_foreground() {
+    if let Some(&hwnd) = HOTKEY_HWND.get() {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn set_excluded_apps(apps: &[String]) {
+    let mut current = EXCLUDED_APPS.lock().unwrap_or_else(|p| p.into_inner());
+    if *current == apps { return; }
+    *current = apps.to_vec();
+    drop(current);
+    notify_foreground();
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, _: HWND,
+    _: i32, _: i32, _: u32, _: u32,
+) {
+    notify_foreground();
+}
+
+fn excluded(apps: &[String], foreground: &str) -> bool {
+    !foreground.is_empty() && apps.iter().any(|name| {
+        let name = name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+        name.eq_ignore_ascii_case(foreground)
+    })
+}
+
+// 在注册热键的线程上释放系统占用，前台应用可直接收到按键。
+unsafe fn sync_foreground(hwnd: HWND) -> bool {
+    let apps = EXCLUDED_APPS.lock().unwrap_or_else(|p| p.into_inner());
+    let pause = !apps.is_empty() && excluded(&apps, &crate::screenshot::window_probe::foreground_name());
+    drop(apps);
+    if PAUSED.swap(pause, Ordering::Relaxed) != pause {
+        let specs = SPECS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if pause {
+            for spec in &specs { let _ = UnregisterHotKey(hwnd, spec_id(spec)); }
+        } else {
+            register_initial(hwnd, &specs);
+        }
+    }
+    pause
+}
 
 const CLASS_NAME: &[u16] = &[
     b'N' as u16,
@@ -252,6 +305,17 @@ unsafe fn run_thread(specs: Vec<HotkeySpec>) {
 
     let _ = HOTKEY_HWND.set(hwnd.0 as usize);
     register_initial(hwnd, &specs);
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT};
+    let hook = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
+        Some(foreground_changed), 0, 0, WINEVENT_OUTOFCONTEXT,
+    );
+    if hook.is_invalid() {
+        log::warn!("无法订阅前台窗口变化，使用定时检查");
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, 1, 300, None);
+    }
+    sync_foreground(hwnd);
 
     // 阻塞消息循环
     let mut msg = MSG::default();
@@ -259,6 +323,7 @@ unsafe fn run_thread(specs: Vec<HotkeySpec>) {
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if !hook.is_invalid() { let _ = UnhookWinEvent(hook); }
 }
 
 unsafe fn register_all(hwnd: HWND, specs: &[HotkeySpec]) -> Result<(), String> {
@@ -270,8 +335,8 @@ unsafe fn register_all(hwnd: HWND, specs: &[HotkeySpec]) -> Result<(), String> {
         .clone();
 
     // 先注销旧注册，再原子地尝试整套新热键；任一项失败就恢复旧注册。
-    for id in 1..=8 {
-        let _ = UnregisterHotKey(hwnd, id);
+    for spec in &previous {
+        let _ = UnregisterHotKey(hwnd, spec_id(spec));
     }
     let mut registered = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -357,6 +422,10 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APP_FOREGROUND || msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER {
+        sync_foreground(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_APP_RELOAD {
         if let Some((new_specs, reply)) = PENDING_RELOAD
             .lock()
@@ -364,11 +433,14 @@ unsafe extern "system" fn wnd_proc(
             .take()
         {
             let result = register_all(hwnd, &new_specs);
+            PAUSED.store(false, Ordering::Relaxed);
+            sync_foreground(hwnd);
             let _ = reply.send(result);
         }
         return LRESULT(0);
     }
     if msg == WM_HOTKEY {
+        if sync_foreground(hwnd) { return LRESULT(0); }
         let id = wparam.0 as i32;
         let action = SPECS
             .lock()
@@ -458,7 +530,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reload_releases_screenshot_and_pin_shortcuts() {
+    fn foreground_exclusions_match_whole_process_names() {
+        let apps = vec![" game.EXE ".to_owned(), r"C:\Apps\Paint.exe".to_owned()];
+        assert!(excluded(&apps, "Game.exe"));
+        assert!(excluded(&apps, "paint.exe"));
+        assert!(!excluded(&apps, "mygame.exe"));
+        assert!(!excluded(&apps, ""));
+    }
+
+    #[test]
+    fn reload_releases_screenshot_pin_and_annotation_shortcuts() {
         use windows::core::w;
         use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_MESSAGE};
 
@@ -483,6 +564,7 @@ mod tests {
                 HotkeyAction::ScreenshotScreen,
                 HotkeyAction::ScreenshotWindow,
                 HotkeyAction::PinFromClipboard,
+                HotkeyAction::GlobalAnnotation,
             ];
             let specs: Vec<_> = actions
                 .into_iter()

@@ -10,9 +10,10 @@
 pub mod scroll;
 pub mod win_block;
 pub mod window_probe;
+pub(crate) mod element_probe;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
@@ -20,9 +21,11 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Webview
 use crate::settings;
 
 /// 冻结帧:单显示器的 RGBA 截图(物理像素)。
+#[derive(Clone)]
 pub struct FrozenFrame {
     pub monitor_id: u32,
-    pub rgba: Vec<u8>,
+    // 会话快照只复制引用，避免每次查询显示器都拷贝全部屏幕的像素。
+    pub rgba: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     /// 显示器 DPI 缩放(如 1.25/1.5)
@@ -36,7 +39,7 @@ pub struct FrozenFrame {
 struct CaptureSession {
     frames: Vec<FrozenFrame>,
     /// 各显示器冻结帧 PNG(Fast 压缩,自定义协议直出,免磁盘 IO)
-    pngs: Vec<(u32, std::sync::Arc<Vec<u8>>)>,
+    pngs: Vec<(u32, Arc<Vec<u8>>)>,
 }
 
 /// 检测窗口 DTO(发给覆盖窗做悬停高亮/点击自动选区)。
@@ -90,6 +93,7 @@ static REVISION: AtomicU64 = AtomicU64::new(1);
 static SESSION: Mutex<Option<CaptureSession>> = Mutex::new(None);
 /// overlay 就绪握手:每会话待就绪的 monitor_id 集合
 static PENDING_READY: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+static READY_CHANGED: Condvar = Condvar::new();
 
 pub fn in_session() -> bool {
     IN_SESSION.load(Ordering::SeqCst)
@@ -98,13 +102,18 @@ pub fn in_session() -> bool {
 /// GDI 捕获的 32bpp 数据 alpha 通道未定义(通常为 0),强制不透明。
 /// 不修会导致冻结屏 PNG 全透明(前端看不到冻结效果,遮罩直接叠在真实桌面上)。
 pub(crate) fn force_opaque(img: &mut image::RgbaImage) {
-    for p in img.pixels_mut() {
-        p.0[3] = 255;
+    // 直接按 RGBA 步长写 alpha，避免调试构建为每个像素构造迭代器项。
+    let bytes: &mut [u8] = img.as_mut();
+    let mut alpha = 3;
+    while alpha < bytes.len() {
+        bytes[alpha] = 255;
+        alpha += 4;
     }
 }
 
 /// xcap Monitor → 冻结帧。xcap 的 x()/y() 是虚拟桌面物理坐标。
-fn capture_frames() -> Result<Vec<FrozenFrame>, String> {
+fn capture_frames(include_cursor: bool) -> Result<Vec<FrozenFrame>, String> {
+    let cursor = include_cursor.then(crate::platform::app_icon::cursor_image).flatten();
     let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
     if monitors.is_empty() {
         return Err("未找到可用显示器".into());
@@ -119,9 +128,12 @@ fn capture_frames() -> Result<Vec<FrozenFrame>, String> {
             _ => (0, 0),
         };
         let (fw, fh) = (img.width(), img.height());
+        if let Some((icon, x, y)) = &cursor {
+            image::imageops::overlay(&mut img, icon, (x - mx) as i64, (y - my) as i64);
+        }
         frames.push(FrozenFrame {
             monitor_id: idx as u32,
-            rgba: img.into_raw(),
+            rgba: Arc::new(img.into_raw()),
             width: fw,
             height: fh,
             scale_factor: scale,
@@ -132,6 +144,24 @@ fn capture_frames() -> Result<Vec<FrozenFrame>, String> {
     Ok(frames)
 }
 
+/// 只关闭截图覆盖窗自身的 DWM 显隐动画，避免冻结画面随窗口缩放。
+fn disable_overlay_transitions(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let disabled = BOOL(1);
+    unsafe {
+        DwmSetWindowAttribute(
+            HWND(hwnd.0),
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            std::ptr::from_ref(&disabled).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// 确保每显示器一个隐藏覆盖窗(运行时创建,不进 tauri.conf.json)。
 fn ensure_overlays(app: &AppHandle, frames: &[FrozenFrame]) -> Result<(), String> {
     for f in frames {
@@ -139,14 +169,18 @@ fn ensure_overlays(app: &AppHandle, frames: &[FrozenFrame]) -> Result<(), String
         if app.get_webview_window(&label).is_some() {
             continue;
         }
-        // Windows:物理像素定位(逻辑值在高 DPI 下会导致窗口膨胀)
-        let pos = PhysicalPosition::new(f.x, f.y);
-        let size = PhysicalSize::new(f.width, f.height);
-        WebviewWindowBuilder::new(
-            app,
-            &label,
-            WebviewUrl::App("index.html".into()),
-        )
+        create_overlay(app, &label, PhysicalPosition::new(f.x, f.y), PhysicalSize::new(f.width, f.height))?;
+    }
+    Ok(())
+}
+
+fn create_overlay(
+    app: &AppHandle,
+    label: &str,
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+) -> Result<(), String> {
+    let w = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .decorations(false)
         .resizable(false)
         .maximizable(false)
@@ -159,22 +193,57 @@ fn ensure_overlays(app: &AppHandle, frames: &[FrozenFrame]) -> Result<(), String
         .visible(false)
         .accept_first_mouse(true)
         .position(pos.x as f64, pos.y as f64)
-        .inner_size(f.width as f64, f.height as f64)
+        .inner_size(size.width as f64, size.height as f64)
         .build()
         .map_err(|e| format!("创建覆盖窗失败({label}): {e}"))?;
-        let w = app.get_webview_window(&label).ok_or("覆盖窗句柄丢失")?;
-        // 物理坐标二次校准(Builder 的 position/inner_size 是逻辑值)
-        let _ = w.set_position(pos);
-        let _ = w.set_size(size);
+    if let Err(e) = disable_overlay_transitions(&w) {
+        log::warn!("关闭覆盖窗动画失败({label}): {e}");
+    }
+    // Builder 使用逻辑坐标，多屏和高 DPI 下用物理像素校准。
+    if let Err(e) = w.set_position(pos).and_then(|_| w.set_size(size)) {
+        let _ = w.destroy();
+        return Err(format!("定位覆盖窗失败({label}): {e}"));
     }
     Ok(())
+}
+
+/// 批注不启动截图会话。前端挂载完成后才显示窗口，热键可独立销毁它。
+pub fn toggle_annotation(app: &AppHandle) -> Result<(), String> {
+    const LABEL: &str = "annotation";
+    static TOGGLE: Mutex<()> = Mutex::new(());
+    let _guard = TOGGLE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(window) = app.get_webview_window(LABEL) {
+        return window.destroy().map_err(|e| e.to_string());
+    }
+    let (x, y) = cursor_pos();
+    let monitor = app.monitor_from_point(x.into(), y.into())
+        .map_err(|e| e.to_string())?
+        .ok_or("找不到光标所在的显示器")?;
+    create_overlay(app, LABEL, *monitor.position(), *monitor.size())
 }
 
 /// 热键/托盘入口:启动截图会话。
 /// 会话中再按:
 ///   - 覆盖窗可见 → 用户主动取消(系统级退路,不依赖前端)
 ///   - 覆盖窗不可见 → 状态卡死的残留会话,先复位再正常启动(自愈)
+static DELAY: AtomicU64 = AtomicU64::new(0);
+
+pub fn delay_capture(app: &AppHandle, seconds: u64) {
+    if in_session() { return; }
+    let app = app.clone();
+    let id = REVISION.fetch_add(1, Ordering::SeqCst) + 1;
+    DELAY.store(id, Ordering::SeqCst);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        if DELAY.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            && !in_session() && crate::screenshot_enabled(&app) {
+            begin_capture(&app);
+        }
+    });
+}
+
 pub fn begin_capture(app: &AppHandle) {
+    if DELAY.swap(0, Ordering::SeqCst) != 0 { return; }
     if scroll::abort_if_scrolling() {
         return;
     }
@@ -223,23 +292,24 @@ fn capture_is_current(revision: u64) -> bool {
 
 fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let frames = capture_frames()?;
+    let frames = capture_frames(crate::capture_options(app).cursor)?;
     log::info!("[截图计时] 截屏: {:?} ({} 显示器)", t0.elapsed(), frames.len());
     if !capture_is_current(revision) {
         return Ok(());
     }
-    // 悬停命中改为前端实时查询 window_at_point(WindowFromPoint,O(1)),
+    // 悬停命中改为前端实时查询 window_at_point,
     // 因此这里不再预枚举窗口/元素 —— 截图路径只剩「截屏 + PNG 编码」。
     ensure_overlays(app, &frames)?;
 
     // 冻结帧 Fast PNG 编码(内存直出,免磁盘 IO)
     let t2 = std::time::Instant::now();
-    let mut pngs: Vec<(u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
+    let mut pngs = Vec::with_capacity(frames.len());
     let mut pending = Vec::new();
     for f in &frames {
-        let img = image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone())
-            .ok_or("冻结帧数据长度异常")?;
-        let png = std::sync::Arc::new(encode_png(&img)?);
+        if !capture_is_current(revision) {
+            return Ok(());
+        }
+        let png = Arc::new(encode_rgba_png(&f.rgba, f.width, f.height)?);
         pngs.push((f.monitor_id, png));
         pending.push(f.monitor_id);
     }
@@ -253,7 +323,7 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     // 导致等满超时、本次截图被误杀(用户感知为"快捷键失效")。
     {
         let mut p = PENDING_READY.lock().unwrap_or_else(|p| p.into_inner());
-        *p = Some(pending.clone());
+        *p = Some(pending);
     }
     {
         let mut sess = SESSION.lock().unwrap_or_else(|p| p.into_inner());
@@ -304,42 +374,47 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
         }
     }
 
-    // 冷启动留出 5s；超时仍隐藏覆盖窗并恢复输入，不留下无响应的置顶窗口。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
+    // 最后一块屏就绪后立即接管输入，冷启动仍保留 5s 超时。
+    let ready = {
+        let pending = PENDING_READY.lock().unwrap_or_else(|p| p.into_inner());
+        let (pending, _) = READY_CHANGED
+            .wait_timeout_while(pending, std::time::Duration::from_secs(5), |ids| {
+                capture_is_current(revision) && ids.as_ref().is_some_and(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        pending.as_ref().is_some_and(Vec::is_empty)
+    };
+    if !capture_is_current(revision) {
+        return Ok(());
+    }
+    if !ready {
+        log::warn!("截图覆盖窗就绪超时(5s),取消本次会话并恢复输入");
+        end_session_internal(app);
+        return Ok(());
+    }
+
+    // 光标所在屏接收键盘操作。用户已点击其他覆盖窗时，不再抢回焦点。
+    let frames = session_frames();
+    let (cx, cy) = cursor_pos();
+    let focus_id = monitor_for_point(&frames, cx, cy);
+    for f in &frames {
         if !capture_is_current(revision) {
             return Ok(());
         }
-        let done = PENDING_READY
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|v| v.is_empty())
-            .unwrap_or(true);
-        if done {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            log::warn!("截图覆盖窗就绪超时(5s),取消本次会话并恢复输入");
-            end_session_internal(app);
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-
-    // 显示全部覆盖窗 + 抢焦点重试(Windows 前台锁定可能拒绝单次 set_focus,
-    // 焦点拿不到时键盘 Esc/Enter 会失效,故重试至 500ms)
-    for f in session_frames() {
         if let Some(w) = app.get_webview_window(&format!("overlay-{}", f.monitor_id)) {
             w.set_ignore_cursor_events(false).map_err(|e| e.to_string())?;
         }
     }
-    if let Some(w) = app.get_webview_window("overlay-0").or_else(|| {
-        app.webview_windows().into_iter()
-            .find_map(|(label, w)| label.starts_with("overlay-").then_some(w))
-    }) {
-        for _ in 0..8 {
-            if w.is_focused().unwrap_or(false) {
+    log::info!("[截图计时] 可交互: {:?}", t0.elapsed());
+    if let Some(w) = app.get_webview_window(&format!("overlay-{focus_id}")) {
+        for attempt in 0..8 {
+            if w.is_focused().unwrap_or(false) || (attempt > 0 && frames.iter().any(|f| {
+                if f.monitor_id == focus_id {
+                    return false;
+                }
+                app.get_webview_window(&format!("overlay-{}", f.monitor_id))
+                    .is_some_and(|overlay| overlay.is_focused().unwrap_or(false))
+            })) {
                 break;
             }
             if !capture_is_current(revision) {
@@ -351,9 +426,47 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
     }
+    if !capture_is_current(revision) {
+        return Ok(());
+    }
     log::info!("[截图计时] 总计(到显示): {:?}", t0.elapsed());
     app.emit("screenshot:revealed", revision).ok();
     Ok(())
+}
+
+/// 刷新当前屏幕，保留同一会话，其余显示器不闪烁。
+#[tauri::command]
+pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !capture_is_current(revision) { return Err("截图会话已结束".into()); }
+        let mut frame = session_frames().into_iter().find(|f| f.monitor_id == monitor_id).ok_or("屏幕不可用")?;
+        let window = app.get_webview_window(&format!("overlay-{monitor_id}")).ok_or("截图窗口不可用")?;
+        let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+        let monitor = monitors.iter().find(|m| m.x().ok() == Some(frame.x) && m.y().ok() == Some(frame.y))
+            .ok_or("显示器布局已改变，请重新截图")?;
+        let cursor = crate::capture_options(&app).cursor;
+        window.hide().map_err(|e| e.to_string())?;
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        let image = monitor.capture_image();
+        if !capture_is_current(revision) { return Err("截图会话已结束".into()); }
+        let _ = window.show();
+        let _ = window.set_focus();
+        let mut image = image.map_err(|e| e.to_string())?;
+        if image.dimensions() != (frame.width, frame.height) { return Err("分辨率已改变，请重新截图".into()); }
+        force_opaque(&mut image);
+        if cursor {
+            if let Some((icon, x, y)) = crate::platform::app_icon::cursor_image() {
+                image::imageops::overlay(&mut image, &icon, (x-frame.x) as i64, (y-frame.y) as i64);
+            }
+        }
+        let png = Arc::new(encode_png(&image)?);
+        frame.rgba = Arc::new(image.into_raw());
+        let mut session = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+        let s = session.as_mut().filter(|_| capture_is_current(revision)).ok_or("截图会话已结束")?;
+        *s.frames.iter_mut().find(|f| f.monitor_id == monitor_id).ok_or("屏幕不可用")? = frame;
+        s.pngs.iter_mut().find(|(id, _)| *id == monitor_id).ok_or("屏幕不可用")?.1 = png;
+        Ok(format!("{}?refresh={}", frame_url(monitor_id), uuid::Uuid::new_v4()))
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// 取当前会话帧快照。
@@ -417,29 +530,18 @@ pub fn pin_composited(pin_id: &str) -> Result<image::RgbaImage, String> {
 fn screenshot_cache_dir_of() -> std::path::PathBuf {
     settings::resolve_storage_dir("").join("screenshot")
 }
-impl Clone for FrozenFrame {
-    fn clone(&self) -> Self {
-        FrozenFrame {
-            monitor_id: self.monitor_id,
-            rgba: self.rgba.clone(),
-            width: self.width,
-            height: self.height,
-            scale_factor: self.scale_factor,
-            x: self.x,
-            y: self.y,
-        }
-    }
-}
 
 /// overlay 就绪回报(前端预加载冻结帧后调用)。
 pub fn overlay_ready(revision: u64, monitor_id: u32) {
-    let rev = REVISION.load(Ordering::SeqCst);
-    if revision != rev {
+    let mut p = PENDING_READY.lock().unwrap_or_else(|p| p.into_inner());
+    if !capture_is_current(revision) {
         return; // 旧会话事件,忽略
     }
-    let mut p = PENDING_READY.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(v) = p.as_mut() {
         v.retain(|&id| id != monitor_id);
+        if v.is_empty() {
+            READY_CHANGED.notify_all();
+        }
     }
 }
 
@@ -476,17 +578,22 @@ pub fn end_session_internal(app: &AppHandle) {
     app.emit("screenshot:end", rev).ok();
     *SESSION.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *PENDING_READY.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    READY_CHANGED.notify_all();
     clear_last_payloads();
 }
 
 /// 点所在显示器 id(供长截图事件路由)。
 pub fn monitor_of_point(x: i32, y: i32) -> u32 {
-    for f in session_frames() {
+    monitor_for_point(&session_frames(), x, y)
+}
+
+fn monitor_for_point(frames: &[FrozenFrame], x: i32, y: i32) -> u32 {
+    for f in frames {
         if x >= f.x && x < f.x + f.width as i32 && y >= f.y && y < f.y + f.height as i32 {
             return f.monitor_id;
         }
     }
-    0
+    frames.first().map_or(0, |f| f.monitor_id)
 }
 
 // ==================== 快捷截图(无选区 UI) ====================
@@ -537,6 +644,9 @@ pub struct RectI {
 
 /// 活屏截取:截光标所在显示器全屏 → 复制 → 闪烁反馈。
 pub fn quick_capture_screen(app: &AppHandle) {
+    if in_session() {
+        return;
+    }
     let (cx, cy) = cursor_pos();
     let monitors = match xcap::Monitor::all() {
         Ok(v) => v,
@@ -550,15 +660,20 @@ pub fn quick_capture_screen(app: &AppHandle) {
         Some(m) => m,
         None => return log::error!("未找到光标所在显示器"),
     };
-    let img = match m.capture_image() {
+    let mut img = match m.capture_image() {
         Ok(mut i) => { force_opaque(&mut i); i }
         Err(e) => return log::error!("快捷截屏失败: {e}"),
     };
+    if crate::capture_options(app).cursor {
+        if let Some((icon, x, y)) = crate::platform::app_icon::cursor_image() {
+            image::imageops::overlay(&mut img, &icon, (x - m.x().unwrap_or(0)) as i64, (y - m.y().unwrap_or(0)) as i64);
+        }
+    }
     let mid = monitor_at(cx, cy);
     match encode_png(&img) {
         Ok(png) => {
             let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Image { png },
+                crate::platform::writer::WritePayload::Screenshot { png },
                 5000,
             );
         }
@@ -569,6 +684,9 @@ pub fn quick_capture_screen(app: &AppHandle) {
 
 /// 活动窗口截取:前台窗口矩形 → 所在显示器截屏 → 裁剪 → 复制 → 闪烁反馈。
 pub fn quick_capture_window(app: &AppHandle) {
+    if in_session() {
+        return;
+    }
     let Some(rect) = foreground_window_rect() else {
         return log::error!("快捷截窗:未获取前台窗口");
     };
@@ -608,10 +726,15 @@ pub fn quick_capture_window(app: &AppHandle) {
         cropped.as_mut()[dst_start..dst_start + w as usize * 4]
             .copy_from_slice(&img.as_raw()[src_start..src_end]);
     }
+    if crate::capture_options(app).cursor {
+        if let Some((icon, x, y)) = crate::platform::app_icon::cursor_image() {
+            image::imageops::overlay(&mut cropped, &icon, (x - mx - x0 as i32) as i64, (y - my - y0 as i32) as i64);
+        }
+    }
     match encode_png(&cropped) {
         Ok(png) => {
             let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Image { png },
+                crate::platform::writer::WritePayload::Screenshot { png },
                 5000,
             );
         }
@@ -636,6 +759,9 @@ fn monitor_at(x: i32, y: i32) -> u32 {
 
 /// 闪烁反馈:覆盖窗显示蓝色边框 420ms(不进会话,快速截图专用)。
 fn flash_overlay(app: &AppHandle, monitor_id: u32, rect: Option<(i32, i32, u32, u32)>) {
+    if in_session() {
+        return;
+    }
     let label = format!("overlay-{monitor_id}");
     // 无覆盖窗时先确保存在(快捷截图也可能在会话外)
     let ok = if app.get_webview_window(&label).is_some() {
@@ -674,7 +800,7 @@ fn monitor_frame(monitor_id: u32) -> FrozenFrame {
         if let Ok(img) = m.capture_image() {
             return FrozenFrame {
                 monitor_id,
-                rgba: Vec::new(),
+                rgba: Arc::default(),
                 width: img.width(),
                 height: img.height(),
                 scale_factor: m.scale_factor().unwrap_or(1.0) as f64,
@@ -685,7 +811,7 @@ fn monitor_frame(monitor_id: u32) -> FrozenFrame {
     }
     FrozenFrame {
         monitor_id,
-        rgba: Vec::new(),
+        rgba: Arc::default(),
         width: 1920,
         height: 1080,
         scale_factor: 1.0,
@@ -868,11 +994,15 @@ pub fn apply_corner_radius(img: &mut image::RgbaImage, radius: u32) {
 
 /// 保存/贴图共用的编码 PNG(Fast 压缩,4K 提速一个数量级)。
 pub fn encode_png(img: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    encode_rgba_png(img.as_raw(), img.width(), img.height())
+}
+
+fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use image::ImageEncoder;
     let mut buf = Vec::new();
     let enc = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub);
-    enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+    enc.write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("PNG 编码失败: {e}"))?;
     Ok(buf)
 }
@@ -938,7 +1068,7 @@ fn monitor_geometries() -> Result<Vec<FrozenFrame>, String> {
         .enumerate()
         .map(|(idx, m)| FrozenFrame {
             monitor_id: idx as u32,
-            rgba: Vec::new(),
+            rgba: Arc::default(),
             width: m.width().unwrap_or(1920) as u32,
             height: m.height().unwrap_or(1080) as u32,
             scale_factor: m.scale_factor().unwrap_or(1.0) as f64,
@@ -946,4 +1076,51 @@ fn monitor_geometries() -> Result<Vec<FrozenFrame>, String> {
             y: m.y().unwrap_or(0),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(monitor_id: u32, x: i32, scale_factor: f64) -> FrozenFrame {
+        FrozenFrame {
+            monitor_id,
+            rgba: Arc::new((0..32).collect()),
+            width: 4,
+            height: 2,
+            scale_factor,
+            x,
+            y: 0,
+        }
+    }
+
+    #[test]
+    fn opaque_frame_preserves_rgb_and_overwrites_every_alpha() {
+        let mut img = image::RgbaImage::from_raw(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 127]).unwrap();
+        force_opaque(&mut img);
+        assert_eq!(img.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn monitor_hit_test_uses_physical_coordinates_and_exclusive_edges() {
+        let screens = [frame(0, 0, 1.0), frame(1, -4, 1.5)];
+        assert_eq!(monitor_for_point(&screens, -4, 0), 1);
+        assert_eq!(monitor_for_point(&screens, -1, 1), 1);
+        assert_eq!(monitor_for_point(&screens, 0, 1), 0);
+        assert_eq!(monitor_for_point(&screens, -1, 2), 0);
+    }
+
+    #[test]
+    fn frame_snapshots_share_pixels_and_preserve_crop_and_png() {
+        let original = frame(1, -4, 1.5);
+        let snapshot = original.clone();
+        assert!(Arc::ptr_eq(&original.rgba, &snapshot.rgba));
+        let rect = physical_crop_rect(&snapshot, 1.0, 0.0, 1.0, 1.0);
+        let crop = crop_rgba(&snapshot, rect).unwrap();
+        assert_eq!(crop.dimensions(), (2, 2));
+        assert_eq!(crop.as_raw(), &[&original.rgba[8..16], &original.rgba[24..32]].concat());
+        let png = encode_rgba_png(&snapshot.rgba, snapshot.width, snapshot.height).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.as_raw(), original.rgba.as_ref());
+    }
 }

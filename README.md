@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版：**2.0.4**，Windows x64。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.4/NexClip_Tauri_2.0.4_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.4.md)
+当前正式版 **2.0.5**，适用于 Windows x64。
+[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.5/NexClip_Tauri_2.0.5_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.5.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -21,23 +21,29 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 - **多设备同步**：REST + 原生 WebSocket 推送（协议见 `docs/ws-protocol.md`），
   支持配对码配对、文本与二进制文件互传、持久化消息记录。超过 10 MB 的图片保留本地提示，不自动同步。
 - **截图与贴图**：区域截图、标注编辑、滚动截图与桌面贴图。
+- **全局批注**　按 `Ctrl+Alt+D` 在光标所在屏幕上批注，快捷键可在「设置 → 截图 → 全局快捷键」修改。拖动工具栏左侧手柄可移动工具栏。选用椭圆时按住 `Shift` 可画正圆。激光笔随指针移动，按住左键拖动会留下自动淡出的轨迹。按 `Esc` 或再次按快捷键清空并退出。
 - **智能直达 (SmartAction)**：链接 / 网盘 / 色值 / 本地路径 / 提取码识别与一键直达。
 - **拼音与全文检索**：拼音首字母与全拼模糊搜索历史记录。
 - **应用内更新**：双通道更新检查（GitHub Releases / 直连服务器），下载进度事件、SHA-256 校验、一键安装。
 
-### 远控软件占用剪贴板（开发版）
+### 远控软件占用剪贴板
 
 在 NexClip 的 **设置 → 剪贴板 → 远控软件 · 禁用本机剪贴板** 中，**UU 远程、向日葵、ToDesk** 各有一个开关。默认开启，沿用之前的受限启动方式。关闭后，该软件下次从 NexClip 启动时保留普通剪贴板权限。开关会自动保存，切换时不会启动或退出软件。
 
-点击软件名称旁的 **受限启动** 或 **普通启动**，也可以右键 NexClip 托盘图标启动对应软件。已经在运行的主控端保持原有权限，请在结束远控后从它的托盘菜单退出，再从 NexClip 启动。
+手动启动时，在设置里点击软件名称旁的 **受限启动** 或 **普通启动**。NexClip 托盘菜单不再提供 UU 启动入口。
+
+**设置 → 剪贴板 → 远控软件 → UU 远程跟随 NexClip 启动** 默认关闭。开启后，下次启动 NexClip 时会按已保存的剪贴板权限在后台启动 UU 远程。手动打开 NexClip 和开机自启都生效。切换开关、呼出剪贴板、打开设置均不会启动 UU。
+
+跟随启动使用 UU 自带的 `--auto-run` 参数，保留 UU 托盘入口。已运行的主控端会保留原有权限。若要由 NexClip 负责受限启动，建议在 UU 设置中关闭它自己的开机自启，避免 UU 抢先启动。NexClip 不修改 UU 的开机启动项。
 
 开关控制下次从 NexClip 启动时的行为。**当前权限看软件名称下方的状态**。启动后、设置窗口重新获得焦点或点击开关左侧的 **刷新** 图标时，NexClip 会只读检查当前主控端的 Windows 窗口站权限。刷新不会启动客户端，也不会更改现有进程的权限。
 
 - **已确认：主控端无本机剪贴板访问权限**：当前检查到的主控端窗口站句柄均不含剪贴板权限。
+- **仅限制剪贴板读写**：UU 交接启动后，主控端仍在 NexClip 创建的 Windows Job Object 中，但没有继承受限窗口站。此时仍可能打开、占用剪贴板。
 - **隔离未生效**：开关已打开，当前主控端仍有访问权限。客户端转交启动且没有继承受限句柄时可能发生这种情况。
 - **暂时读不到**：进程还在初始化、系统不允许查询或权限结果不一致。请稍后刷新。
 
-NexClip 在 Windows 的 `Program Files` 和 `Program Files (x86)` 下查找以下主控端。便携版和自定义安装目录可能显示为未找到。
+NexClip 优先从本机注册的 `GameViewerService` 安装路径定位 UU，再到 Windows 的 `Program Files` 和 `Program Files (x86)` 下查找以下主控端。未注册服务的便携版可能显示为未找到。
 
 | 软件 | 主控端相对路径 |
 | --- | --- |
@@ -45,7 +51,9 @@ NexClip 在 Windows 的 `Program Files` 和 `Program Files (x86)` 下查找以�
 | [向日葵](https://service.oray.com/question/55153.html) | `Oray\SunLogin\SunloginClient\SunloginClient.exe` 或 `SunLogin\SunloginClient\SunloginClient.exe` |
 | [ToDesk](https://todesk.com/helpcenter/solo-213.html) | `ToDesk\ToDesk.exe` |
 
-受限启动前，NexClip 会先验证 Windows 是否拒绝测试进程打开剪贴板。UU 优先通过同一安装目录的官方启动器启动，检查时只认上表中的主控端。限制作用于直接启动的进程及继承受限窗口站的后续进程。普通快捷方式、开机自启、后台服务或重新取得权限的进程不受保证。NexClip 的「过滤远程控制应用」只影响历史记录采集。
+受限启动前，NexClip 会先验证 Windows 是否拒绝测试进程打开剪贴板。UU 优先使用同一安装目录的官方启动器，并在创建进程时同时限制窗口站访问和进程树的剪贴板读写。NexClip 只检查最终主控端。重启 NexClip 后，无法再确认此前创建的 Job Object 成员关系，界面仅报告窗口站权限。
+
+普通快捷方式、开机自启、被控端和由其他服务独立启动的进程不在限制范围内。NexClip 不会结束远控或强行释放已有的锁。「过滤远程控制应用」只影响历史记录采集。
 
 ---
 
@@ -76,6 +84,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib platform::monitor
 
 # 截图界面回归（先启动 Vite；NEXCLIP_PLAYWRIGHT 可指定 Playwright 模块路径）
 node scripts/verify-screenshot.mjs
+node scripts/verify-ui.mjs --annotation
 
 # 原生后台截图回归（先运行 npm run build；会短暂显示截图覆盖窗，不打开用户数据库）
 cargo run --manifest-path src-tauri/Cargo.toml --example verify_background_screenshot --features tauri/custom-protocol
@@ -127,7 +136,7 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.4
+node scripts/publish-direct.mjs --publish 2.0.5
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换

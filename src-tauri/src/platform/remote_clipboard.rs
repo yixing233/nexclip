@@ -1,14 +1,14 @@
 //! Launch known remote control clients using the saved clipboard policy.
 use crate::{settings::RemoteClipboardIsolation, AppState};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 extern "C" {
     fn nexclip_remote_probe() -> i32;
     fn nexclip_remote_self_test() -> i32;
     fn nexclip_remote_status(
         id: u32,
-        start: i32,
+        request: u32,
         restricted: i32,
         message: *mut u16,
         capacity: usize,
@@ -21,6 +21,14 @@ pub fn probe() -> i32 {
 
 pub fn self_test() -> i32 {
     unsafe { nexclip_remote_self_test() }
+}
+
+// Match RemoteRequest in remote_clipboard.cpp. Only setup can request UuAutoRun.
+#[repr(u32)]
+enum Request {
+    Status = 0,
+    Manual = 1,
+    UuAutoRun = 2,
 }
 
 // Match Client in remote_clipboard.hpp. IPC accepts only these identifiers.
@@ -61,19 +69,17 @@ pub enum RemoteStatus {
     Starting,
     Restricted,
     Unrestricted,
+    Limited,
 }
 
-fn query(
-    client: RemoteClient,
-    launch: Option<RemoteClipboardIsolation>,
-) -> Result<RemoteStatus, String> {
+fn query(client: RemoteClient, request: Request, restricted: bool) -> Result<RemoteStatus, String> {
     let mut message = [0u16; 256];
     // The C++ entry point catches exceptions and writes at most capacity UTF-16 units.
     let status = unsafe {
         nexclip_remote_status(
             client as u32,
-            launch.is_some().into(),
-            launch.is_some_and(|prefs| client.isolated(prefs)).into(),
+            request as u32,
+            restricted.into(),
             message.as_mut_ptr(),
             message.len(),
         )
@@ -85,6 +91,7 @@ fn query(
         3 => Ok(RemoteStatus::Starting),
         4 => Ok(RemoteStatus::Restricted),
         6 => Ok(RemoteStatus::Unrestricted),
+        7 => Ok(RemoteStatus::Limited),
         _ => {
             let len = message
                 .iter()
@@ -100,22 +107,7 @@ fn query(
 
 #[tauri::command]
 pub async fn remote_clipboard_status(client: RemoteClient) -> Result<RemoteStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || query(client, None))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-fn preferences(app: &AppHandle) -> RemoteClipboardIsolation {
-    let state = app.state::<Arc<Mutex<AppState>>>();
-    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-    guard.settings.remote_clipboard_isolation
-}
-
-async fn launch(
-    client: RemoteClient,
-    prefs: RemoteClipboardIsolation,
-) -> Result<RemoteStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || query(client, Some(prefs)))
+    tauri::async_runtime::spawn_blocking(move || query(client, Request::Status, false))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -125,6 +117,30 @@ pub async fn launch_remote_client(
     app: AppHandle,
     client: RemoteClient,
 ) -> Result<RemoteStatus, String> {
-    launch(client, preferences(&app)).await
+    let state = app.state::<Arc<Mutex<AppState>>>();
+    let prefs = state.lock().unwrap_or_else(|p| p.into_inner()).settings.remote_clipboard_isolation;
+    tauri::async_runtime::spawn_blocking(move || query(client, Request::Manual, client.isolated(prefs)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn start_uu_if_enabled(app: &AppHandle) {
+    let restricted = {
+        let state = app.state::<Arc<Mutex<AppState>>>();
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.settings.uu_follow_startup {
+            return;
+        }
+        guard.settings.remote_clipboard_isolation.uu
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = RemoteClient::Uu;
+        match query(client, Request::UuAutoRun, restricted) {
+            Ok(status) => log::info!("UU 远程跟随启动检查结果: {status:?}"),
+            Err(error) => log::warn!("UU 远程跟随启动失败: {error}"),
+        }
+        let _ = app.emit("remote-clipboard-changed", client);
+    });
 }
 

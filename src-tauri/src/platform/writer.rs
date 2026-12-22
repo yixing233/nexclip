@@ -32,6 +32,8 @@ pub enum WritePayload {
     Files(Vec<String>),
     /// PNG 字节(同时写 PNG 与 CF_DIB 两种格式,最大化兼容)
     Image { png: Vec<u8> },
+    /// 截图和贴图额外提供文件格式。同步和历史回放仍沿用 Image。
+    Screenshot { png: Vec<u8> },
 }
 
 /// 只有确认尚未打开剪贴板时，手动粘贴才可以选择直接输入。
@@ -480,6 +482,35 @@ unsafe fn read_clipboard_text_locked() -> Option<String> {
     Some(text)
 }
 
+pub(super) unsafe fn screenshot_format() -> u32 {
+    register_format("NexClip.Screenshot.File")
+}
+
+fn clipboard_png(png: &[u8], dir: &std::path::Path) -> std::io::Result<String> {
+    use std::fs::{self, OpenOptions};
+    fs::create_dir_all(dir)?;
+    // 资源管理器异步读取文件。只清理本缓存中超过一天的旧副本。
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("NexClip-")) else { continue };
+        if path.extension().and_then(|s| s.to_str()) == Some("png")
+            && uuid::Uuid::parse_str(id).is_ok()
+            && entry.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 86400)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let path = dir.join(format!("NexClip-{}.png", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+    if let Err(error) = file.write_all(png) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
     match payload {
         WritePayload::Text { text, html } => {
@@ -511,12 +542,23 @@ fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
             }
             Ok(vec![(15, hdrop_bytes(&alive))])
         }
-        WritePayload::Image { png } => {
+        WritePayload::Image { png } | WritePayload::Screenshot { png } => {
             let dib = png_to_dib(png)?;
-            Ok(vec![
+            let mut formats = vec![
                 (unsafe { register_format("PNG") }, png.clone()),
                 (8, dib),
-            ])
+            ];
+            if matches!(payload, WritePayload::Screenshot { .. }) {
+                let dir = std::env::temp_dir().join("NexClip").join("clipboard-images");
+                match clipboard_png(png, &dir) {
+                    Ok(path) => {
+                        formats.push((unsafe { screenshot_format() }, vec![1]));
+                        formats.push((15, hdrop_bytes(&[path])));
+                    }
+                    Err(error) => log::warn!("无法生成临时 PNG，仅复制图片: {error}"),
+                }
+            }
+            Ok(formats)
         }
     }
 }
@@ -633,6 +675,22 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_provides_identical_png_file_and_bitmap() {
+        let png = crate::screenshot::encode_png(&image::RgbaImage::new(3, 2)).unwrap();
+        let formats = prepare(&WritePayload::Screenshot { png: png.clone() }).unwrap();
+        assert_eq!(formats[0].1, png);
+        assert_eq!(formats[1].0, 8);
+        assert_eq!(formats[2].0, unsafe { screenshot_format() });
+        assert_eq!(formats[3].0, 15);
+        let path: Vec<u16> = formats[3].1[20..].chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|v| *v != 0).collect();
+        let path = String::from_utf16(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(prepare(&WritePayload::Image { png }).unwrap().len(), 2);
+    }
 
     #[test]
     fn history_echo_registry_keeps_multiple_sequences_and_allows_external_copy() {

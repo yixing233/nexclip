@@ -12,7 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
-    GetWindowRect, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT,
+    GetWindowRect, IsIconic, IsWindowVisible, ChildWindowFromPointEx, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT,
 };
 
 /// 检测到的窗口矩形(虚拟桌面物理坐标)。
@@ -45,36 +45,55 @@ pub fn clear_process_cache() {
     *PROC_NAME_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-/// 屏幕点所在窗口(实时 O(1) 查询,替代预枚举,悬停用)。
-pub fn window_at_point(x: i32, y: i32) -> Option<WindowRect> {
-    unsafe {
-        let hwnd = WindowFromPoint(POINT { x, y });
-        if hwnd.is_invalid() {
-            return None;
-        }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let target = if root.is_invalid() { hwnd } else { root };
-        // 桌面壳过滤(Progman/WorkerW)
-        let mut cls = [0u16; 64];
-        let cn = GetClassNameW(target, &mut cls);
-        let class = String::from_utf16_lossy(&cls[..cn.min(64) as usize]);
-        if matches!(class.as_str(), "Progman" | "WorkerW") {
-            return None;
-        }
-        if let Some((_, rect, title)) = collect(target) {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(target, Some(&mut pid));
-            return Some(WindowRect {
-                x: rect.left,
-                y: rect.top,
-                width: rect.right - rect.left,
-                height: rect.bottom - rect.top,
-                title,
-                app: cached_process_name(pid),
-            });
-        }
-        None
+struct HitTest {
+    point: POINT,
+    overlay: isize,
+    hit: Option<(HWND, RECT)>,
+}
+
+pub(super) fn contains(r: &RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+unsafe extern "system" fn hit_test(hwnd: HWND, data: LPARAM) -> BOOL {
+    let test = &mut *(data.0 as *mut HitTest);
+    let mut bounds = RECT::default();
+    if hwnd.0 as isize != test.overlay && IsWindowVisible(hwnd).as_bool()
+        && GetWindowRect(hwnd, &mut bounds).is_ok() && contains(&bounds, test.point)
+    {
+        test.hit = visible_bounds(hwnd).filter(|r| contains(r, test.point)).map(|r| (hwnd, r));
     }
+    BOOL::from(test.hit.is_none())
+}
+
+/// 取覆盖窗下的窗口和各级子窗口。保留整个路径，让滚轮切换不需要再查询系统。
+pub(super) fn native_path(point: POINT, overlay: isize) -> Option<(isize, Vec<RECT>)> {
+    unsafe {
+        let mut test = HitTest { point, overlay, hit: None };
+        let _ = EnumWindows(Some(hit_test), LPARAM(&mut test as *mut _ as isize));
+        let (root, rect) = test.hit?;
+        let mut path = vec![rect];
+        let mut hwnd = root;
+        for _ in 0..16 {
+            let mut client = point;
+            if !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client).as_bool() { break; }
+            let child = ChildWindowFromPointEx(hwnd, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            let mut bounds = RECT::default();
+            if child.is_invalid() || child == hwnd || GetWindowRect(child, &mut bounds).is_err() { break; }
+            hwnd = child;
+            let Some(clipped) = clip_candidate(*path.last()?, bounds, point) else { break };
+            if clipped != *path.last()? { path.push(clipped); }
+        }
+        Some((root.0 as isize, path))
+    }
+}
+
+pub(super) fn clip_candidate(parent: RECT, child: RECT, p: POINT) -> Option<RECT> {
+    let rect = RECT {
+        left: parent.left.max(child.left), top: parent.top.max(child.top),
+        right: parent.right.min(child.right), bottom: parent.bottom.min(child.bottom),
+    };
+    (contains(&rect, p) && rect.right - rect.left >= 4 && rect.bottom - rect.top >= 4).then_some(rect)
 }
 
 pub fn visible_windows() -> Vec<WindowRect> {
@@ -103,8 +122,7 @@ pub fn visible_windows() -> Vec<WindowRect> {
     out
 }
 
-/// EnumWindows 回调:收集 (hwnd, rect, title) 三元组,过滤后置阶段处理。
-unsafe fn collect(hwnd: HWND) -> Option<(HWND, RECT, String)> {
+unsafe fn visible_bounds(hwnd: HWND) -> Option<RECT> {
     if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return None;
     }
@@ -144,6 +162,11 @@ unsafe fn collect(hwnd: HWND) -> Option<(HWND, RECT, String)> {
     if w < 40 || h < 40 {
         return None;
     }
+    Some(rect)
+}
+
+unsafe fn collect(hwnd: HWND) -> Option<(HWND, RECT, String)> {
+    let rect = visible_bounds(hwnd)?;
     // 标题
     let mut buf = [0u16; 256];
     let n = GetWindowTextW(hwnd, &mut buf);
@@ -160,6 +183,14 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 /// 进程友好名(QueryFullProcessImageNameW 文件名部分)。
+pub fn foreground_name() -> String {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut pid));
+        process_name_by_pid(pid)
+    }
+}
+
 fn process_name_by_pid(pid: u32) -> String {
     unsafe {
         if pid == 0 {

@@ -26,6 +26,13 @@ body,
 /* 页面底色由 main.tsx 按主题直接赋值
    (antd cssVar 变量不作用于 html 元素,这里不能引用) */
 
+/* 与 Windows 应用图标的圆角比例一致，只裁切软件图标。 */
+.app-icon {
+  border-radius: 25%;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
 /* ===== 滚动条(自绘,舍弃浏览器默认样式) =====
    设计:只有滑块 / 无轨道色 / 无上下箭头 / 不占视觉空间。
    实现:thumb 平时完全透明、容器 hover 才浮现的等效悬浮方案,
@@ -1096,6 +1103,320 @@ html[color-scheme="light"] .settings-sider .ant-menu-item-selected svg {
   border-radius: 6px;
 }
 
+.annotation-palette, .palette-edit, .palette-grid {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.annotation-palette > button:not(.annotation-dropdown), .annotation-style-card button {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  height: 24px;
+  min-width: 23px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  cursor: pointer;
+  color: #eef2fb;
+  background: transparent;
+  padding: 3px;
+}
+.annotation-palette button[aria-pressed="true"], .annotation-style-card button[aria-pressed="true"] {
+  border-color: #ffffffbf;
+  background: #ffffff1c;
+}
+.annotation-style-card {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: #bec7d6;
+  max-width: min(305px, 92vw);
+  max-height: min(245px, 100vh - 28px);
+  overflow: auto;
+}
+.palette-grid { display: grid; grid-template-columns: repeat(10, 24px); }
+.palette-edit { gap: 3px; flex-wrap: wrap; max-width: 296px; }
+.palette-edit input { width: 88px; color: white; background: #1c1e22; border: 1px solid #ffffff38; padding: 3px; border-radius: 4px; }
+.palette-edit button:hover, .palette-grid button:hover { background: #ffffff20; }
+.palette-edit button:disabled { opacity: .5; }
+
+.pin-region-controls {
+  position: absolute;
+  bottom: 5px;
+  right: 5px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  max-width: calc(100% - 10px);
+  border-radius: 8px;
+  background: #20242bef;
+  color: #eee;
+  cursor: default;
+  font-size: 12px;
+}
+.pin-region-controls span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-inline: 4px; }
+.pin-region-controls button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 5px;
+  background: #ffffff18;
+  color: white;
+  cursor: pointer;
+}
+.pin-region-controls button:last-child { background: #2563eb; }
+.pin-region-controls button:disabled { opacity: .45; }
+
+.selection-size-badge {
+  position: absolute;
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  color: #fff;
+  background: #2563eb;
+  cursor: pointer;
+  white-space: nowrap;
+  font: 500 12px/1 "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.selection-size-badge:hover,
+.selection-size-badge[aria-expanded="true"] {
+  background: #1d4ed8;
+}
+
+.selection-size-card {
+  position: absolute;
+  z-index: 40;
+  display: grid;
+  gap: 12px;
+  width: min(238px, 100vw - 48px);
+  padding: 12px;
+  border: 1px solid #ffffff20;
+  border-radius: 10px;
+  background: #292c31;
+  box-shadow: 0 4px 18px #0004;
+  cursor: default;
+  font-size: 12px;
+  color: #c6cdd7;
+}
+
+.selection-size-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.selection-size-row:first-child {
+  align-items: flex-end;
+}
+
+.selection-size-row > span {
+  line-height: 26px;
+}
+
+.selection-size-row label {
+  flex: 1;
+  min-width: 0;
+}
+
+.selection-size-row input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 26px;
+  margin-top: 4px;
+  padding: 0 6px;
+  border: 1px solid #ffffff26;
+  border-radius: 6px;
+  background: #191c20;
+  color: white;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.selection-size-row input:focus {
+  outline: 1px solid #659cf4;
+}
+
+.selection-size-row button[type="submit"] {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 13px;
+  border: none;
+  border-radius: 6px;
+  background: #2563eb;
+  color: white;
+  cursor: pointer;
+}
+
+.selection-size-row button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.selection-size-card [role="alert"] {
+  color: #fca5a5;
+}
+
+.annotation-width-dot,
+.annotation-dropdown {
+  flex: none;
+  box-sizing: border-box;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.075);
+  color: #eef2f7;
+  cursor: pointer;
+}
+
+.annotation-width-dot {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  padding: 0;
+}
+
+.annotation-width-dot > span {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.annotation-dropdown {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 58px;
+  padding: 0 6px 0 8px;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.annotation-dropdown[data-font="true"] {
+  width: 104px;
+}
+
+.annotation-dropdown span,
+.annotation-option-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.annotation-dropdown svg {
+  flex-shrink: 0;
+  color: #b3bcc9;
+  transition: transform 120ms ease;
+}
+
+.annotation-dropdown[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.annotation-width-dot:hover,
+.annotation-dropdown:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.annotation-dropdown[aria-expanded="true"] {
+  background: #374965;
+  box-shadow: inset 0 0 0 1px #659cf4;
+}
+
+.annotation-options {
+  min-width: 122px;
+  max-height: min(240px, 100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: #eef2f7;
+  font-size: 12px;
+}
+
+.annotation-options[data-font="true"] {
+  width: min(205px, 100vw - 32px);
+}
+
+.annotation-options [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.annotation-option-name {
+  flex: 1;
+}
+
+.annotation-options [aria-selected="true"] {
+  background: #354761;
+  color: #d7eaff;
+}
+
+.annotation-options [data-active="true"]:not([aria-selected="true"]) {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.annotation-option-sample {
+  display: grid;
+  place-items: center;
+  width: 26px;
+}
+
+.annotation-swatch {
+  width: 20px;
+  height: 12px;
+  border-radius: 2px;
+  background: repeating-conic-gradient(#ccd7e6 0 25%, #66768c 0 50%) 0 0 / 8px 8px;
+}
+
+.annotation-swatch-gaussian {
+  background: radial-gradient(ellipse, #e4eeff, transparent 72%);
+}
+
+.annotation-width-dot[aria-expanded="true"] {
+  background: #3978e8;
+}
+
+.annotation-width-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #e5e7eb;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.annotation-width-card input {
+  margin: 0;
+  width: min(126px, 38vw);
+  min-width: 0;
+  accent-color: #7db5ff;
+  cursor: pointer;
+}
+
+.annotation-width-card output {
+  width: 34px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.annotation-dropdown:focus-visible,
 .annotation-toolbar-button:focus-visible {
   outline: 2px solid rgba(125, 189, 255, 0.95);
   outline-offset: 1px;

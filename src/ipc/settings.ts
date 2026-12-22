@@ -16,7 +16,9 @@ export interface SettingsDto {
   hotkeyScreenshotWindow: string;
   /** 剪贴板图片贴图 */
   hotkeyPin: string;
+  hotkeyAnnotation: string;
   screenshotEnabled: boolean;
+  captureOptions: { cursor: boolean; excludedApps: string[]; pinCorner: string; zoom: number; grid: boolean };
   screenshotSaveDir: string;
   ocrEngine: string;
   themeMode: "light" | "dark" | "system";
@@ -24,6 +26,7 @@ export interface SettingsDto {
   monitorEnabled: boolean;
   appFilterEnabled: boolean;
   remoteClipboardIsolation: Record<RemoteClient, boolean>;
+  uuFollowStartup: boolean;
   customFilteredProcesses: string[];
   autoPaste: boolean;
   notifyEnabled: boolean;
@@ -72,7 +75,7 @@ export const remoteClients = [
   { id: "todesk", name: "ToDesk" },
 ] as const;
 export type RemoteClient = (typeof remoteClients)[number]["id"];
-export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted";
+export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted" | "limited";
 
 export function remoteClipboardStatus(client: RemoteClient) {
   return invoke<RemoteClipboardStatus>("remote_clipboard_status", { client });

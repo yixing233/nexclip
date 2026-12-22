@@ -103,7 +103,9 @@ export function FloatingToolButton({
       title={label}
       placement={tooltipPlacement}
       mouseEnterDelay={0.15}
-      styles={{ root: { boxShadow: "0 2px 8px rgba(0,0,0,0.2)" } }}
+      mouseLeaveDelay={0}
+      autoAdjustOverflow
+      styles={{ root: { pointerEvents: "none" }, body: { pointerEvents: "none" } }}
     >
       {button}
     </Tooltip>

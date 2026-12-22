@@ -83,7 +83,16 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
         }
         if (cmd === "screenshot_pending_start") return null;
         if (cmd === "screenshot_overlay_ready") return null;
-        if (cmd === "window_at_point") return null;
+        if (cmd === "plugin:window|cursor_position") return state.cursor ?? { x: -1000, y: -1000 };
+        if (cmd === "window_at_point") {
+          if (state.resolveProbe && args.detailed) {
+            return new Promise(resolve => { state.resolveProbe = resolve; });
+          }
+          return state.probes?.slice(0, args.detailed ? undefined : 1) ?? null;
+        }
+        if (cmd === "screenshot_refresh") return "/fixture-frame-refresh.png";
+        if (cmd === "pin_selection") state.emit("pin:selection", args.clear ? [] : ["transform", "other"]);
+        if (cmd === "pin_image_path" && label === "pin-transform") return "test.png";
         if (cmd === "plugin:window|scale_factor") return 1;
         if (cmd === "plugin:window|set_size") return null;
         if (cmd === "pin_tools_state") return { ...state.pinTools };
@@ -151,10 +160,28 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
   return page;
 }
 
-async function openOverlay(width, height, revision) {
-  const page = await openMockPage("overlay-0", { viewport: { width, height } });
+async function openOverlay(width, height, revision, scaleFactor = 1) {
+  const page = await openMockPage("overlay-0", { viewport: { width, height }, deviceScaleFactor: scaleFactor });
   await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "screenshot_pending_start"));
-  await page.evaluate((payload) => fixture.emit("screenshot:start", payload), overlayPayload(revision, width, height));
+  const payload = overlayPayload(revision, width * scaleFactor, height * scaleFactor);
+  payload.scaleFactor = scaleFactor;
+  if (scaleFactor !== 1) {
+    const image = await page.evaluate(({ frameWidth, frameHeight }) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = frameWidth;
+      canvas.height = frameHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ff0000";
+      ctx.fillRect(0, 0, frameWidth / 2, frameHeight);
+      ctx.fillStyle = "#0000ff";
+      ctx.fillRect(frameWidth / 2, 0, frameWidth / 2, frameHeight);
+      return canvas.toDataURL().split(",")[1];
+    }, payload);
+    await page.route(payload.frameUrl, (route) => route.fulfill({
+      contentType: "image/png", body: Buffer.from(image, "base64"),
+    }));
+  }
+  await page.evaluate((data) => fixture.emit("screenshot:start", data), payload);
   await page.locator('img[src*="fixture-frame-"]').waitFor();
   await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "screenshot_overlay_ready"));
   return page;
@@ -277,13 +304,549 @@ async function presentPinToolsState(page, state, viewport, label, requirePaintOr
   await waitForPinToolsReady(page);
 }
 
+async function chooseSetting(page, label, name) {
+  const trigger = page.getByRole("combobox", { name: label, exact: true });
+  await trigger.click();
+  const list = page.getByRole("listbox", { name: label, exact: true });
+  await list.getByRole("option", { name, exact: true }).click();
+  assert.equal(await trigger.textContent(), name);
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+}
+
+async function dragMouse(page, x, y, endX, endY) {
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(endX, endY, { steps: 6 });
+  await page.mouse.up();
+  await settleLayout(page);
+}
+
+async function openSizeCard(page, outside = true) {
+  const badge = page.getByRole("button", { name: "设置截图尺寸" });
+  await badge.click({ timeout: 2500 });
+  await settleLayout(page);
+  const card = await bounds(page, ".selection-size-card");
+  const viewport = page.viewportSize();
+  assertInside(card, viewport.width, viewport.height, "size card");
+  const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
+  if (outside) {
+    assertNoOverlap(card, selection, "card clears selection");
+    assertNoOverlap(await bounds(page, ".selection-size-badge"), selection, "badge clears selection");
+  }
+  for (const part of ["annotation-toolbar", "action-bar"]) {
+    assertNoOverlap(card, await bounds(page, `[data-screenshot-part="${part}"]`), part);
+  }
+  const width = page.getByRole("textbox", { name: "宽度" });
+  assert.ok(await width.evaluate((el) => document.activeElement === el && el.selectionEnd === el.value.length));
+  return { width, height: page.getByRole("textbox", { name: "高度" }) };
+}
+
 try {
+  {
+    const page = await openOverlay(1024, 720, 102, 1.5);
+    const smart = '[data-screenshot-part="smart-selection"]';
+    await page.evaluate(() => { fixture.probes = [[-200, 0, 1650, 1120], [150, 180, 960, 600], [300, 240, 480, 300]]; });
+    await page.mouse.move(254, 180);
+    await page.waitForFunction(s => document.querySelector(s)?.offsetWidth === 120, smart);
+    const button = await bounds(page, smart);
+    assert.deepEqual([button.left, button.top, button.width, button.height], [200, 160, 120, 40]);
+    const callCount = () => page.evaluate(() => fixture.calls.filter(c => c.cmd === "window_at_point").length);
+    const initialCalls = await callCount();
+    for (const [delta, width] of [[-100,540],[-100,1024],[100,540],[100,120]]) {
+      await page.mouse.wheel(0, delta);
+      await page.waitForFunction(({ s, width }) => document.querySelector(s)?.offsetWidth === width, { s: smart, width });
+    }
+    assert.equal(await callCount(), initialCalls, "scroll only uses cached rectangles");
+    await page.mouse.down();
+    assert.deepEqual(await bounds(page, smart), button, "preview stays visible until mouse release");
+    await page.mouse.up();
+    await page.locator(".konvajs-content").waitFor();
+    assert.deepEqual(await bounds(page, ".konvajs-content"), button);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => { fixture.resolveProbe = true; });
+    await page.mouse.move(254, 180);
+    await page.waitForFunction(() => typeof fixture.resolveProbe === "function");
+    await selectRect(page, [240, 175], [540, 435]);
+    await page.evaluate(() => fixture.resolveProbe(fixture.probes));
+    await settleLayout(page);
+    const manual = await bounds(page, ".konvajs-content");
+    assert.deepEqual([manual.left,manual.top,manual.width,manual.height], [240,175,300,260]);
+    assert.equal(await page.locator(smart).count(), 0);
+    passed.push("智能选区自动命中按钮，150% 缩放跨屏裁切、滚轮逐层切换、单击锁定与手动拖动优先");
+    await page.close();
+  }
+  {
+    const page = await openOverlay(1024, 720, 101);
+    await page.evaluate(() => {
+      fixture.probes = [[-20, 10, 880, 570], [100, 120, 620, 420], [210, 190, 280, 220]];
+    });
+    await page.mouse.move(254, 200);
+    await page.waitForFunction(() => document.querySelector('[data-screenshot-part="smart-selection"]')?.offsetWidth === 70);
+    await page.mouse.wheel(0, -100);
+    await page.waitForFunction(() => document.querySelector('[data-screenshot-part="smart-selection"]')?.offsetWidth === 520);
+    await settleLayout(page);
+    await page.mouse.click(254, 200);
+    await page.locator(".konvajs-content").waitFor({ timeout: 4000 });
+    const initial = await bounds(page, ".konvajs-content");
+    assert.deepEqual([initial.left, initial.top, initial.width, initial.height], [100, 120, 520, 300]);
+    await page.getByRole("button", { name: "画笔", exact: true }).click();
+    await dragMouse(page, 220, 200, 310, 230);
+    await page.getByRole("button", { name: "刷新截图" }).click();
+    await page.locator('img[src*="frame-refresh"]').waitFor({ timeout: 4000 });
+    assert.deepEqual(await bounds(page, ".konvajs-content"), initial);
+    await page.getByRole("button", { name: "画板", exact: true }).click();
+    await page.getByRole("button", { name: "透明", exact: true }).click();
+    await page.keyboard.press("Control+s");
+    const saved = await page.evaluate(() => fixture.calls.find(c => c.cmd === "screenshot_save")?.args);
+    assert.equal(saved.background, "transparent");
+    assert.ok(saved.annotationPng?.startsWith("data:image/png"));
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "复用上次选区" }).click();
+    await page.locator(".konvajs-content").waitFor();
+    assert.deepEqual(await bounds(page, ".konvajs-content"), initial);
+    await page.keyboard.press("Escape");
+    await page.keyboard.down("Control");
+    await dragMouse(page, 90, 130, 510, 400);
+    await page.keyboard.up("Control");
+    const copied = await page.evaluate(() => fixture.calls.find(c => c.cmd === "screenshot_copy")?.args);
+    assert.equal(copied.background, "desktop");
+    assert.deepEqual(copied.rect, { x: 90, y: 130, width: 420, height: 270 });
+    passed.push("逐层选取、刷新保留标注、透明画板导出、重用选区及 Ctrl 直接复制");
+    await page.close();
+  }
+  {
+    const page = await openOverlay(960, 680, 1, 1.5);
+    await selectRect(page, [100, 90], [540, 360]);
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Control+ArrowDown");
+    await page.keyboard.press("Shift+ArrowDown");
+    await page.keyboard.press("Control+Shift+ArrowLeft");
+    const r = await bounds(page, ".konvajs-content");
+    assert.deepEqual([r.left,r.top,r.width,r.height].map(n=>Math.round(n*1.5)), [151,145,650,406]);
+    passed.push("方向键按物理像素微调，Ctrl 加速、Shift 调整尺寸");
+    await page.close();
+  }
+  {
+    const { QRCodeWriter, BarcodeFormat } = require("@zxing/library");
+    const matrix = new QRCodeWriter().encode("https://nexclip.test/sample", BarcodeFormat.QR_CODE, 240, 240, new Map());
+    const qr = Array.from({length:240}, (_,y)=>Array.from({length:240}, (_,x)=>matrix.get(x,y)));
+    const page = await openMockPage("overlay-0", { viewport: {width:900,height:650} });
+    const image = await page.evaluate(qr=>{
+      const canvas=document.createElement("canvas");
+      canvas.width=900; canvas.height=650;
+      const ctx=canvas.getContext("2d");
+      ctx.fillStyle="white";ctx.fillRect(0,0,900,650);ctx.fillStyle="black";
+      qr.forEach((row,y)=>row.forEach((pixel,x)=>{if(pixel)ctx.fillRect(x+90,y+90,1,1)}));
+      // EAN-13 4006381333931
+      const bars="101"+"0001101"+"0100111"+"0101111"+"0111101"+"0001001"+"0110011"+"01010"
+        +"1000010"+"1000010"+"1000010"+"1110100"+"1000010"+"1100110"+"101";
+      [...bars].forEach((bit,i)=>{if(bit==="1")ctx.fillRect(450+i*3,140,3,120)});
+      return canvas.toDataURL().split(",")[1];
+    },qr);
+    const payload=overlayPayload(100,900,650);
+    await page.route(payload.frameUrl,r=>r.fulfill({contentType:"image/png",body:Buffer.from(image,"base64")}));
+    await page.waitForFunction(()=>fixture.calls.some(c=>c.cmd==="screenshot_pending_start"));
+    await page.evaluate(p=>fixture.emit("screenshot:start",p),payload);
+    await page.waitForFunction(()=>fixture.calls.some(c=>c.cmd==="screenshot_overlay_ready"));
+    for (const [left,right,expected] of [[65,355,"https://nexclip.test/sample"],[400,795,"4006381333931"]]) {
+      await selectRect(page,[left,65],[right,360]);
+      await page.locator(".konvajs-content").waitFor();
+      await page.locator('[data-action="qrCode"]').click();
+      const status=page.locator('[data-screenshot-part="ocr-result"],[data-screenshot-part="ocr-error"]');
+      await status.waitFor({timeout:15000});
+      assert.equal(await status.textContent(),expected);
+      await page.keyboard.press("Escape");
+      assert.ok(await page.locator(".konvajs-content").isVisible());
+      await page.keyboard.press("Escape");
+    }
+    passed.push("本地 worker 识别二维码与 EAN-13，Esc 返回选区");
+    await page.close();
+  }
+  {
+    const page=await openMockPage("pin-transform",{viewport:{width:640,height:480}});
+    const action=(action)=>page.evaluate(action=>fixture.emit("pin:context-menu-action",{action}),action);
+    await page.waitForFunction(()=>document.querySelector("img") && fixture.calls.some(c=>c.args?.event==="pin:context-menu-action"));
+    await action("crop");
+    await page.locator("[data-pin-region]").waitFor();
+    await dragMouse(page,480,360,160,120);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>fixture.calls.some(c=>c.cmd==="pin_transform"));
+    assert.deepEqual(await page.evaluate(()=>fixture.calls.find(c=>c.cmd==="pin_transform").args.region),[.25,.25,.75,.75]);
+    await action("mini");
+    await dragMouse(page,100,100,400,300);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>document.querySelector("img").style.transform);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(()=>!document.querySelector("img").style.transform);
+    assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.cmd==="pin_close")),false);
+    passed.push("反向拖动裁剪贴图使用归一化区域，局部缩略图可还原");
+    await page.keyboard.down("Control");
+    await page.mouse.click(120, 120);
+    await page.getByText(/已选 2 张/).waitFor({ timeout: 3000 });
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.up("Control");
+    await dragMouse(page, 130, 120, 180, 180);
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_move_selection"));
+    await page.keyboard.press("Escape");
+    await page.getByText(/已选 2 张/).waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "pin_close")), false);
+    await page.evaluate(() => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["image bytes"], "sample.png", { type: "image/png" }));
+      document.querySelector("img").parentElement.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+    });
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_replace_image_data"), null, { timeout: 4000 });
+    assert.equal(await page.evaluate(() => fixture.calls.find(c => c.cmd === "pin_replace_image_data").args.pinId), "transform");
+    passed.push("多选贴图拖动、取消选择、拖入图片只替换目标贴图");
+    await page.close();
+  }
+  {
+    const page = await openOverlay(960, 680, 1, 1.5);
+    await selectRect(page, [100, 94], [540, 360]);
+    const { width, height } = await openSizeCard(page);
+    assert.equal(await width.inputValue(), "660");
+    await chooseSetting(page, "尺寸单位", "DIP");
+    assert.equal(await width.inputValue(), "440");
+    await chooseSetting(page, "尺寸单位", "px");
+    await width.fill("9999");
+    assert.ok(await page.getByRole("button", { name: "应用" }).isDisabled());
+    await width.fill("720");
+    await chooseSetting(page, "截图比例", "16:9");
+    assert.equal(await height.inputValue(), "405");
+    await height.press("Enter");
+    await settleLayout(page);
+    const check = async (left, top, width, height) => {
+      const box = await bounds(page, '[data-screenshot-part="selection-border"]');
+      assert.deepEqual([box.left, box.top, box.width, box.height], [left, top, width, height]);
+      assert.deepEqual(await bounds(page, ".konvajs-content"), box);
+    };
+    await check(100, 94, 480, 270);
+    await dragMouse(page, 580, 364, 740, 454);
+    await check(100, 94, 640, 360);
+    await dragMouse(page, 740, 274, 580, 274);
+    await check(100, 139, 480, 270);
+    await openSizeCard(page);
+    await width.fill("480");
+    await page.keyboard.press("Escape");
+    await check(100, 139, 480, 270);
+    assert.equal(await page.evaluate(() => fixture.calls.some((call) => call.cmd === "screenshot_copy")), false);
+    await openSizeCard(page);
+    await chooseSetting(page, "截图比例", "自由");
+    await height.fill("300");
+    await page.getByRole("button", { name: "应用" }).click();
+    await check(100, 139, 480, 200);
+    passed.push("尺寸卡片支持 px/DIP、键盘确认与取消，锁定比例拖角和拖边后可恢复自由尺寸");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(1000, 720, 1);
+    for (const [from, to, outside] of [
+      [[120, 240], [840, 700], true],
+      [[12, 12], [570, 708], true],
+      [[420, 16], [980, 690], true],
+      [[10, 15], [990, 705], false],
+    ]) {
+      await selectRect(page, from, to);
+      await openSizeCard(page, outside);
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+    }
+    passed.push("尺寸标签和卡片自动避开选区与工具栏，接近全屏时卡片仍可操作");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(920, 680, 1);
+    const tool = (name) => page.getByRole("button", { name, exact: true }).click();
+    const pen = async (color, size) => {
+      assert.equal(await page.getByRole("button", { name: "颜色 " + color }).getAttribute("aria-pressed"), "true");
+      assert.ok((await page.getByRole("button", { name: "粗细" }).getAttribute("title")).startsWith("粗细 " + size + " px"));
+    };
+    await selectRect(page, [100, 90], [680, 420]);
+    await tool("画笔");
+    await tool("颜色 #0099ff");
+    await page.getByRole("button", { name: "粗细" }).hover();
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => document.querySelector(".annotation-width-dot")?.title.includes("5 px"));
+    await tool("箭头");
+    await pen("#ff0000", 4);
+    await tool("颜色 #ffcc00");
+    await tool("画笔");
+    await pen("#0099ff", 5);
+    await page.keyboard.press("Escape");
+    await selectRect(page, [70, 80], [500, 380]);
+    await tool("箭头");
+    await pen("#ffcc00", 4);
+    await tool("画笔");
+    await pen("#0099ff", 5);
+    passed.push("各工具独立记忆颜色和粗细，重新框选后仍可恢复");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(920, 680, 1);
+    await selectRect(page, [220, 180], [480, 350]);
+    await page.locator(".konvajs-content").waitFor();
+    await page.getByRole("button", { name: "画笔", exact: true }).click();
+    const drag = dragMouse.bind(null, page);
+    const checkStage = async () => {
+      assert.deepEqual(await bounds(page, ".konvajs-content"),
+        await bounds(page, '[data-screenshot-part="selection-border"]'));
+    };
+    const exported = async () => {
+      await page.keyboard.press("Control+s");
+      await settleLayout(page);
+      return page.evaluate(async () => {
+        const img = new Image();
+        img.src = fixture.calls.filter((call) => call.cmd === "screenshot_save").at(-1).args.annotationPng;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const ink = (x, y) => ctx.getImageData(x, y, 1, 1).data[3] > 0;
+        return [img.width, img.height, ink(200, 160), ink(500, 340), ink(60, 50)];
+      });
+    };
+    await drag(270, 240, 330, 240);
+    await drag(480, 350, 740, 500);
+    await checkStage();
+    await drag(570, 420, 630, 420);
+    await page.keyboard.press("Control+z");
+    await drag(220, 180, 100, 80);
+    await checkStage();
+    await page.keyboard.press("Control+Shift+z");
+    await drag(130, 130, 190, 130);
+    assert.deepEqual(await exported(), [640, 420, true, true, true]);
+    await drag(740, 500, 480, 350);
+    await checkStage();
+    assert.deepEqual(await exported(), [380, 270, true, false, true]);
+    await drag(480, 350, 740, 500);
+    assert.deepEqual(await exported(), [640, 420, true, true, true]);
+    await page.getByRole("button", { name: "画笔", exact: true }).click();
+    await drag(400, 300, 455, 330);
+    const moved = await bounds(page, '[data-screenshot-part="selection-border"]');
+    assert.deepEqual([moved.left, moved.top], [155, 110]);
+    await checkStage();
+    assert.deepEqual(await exported(), [640, 420, true, true, true]);
+    await drag(355, 270, 395, 290);
+    assert.deepEqual(await bounds(page, '[data-screenshot-part="selection-border"]'), moved);
+    await drag(455, 330, 400, 300);
+    const returned = await bounds(page, '[data-screenshot-part="selection-border"]');
+    assert.deepEqual([returned.left, returned.top], [100, 80]);
+    passed.push("选区双向扩展后可绘制，缩放、撤销重做和导出保留原标注位置");
+    passed.push("未选绘制工具时，拖动空白处移动选区，拖动标注不移动选区");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(960, 680, 1, 1.5);
+    await selectRect(page, [60, 100], [340, 340]);
+    await page.locator(".konvajs-content").waitFor();
+    const drag = dragMouse.bind(null, page);
+    await drag(200, 220, 240, 240);
+    const rect = await bounds(page, ".konvajs-content");
+    assert.deepEqual([rect.left, rect.top], [100, 120]);
+    const tool = (name) => page.getByRole("button", { name, exact: true }).click();
+    const sample = (x, y) => page.locator(".konvajs-content canvas").first().evaluate((canvas, [x, y]) =>
+      Array.from(canvas.getContext("2d").getImageData(x * 1.5, y * 1.5, 1, 1).data), [x, y]);
+    await tool("模糊");
+    await drag(150, 150, 220, 230);
+    await tool("放大镜");
+    await drag(190, 270, 270, 270);
+    await drag(100, 120, 60, 90);
+    const red = [255, 0, 0, 255];
+    const blue = [0, 0, 255, 255];
+    assert.deepEqual(await sample(120, 100), red);
+    assert.deepEqual(await sample(210, 180), red);
+    await tool("放大镜");
+    await drag(300, 150, 730, 150);
+    assert.deepEqual(await sample(120, 100), blue);
+    assert.deepEqual(await sample(210, 180), blue);
+    await drag(490, 90, 90, 90);
+    await tool("模糊");
+    await drag(180, 180, 260, 260);
+    assert.deepEqual(await sample(130, 130), red);
+    assert.deepEqual(await sample(520, 100), blue);
+    passed.push("150% 缩放下初始选区可从中间拖动，移动和扩选后马赛克、放大镜使用新底图");
+    await page.close();
+  }
+
+  for (const [from, to, side] of [
+    [[90, 70], [570, 320], "right"],
+    [[350, 120], [850, 410], "left"],
+  ]) {
+    const page = await openOverlay(860, 580, 1);
+    await selectRect(page, from, to);
+    await page.getByRole("button", { name: "长截图", exact: true }).hover({ timeout: 3000 });
+    const tip = page.getByRole("tooltip").filter({ hasText: /^长截图$/ });
+    await tip.waitFor({ timeout: 3000 });
+    await tip.evaluate((el) => Promise.all(el.closest(".ant-tooltip").getAnimations().map((a) => a.finished)));
+    const box = await tip.boundingBox();
+    const rail = await bounds(page, '[data-screenshot-part="action-rail"]');
+    assert.ok(side === "right" ? box.x >= rail.right : box.x + box.width <= rail.left);
+    assert.equal(await tip.evaluate((el) => getComputedStyle(el).pointerEvents), "none");
+    await page.getByRole("button", { name: "取色", exact: true }).click({ timeout: 2000 });
+    await page.getByText("点击屏幕任意位置取色").waitFor({ timeout: 2000 });
+    passed.push(`长截图提示位于竖栏外侧 (${side})，可直接点击上一项取色`);
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(860, 580, 1);
+    await selectRect(page, [100, 80], [540, 260]);
+    await page.getByRole("button", { name: "直线", exact: true }).click();
+    const panel = page.locator('[data-screenshot-part="annotation-property-panel"]');
+    const dot = page.getByRole("button", { name: "粗细" });
+    const slider = page.getByRole("slider", { name: "粗细" });
+    const shape = page.getByRole("combobox", { name: "线形" });
+    const style = page.getByRole("combobox", { name: "线型" });
+    assert.equal(await slider.count(), 0);
+    assert.ok(await panel.evaluate((p) => p.scrollWidth <= p.clientWidth), "line controls fit 440px");
+    await dot.hover();
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => document.querySelector(".annotation-width-dot").title.includes("5 px"));
+    await dot.click();
+    await slider.waitFor();
+    assert.equal(await slider.inputValue(), "5");
+    await slider.press("End");
+    await dot.hover();
+    await page.mouse.wheel(0, -120);
+    await settleLayout(page);
+    assert.equal(await slider.inputValue(), "20");
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(() => document.querySelector(".annotation-width-card input").value === "19");
+    await slider.press("Home");
+    assert.equal(await slider.inputValue(), "1");
+    await page.keyboard.press("Escape");
+    await slider.waitFor({ state: "hidden" });
+    assert.ok(await dot.isVisible(), "Escape closes only the width popover");
+    await chooseSetting(page, "线形", "波形");
+    await chooseSetting(page, "线型", "点线");
+    await style.press("Enter");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    assert.equal(await style.textContent(), "虚线");
+    await shape.click();
+    await page.keyboard.press("Escape");
+    assert.equal(await shape.textContent(), "波形");
+    assert.equal(await shape.getAttribute("aria-expanded"), "false");
+    assert.equal(await page.evaluate(() => fixture.calls.some((call) => call.cmd === "screenshot_copy")), false);
+    await page.close();
+    passed.push("圆点滚轮调粗细、气泡滑杆、Esc 和两组线条下拉选项");
+  }
+
+  {
+    const page = await openOverlay(920, 640, 1);
+    await selectRect(page, [60, 90], [710, 450]);
+    const row = '[data-screenshot-part="annotation-toolbar-row"]';
+    const panel = '[data-screenshot-part="annotation-property-panel"]';
+    const initial = await bounds(page, row);
+    for (const [tool, label, option] of [
+      ["箭头", "箭头", "实心箭头"], ["矩形", "填充", "实心"], ["椭圆", "填充", "空心"],
+      ["模糊", "模糊模式", "高斯"], ["高亮", "高亮方式", "直线"],
+      ["聚光灯", "形状", "圆形"], ["橡皮", "擦除模式", "整笔擦除"],
+    ]) {
+      await page.getByRole("button", { name: tool, exact: true }).click();
+      assert.equal(await page.locator(panel + " select").count(), 0);
+      assert.deepEqual(await bounds(page, row), initial);
+      assert.ok((await bounds(page, panel)).top >= initial.bottom + 5);
+      await chooseSetting(page, label, option);
+    }
+    await page.getByRole("button", { name: "文字", exact: true }).click();
+    assert.equal(await page.locator(panel + " select").count(), 0);
+    await chooseSetting(page, "字体", "Arial");
+    await page.mouse.click(160, 170);
+    const input = page.locator("[data-annotation-input]");
+    await input.fill("Hello, 123");
+    assert.match(await input.evaluate((el) => getComputedStyle(el).fontFamily), /Arial/);
+    await chooseSetting(page, "字体", "Consolas");
+    assert.match(await input.evaluate((el) => getComputedStyle(el).fontFamily), /Consolas/);
+    assert.ok(await input.evaluate((el) => el === document.activeElement));
+    await input.press("Enter");
+    const pixels = () => page.locator(".konvajs-content canvas").last().evaluate((el) => el.toDataURL());
+    await settleLayout(page);
+    const original = await pixels();
+    await chooseSetting(page, "字体", "Arial");
+    await settleLayout(page);
+    assert.ok(await pixels() !== original, "changing font redraws the committed text");
+    const textIcon = await page.getByRole("button", { name: "文字", exact: true }).locator("svg").innerHTML();
+    const ocrIcon = await page.locator('[data-screenshot-part="ocr-entry"] svg').innerHTML();
+    assert.notEqual(textIcon, ocrIcon);
+    passed.push("独立设置条、自绘下拉、输入及提交后的字体切换和 OCR 图标");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(900, 650, 1);
+    await selectRect(page, [60, 70], [560, 320]);
+    await page.locator(".konvajs-content").waitFor();
+    const undo = page.getByRole("button", { name: "撤销 (Ctrl+Z)", exact: true });
+    const redo = page.getByRole("button", { name: "重做 (Ctrl+Shift+Z)", exact: true });
+    const exportAnnotation = async () => {
+      await page.keyboard.press("Control+s");
+      await settleLayout(page);
+      return page.evaluate(() => fixture.calls.filter((call) => call.cmd === "screenshot_save").at(-1).args.annotationPng);
+    };
+    await page.getByRole("button", { name: "画笔", exact: true }).click();
+    await page.mouse.move(120, 120);
+    await page.mouse.down();
+    await page.mouse.move(240, 180, { steps: 5 });
+    await page.mouse.up();
+    await settleLayout(page);
+    const drawn = await exportAnnotation();
+    assert.ok(drawn?.startsWith("data:image/png"));
+    const undoEnabled = await undo.isEnabled();
+    await page.keyboard.press("Control+z");
+    assert.equal(await exportAnnotation() === null, true, "Ctrl+Z must remove the stroke from export");
+    assert.ok(undoEnabled, "undo becomes available immediately after mouseup");
+    assert.ok(await undo.isDisabled() && await redo.isEnabled());
+    await page.keyboard.press("Control+Shift+z");
+    assert.equal(await exportAnnotation(), drawn);
+    await undo.click();
+    await page.keyboard.press("Control+y");
+    assert.equal(await exportAnnotation(), drawn);
+    assert.ok(await undo.isEnabled() && await redo.isDisabled());
+    await page.getByRole("button", { name: "文字", exact: true }).click();
+    await page.mouse.click(280, 180);
+    const text = page.locator("textarea");
+    await text.pressSequentially("abc");
+    await page.keyboard.press("Control+z");
+    assert.equal(await text.inputValue(), "");
+    assert.ok(await undo.isEnabled() && await redo.isDisabled());
+    await text.fill("note");
+    await text.press("Enter");
+    await page.keyboard.press("Control+z");
+    assert.equal(await exportAnnotation(), drawn, "undoing text keeps the previous stroke");
+    passed.push("截图标注快捷键与按钮共用撤销栈，文本输入独立撤销");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(800, 600, 1);
+    await selectRect(page, [80, 80], [380, 280]);
+    const canvas = page.locator(".konvajs-content");
+    await canvas.waitFor({ state: "attached" });
+    await page.locator('[data-screenshot-part="action-rail"] [data-action="save"]').click();
+    await settleLayout(page);
+    assert.equal(await canvas.count(), 1, "canceling the save dialog must preserve annotations");
+    await page.keyboard.press("Control+s");
+    await settleLayout(page);
+    assert.equal(await page.evaluate(() => fixture.calls.filter((c) => c.cmd === "screenshot_save").length), 2);
+    await page.close();
+    passed.push("取消另存为后保留标注画布，Ctrl+S 可再次保存");
+  }
+
   {
     const page = await openOverlay(800, 600, 1);
     await selectRect(page, [40, 15], [190, 75]);
     const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
     const action = await bounds(page, '[data-screenshot-part="action-bar"]');
     const toolbar = await bounds(page, '[data-screenshot-part="annotation-toolbar"]');
+    assert.equal(await page.getByRole("button", { name: "测量", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "橡皮", exact: true }).count(), 1);
     assert.deepEqual([selection.left, selection.top, selection.width, selection.height], [40, 15, 150, 60]);
     assert.equal(await page.locator('[data-screenshot-part="action-bar"]').getAttribute("data-side"), "right");
     assert.ok(action.left >= selection.right, "small selection keeps action rail on the right");
@@ -548,6 +1111,7 @@ try {
         scaleMenuOpen: false,
       }, { width: 640, height: 160 }, `cycle ${cycle} editing`, true);
       const toolbar = await bounds(page, '[data-screenshot-part="annotation-toolbar"]');
+      assert.equal(await page.getByRole("button", { name: "测量", exact: true }).count(), 0);
       assert.ok(toolbar.width > toolbar.height,
         `cycle ${cycle} editing toolbar should be horizontal (${toolbar.width}x${toolbar.height})`);
       assert.ok(Math.abs(toolbar.left) <= 0.6, `cycle ${cycle} editing toolbar left ${toolbar.left}`);
@@ -555,6 +1119,22 @@ try {
       assertInside(toolbar, 640, 160, `cycle ${cycle} editing toolbar`);
       await assertNormalButtons(page, '[data-screenshot-part="annotation-toolbar"]', 30,
         `cycle ${cycle} editing toolbar`);
+      if (cycle === 0) {
+        await page.getByRole("button", { name: "直线", exact: true }).click();
+        await page.getByRole("button", { name: "粗细" }).click();
+        const slider = page.getByRole("slider", { name: "粗细" });
+        await slider.waitFor();
+        await slider.press("ArrowRight");
+        assertInside(await bounds(page, ".annotation-width-card"), 640, 160, "pin width card");
+        await page.keyboard.press("Escape");
+        await slider.waitFor({ state: "hidden" });
+        await chooseSetting(page, "线型", "虚线");
+        const patches = await page.evaluate(() => fixture.calls.filter((call) =>
+          call.cmd === "plugin:event|emit_to" && call.args.event === "pin:annotation-config"
+        ).map((call) => call.args.payload));
+        assert.deepEqual(patches, [{ strokeWidth: 5 }, { lineStyle: "dashed" }]);
+        await page.getByRole("button", { name: "直线", exact: true }).click();
+      }
       revision += 1;
     }
     passed.push("常规/编辑态连续往返 3 次，原生尺寸切换期间保持隐藏且左对齐无抖动");

@@ -6,7 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { CaptureStartPayload, DetectedWindow, FlashPayload, ScrollProgress, ScreenshotRect } from "../ipc/screenshot";
+import type { CaptureStartPayload, FlashPayload, ScrollProgress, ScreenshotRect } from "../ipc/screenshot";
 import {
   monitorIdFromLabel,
   screenshotCancel,
@@ -18,18 +18,24 @@ import {
   screenshotSave,
   scrollCaptureStart,
 } from "../ipc/screenshot";
+import { subscribeEvent } from "../ipc/events";
 import { smartExec } from "../ipc/chat";
 import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
 import AnnotationToolbar from "../components/annotation/Toolbar";
+import SelectionSize from "../components/SelectionSize";
+import { inside, useSmartSelection, type SmartSelection } from "../utils/useSmartSelection";
+import { readBarcode } from "../utils/readBarcode";
 import { FloatingToolButton, FloatingToolDivider, FloatingToolRail } from "../components/FloatingToolRail";
 import { Icon } from "../icons";
-import { clampSelectionRect, computeScreenshotLayout, SCREENSHOT_LAYOUT } from "../utils/screenshotLayout";
+import { clampSelectionRect, computeScreenshotLayout, resizeWithRatio, SCREENSHOT_LAYOUT } from "../utils/screenshotLayout";
 
 type Phase = "idle" | "crosshair" | "selecting" | "committed" | "scrolling" | "flash";
 
-const MIN_SELECT = 4;
+const MIN_SELECT = SCREENSHOT_LAYOUT.minSelection;
 const MAG_SIZE = 132; // 放大镜边长
-const MAG_ZOOM = 8;
+const backgrounds = { desktop: "截图", transparent: "透明", white: "白色", black: "黑色" };
+type Board = keyof typeof backgrounds;
+type SidePanel = "none" | "radius" | "board";
 const DEFAULT_LAYOUT_MEASURE = {
   actionWidth: SCREENSHOT_LAYOUT.actionRailWidth,
   actionHeight: SCREENSHOT_LAYOUT.actionRailHeight,
@@ -43,9 +49,28 @@ type LayoutMeasure = {
 
 type DragMode =
   | { kind: "none" }
-  | { kind: "new"; startX: number; startY: number }
+  | { kind: "new"; startX: number; startY: number; candidate?: SmartSelection }
   | { kind: "move"; startX: number; startY: number; orig: ScreenshotRect }
   | { kind: "resize"; startX: number; startY: number; orig: ScreenshotRect; handle: string };
+
+function cropAnnotationBase(frame: HTMLCanvasElement, rect: ScreenshotRect, scale: number, board: Board = "desktop") {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(rect.width * scale));
+  canvas.height = Math.max(1, Math.round(rect.height * scale));
+  const ctx = canvas.getContext("2d")!;
+  if (board !== "desktop") {
+    if (board !== "transparent") {
+      ctx.fillStyle = board;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    return canvas;
+  }
+  ctx.drawImage(
+    frame, Math.round(rect.x * scale), Math.round(rect.y * scale), canvas.width, canvas.height,
+    0, 0, canvas.width, canvas.height,
+  );
+  return canvas;
+}
 
 type OcrState =
   | { status: "loading" }
@@ -56,17 +81,20 @@ export default function ScreenOverlay() {
   const [payload, setPayload] = useState<CaptureStartPayload | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [sel, setSel] = useState<ScreenshotRect | null>(null);
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
-  const [hoverWindow, setHoverWindow] = useState<ScreenshotRect | null>(null);
-  /// 悬停窗口信息(应用名/标题,用于标签显示)
-  const [hoverWindowInfo, setHoverWindowInfo] = useState<DetectedWindow | null>(null);
-  /// 悬停查询节流时间戳
-  const lastProbeRef = useRef(0);
+  const smart = useSmartSelection(phase === "crosshair" ? payload : null);
+  const lastSelection = useRef<ScreenshotRect | null>(null);
+  const [board, setBoard] = useState<Board>("desktop");
+  const [refreshing, setRefreshing] = useState(false);
+  const [magnifier, setMagnifier] = useState({ zoom: 8, grid: false });
   const [tool, setTool] = useState<Tool | null>(null); // null=未开启标注
   const [annEditor, setAnnEditor] = useState<AnnotationEditor | null>(null);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
   const [annConfig, setAnnConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
   const [cornerRadius, setCornerRadius] = useState(0);
-  const [sidePanel, setSidePanel] = useState<"none" | "radius">("none"); // 右侧条侧面板
+  const [sidePanel, setSidePanel] = useState<SidePanel>("none"); // 右侧条侧面板
   const [layoutMeasure, setLayoutMeasure] = useState<LayoutMeasure>(DEFAULT_LAYOUT_MEASURE);
   const [scrollState, setScrollState] = useState<ScrollProgress | null>(null);
   const [flashRect, setFlashRect] = useState<ScreenshotRect | null>(null);
@@ -77,18 +105,25 @@ export default function ScreenOverlay() {
   const [canvasReady, setCanvasReady] = useState(false);
   const [shotHotkey, setShotHotkey] = useState("F1"); // 截图快捷键(文案显示用)
   const [ocrState, setOcrState] = useState<OcrState | null>(null);
+  const [scanningCode, setScanningCode] = useState(false);
+  const codeScan = useRef<AbortController | null>(null);
+  const resultTitle = scanningCode ? "二维码与条形码" : "OCR 识别结果";
   const [ocrCopying, setOcrCopying] = useState(false);
   const [ocrCopied, setOcrCopied] = useState(false);
   const [ocrCopyError, setOcrCopyError] = useState<string | null>(null);
 
-  // 挂载时拉取一次设置(长图 HUD / 兜底文案显示实际热键,不硬编码 F1)
   useEffect(() => {
-    void import("../ipc/settings").then(({ settingsGet }) =>
-      settingsGet().then((s) => { if (s.hotkeyScreenshot) setShotHotkey(s.hotkeyScreenshot); }),
+    const load = () => void import("../ipc/settings").then(({ settingsGet }) =>
+      settingsGet().then((s) => {
+        if (s.hotkeyScreenshot) setShotHotkey(s.hotkeyScreenshot);
+        if (s.captureOptions) setMagnifier(s.captureOptions);
+      }),
     ).catch(() => {});
+    load();
+    return subscribeEvent("settings-changed", load);
   }, []);
 
-  const dragRef = useRef<DragMode>({ kind: "none" });
+  const [drag, setDrag] = useState<DragMode>({ kind: "none" });
   const frameImgRef = useRef<HTMLImageElement | null>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameDataRef = useRef<ImageData | null>(null);
@@ -98,12 +133,14 @@ export default function ScreenOverlay() {
   const actionBarRef = useRef<HTMLDivElement | null>(null);
   const frameRevisionRef = useRef(0);
   const frameLoadCleanupRef = useRef<(() => void) | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
   const activeFrameRevisionRef = useRef<number | null>(null);
   const ocrRequestRef = useRef(0);
   const ocrLoadingRef = useRef(false);
   const ocrCopyingRef = useRef(false);
   const ocrCopiedTimerRef = useRef<number | null>(null);
-  const monitorId = monitorIdFromLabel(getCurrentWindow().label);
+  const overlayLabel = getCurrentWindow().label;
+  const monitorId = monitorIdFromLabel(overlayLabel);
   const logicalSize = payload
     ? { w: payload.monitorWidth / payload.scaleFactor, h: payload.monitorHeight / payload.scaleFactor }
     : { w: 0, h: 0 };
@@ -114,7 +151,7 @@ export default function ScreenOverlay() {
     setTool(null);
   }, [annEditor]);
 
-  const runOcr = useCallback(async () => {
+  const runOcr = useCallback(async (barcode = false) => {
     if (!sel || monitorId === null || ocrLoadingRef.current) return;
     ocrLoadingRef.current = true;
     const request = ++ocrRequestRef.current;
@@ -126,9 +163,19 @@ export default function ScreenOverlay() {
     }
     setOcrCopying(false);
     setOcrCopyError(null);
+    setScanningCode(barcode);
     setOcrState({ status: "loading" });
     try {
-      const text = await screenshotOcr(monitorId, sel);
+      let text: string;
+      if (barcode) {
+        const frame = frameCanvasRef.current;
+        if (!frame) throw new Error("画面仍在准备，请稍后重试");
+        const scan = new AbortController();
+        codeScan.current = scan;
+        text = await readBarcode(cropAnnotationBase(frame, sel, payload?.scaleFactor ?? 1), scan.signal);
+      } else {
+        text = await screenshotOcr(monitorId, sel);
+      }
       if (request !== ocrRequestRef.current) return;
       setOcrState({ status: "success", text });
     } catch (error) {
@@ -137,7 +184,9 @@ export default function ScreenOverlay() {
     } finally {
       if (request === ocrRequestRef.current) ocrLoadingRef.current = false;
     }
-  }, [monitorId, sel]);
+  }, [monitorId, sel, payload]);
+
+  useEffect(() => () => codeScan.current?.abort(), [payload?.revision]);
 
   const closeOcr = useCallback(() => {
     ocrRequestRef.current += 1;
@@ -151,9 +200,13 @@ export default function ScreenOverlay() {
     setOcrCopying(false);
     setOcrCopyError(null);
     setOcrState(null);
+    if (scanningCode) {
+      codeScan.current?.abort();
+      return;
+    }
     finish();
     void screenshotCancel().catch((error) => console.error("关闭 OCR 结果失败", error));
-  }, [finish]);
+  }, [finish, scanningCode]);
 
   const copyOcrText = useCallback(async () => {
     if (ocrState?.status !== "success" || !ocrState.text.trim() || ocrCopyingRef.current) return;
@@ -187,9 +240,20 @@ export default function ScreenOverlay() {
 
   /** 应用启动载荷(事件与 pending 拉取共用) */
   const startSession = useCallback((p: CaptureStartPayload) => {
-    if (p.revision <= frameRevisionRef.current) return;
+    // 同一轮所有显示器共用 revision，必须先核对屏幕，避免其他屏的帧抢占本轮回报。
+    if (p.monitorId !== monitorId || p.revision <= frameRevisionRef.current) return;
     frameRevisionRef.current = p.revision;
     activeFrameRevisionRef.current = p.revision;
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    setFlashRect(null);
+    setScrollState(null);
+    setDrag({ kind: "none" });
+    setAspectRatio(null);
+    setHover(null);
+    setSidePanel("none");
+    setBoard("desktop");
+    setRefreshing(false);
+    setPicking(false);
     frameLoadCleanupRef.current?.();
     frameImgRef.current = null;
     frameCanvasRef.current = null;
@@ -267,19 +331,14 @@ export default function ScreenOverlay() {
       img.onerror = null;
     };
     img.src = p.frameUrl;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [monitorId]);
 
   // 握手监听 + 首次创建窗口补偿拉取
   useEffect(() => {
     let disposed = false;
     const un = listen<CaptureStartPayload>("screenshot:start", ({ payload: p }) => {
       if (!disposed) startSession(p);
-    });
-    // 窗口矩形/UI 元素后台探测完成,异步合并进 payload
-    const unWin = listen<[number, DetectedWindow[]]>("screenshot:windows", ({ payload: [, wins] }) => {
-      setPayload((prev) => (prev ? { ...prev, windows: wins } : prev));
-    });
+    }, { target: overlayLabel });
     if (monitorId !== null) {
       void un.then(() => {
         if (disposed) return;
@@ -291,10 +350,8 @@ export default function ScreenOverlay() {
       activeFrameRevisionRef.current = null;
       frameLoadCleanupRef.current?.();
       void un.then((f) => f());
-      void unWin.then((f) => f());
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [monitorId, overlayLabel, startSession]);
 
   // 会话结束清理
   useEffect(() => {
@@ -311,7 +368,6 @@ export default function ScreenOverlay() {
       setSel(null);
       setTool(null);
       setScrollState(null);
-      setHoverWindow(null);
       ocrRequestRef.current += 1;
       ocrLoadingRef.current = false;
       ocrCopyingRef.current = false;
@@ -325,7 +381,8 @@ export default function ScreenOverlay() {
   // 快速截图闪烁反馈(无会话,独立显示);rect 物理坐标 → 逻辑坐标
   useEffect(() => {
     const un = listen<FlashPayload>("screenshot:flash", ({ payload: p }) => {
-      if (p.monitorId !== monitorId) return;
+      if (p.monitorId !== monitorId || activeFrameRevisionRef.current !== null) return;
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
       const s = p.scaleFactor || 1;
       setPhase("flash");
       setFlashRect(
@@ -333,26 +390,26 @@ export default function ScreenOverlay() {
           ? { x: p.rect[0] / s, y: p.rect[1] / s, width: p.rect[2] / s, height: p.rect[3] / s }
           : null,
       );
-      window.setTimeout(() => {
+      flashTimerRef.current = window.setTimeout(() => {
+        flashTimerRef.current = null;
         setPhase("idle");
         setFlashRect(null);
       }, p.durationMs);
-    });
-    return () => { void un.then((f) => f()); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monitorId]);
+    }, { target: overlayLabel });
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      void un.then((f) => f());
+    };
+  }, [monitorId, overlayLabel]);
 
   // 长截图进度
   useEffect(() => {
+    // 由 screenshot:end 统一收尾，旧长截图的延迟回调不能覆盖新会话。
     const un = listen<ScrollProgress>("scroll:progress", ({ payload: p }) => {
-      setScrollState(p);
-      if (p.done) {
-        setScrollState({ ...p });
-        window.setTimeout(() => setPhase("idle"), 800);
-      }
-    });
+      if (activeFrameRevisionRef.current !== null) setScrollState(p);
+    }, { target: overlayLabel });
     return () => { void un.then((f) => f()); };
-  }, []);
+  }, [overlayLabel]);
 
   // ---- 鼠标:选区新建/移动/缩放 ----
 
@@ -364,7 +421,7 @@ export default function ScreenOverlay() {
   });
 
   const onMouseDown = (e: React.MouseEvent) => {
-    if (phase === "flash" || phase === "scrolling") return;
+    if (phase === "flash" || phase === "scrolling" || refreshing) return;
     if (e.button !== 0) return;
     const p = { x: e.clientX, y: e.clientY };
     // 取色模式:点击屏幕任意处取色并退出取色(优先级最高,否则被标注工具守卫拦截)
@@ -375,9 +432,17 @@ export default function ScreenOverlay() {
       e.stopPropagation();
       return;
     }
+    // Konva 先处理命中图形的按下事件，空白处才移动整个选区。
+    if (phase === "committed" && sel && (!tool || tool === "select")
+      && annHostRef.current?.contains(e.target as Node) && !annEditor?.hasSelection()) {
+      setSidePanel("none");
+      setDrag({ kind: "move", startX: p.x, startY: p.y, orig: sel });
+      return;
+    }
     if (tool) return; // 标注模式下 Konva 处理
     if (phase === "crosshair") {
-      dragRef.current = { kind: "new", startX: p.x, startY: p.y };
+      const candidate = smart.hit && inside(smart.hit.rect, p) ? smart.hit : undefined;
+      setDrag({ kind: "new", startX: p.x, startY: p.y, candidate });
       setSel({ x: p.x, y: p.y, width: 0, height: 0 });
       setPhase("selecting");
       return;
@@ -388,11 +453,37 @@ export default function ScreenOverlay() {
       // 标注画布区域内的事件由 Konva 处理,不能触发"重新选区"
       if (annHostRef.current?.contains(e.target as Node)) return;
       // 空白处按下 → 重新开始选择;边框带/手柄由各自元素处理(冒泡 stopPropagation)
-      dragRef.current = { kind: "new", startX: p.x, startY: p.y };
+      setDrag({ kind: "new", startX: p.x, startY: p.y });
       setSel({ x: p.x, y: p.y, width: 0, height: 0 });
       setPhase("selecting");
     }
   };
+
+  const adjustedRect = (d: Extract<DragMode, { orig: ScreenshotRect }>, p: { x: number; y: number }) => {
+    const bounds = { width: logicalSize.w, height: logicalSize.h };
+    if (d.kind === "resize") {
+      if (!aspectRatio) return resizeRect(d, p, logicalSize);
+      return resizeWithRatio(d.orig, d.handle, p.x - d.startX, p.y - d.startY, aspectRatio, bounds);
+    }
+    return clampSelectionRect({
+      ...d.orig,
+      x: d.orig.x + p.x - d.startX,
+      y: d.orig.y + p.y - d.startY,
+    }, bounds);
+  };
+
+  const applySelection = (orig: ScreenshotRect, next: ScreenshotRect, move = false) => {
+    setSel(next);
+    const frame = frameCanvasRef.current;
+    if (!annEditor || !frame || (orig.x === next.x && orig.y === next.y
+      && orig.width === next.width && orig.height === next.height)) return;
+    // 拖动中只裁剪预览，松手或确认尺寸后才重建底图并调整 Konva 画布。
+    annEditor.updateViewport(
+      cropAnnotationBase(frame, next, payload?.scaleFactor ?? 1, board), next.width, next.height,
+      move ? 0 : orig.x - next.x, move ? 0 : orig.y - next.y,
+    );
+  };
+
 
   const onMouseMove = (e: React.MouseEvent) => {
     const p = { x: e.clientX, y: e.clientY };
@@ -400,80 +491,57 @@ export default function ScreenOverlay() {
     // 放大镜重绘
     drawMagnifier(p);
 
-    // 悬停高亮:实时查询窗口(WindowFromPoint,O(1)),节流 60ms
-    if (payload && (phase === "crosshair" || phase === "selecting")) {
-      const now = performance.now();
-      if (now - lastProbeRef.current > 60) {
-        lastProbeRef.current = now;
-        const scale = payload.scaleFactor;
-        const vx = Math.round(payload.monitorX + p.x * scale);
-        const vy = Math.round(payload.monitorY + p.y * scale);
-        void invoke<DetectedWindow | null>("window_at_point", { x: vx, y: vy })
-          .then((w) => {
-            setHoverWindow(
-              w
-                ? {
-                    x: (w.x - payload.monitorX) / scale,
-                    y: (w.y - payload.monitorY) / scale,
-                    width: w.width / scale,
-                    height: w.height / scale,
-                  }
-                : null,
-            );
-            setHoverWindowInfo(w);
-          })
-          .catch(() => {});
-      }
-    } else {
-      setHoverWindow(null);
-      setHoverWindowInfo(null);
-    }
+    if (phase === "crosshair") smart.move(p);
 
-    const drag = dragRef.current;
     if (drag.kind === "new") {
       setSel(clampSelectionRect(rectFromDrag({ x: drag.startX, y: drag.startY }, p), { width: logicalSize.w, height: logicalSize.h }, 0));
-    } else if (drag.kind === "move") {
-      const dx = p.x - drag.startX;
-      const dy = p.y - drag.startY;
-      setSel(clampSelectionRect({
-        x: drag.orig.x + dx,
-        y: drag.orig.y + dy,
-        width: drag.orig.width,
-        height: drag.orig.height,
-      }, { width: logicalSize.w, height: logicalSize.h }));
-    } else if (drag.kind === "resize") {
-      setSel(resizeRect(drag, p, logicalSize));
+    } else if (drag.kind !== "none") {
+      setSel(adjustedRect(drag, p));
     }
   };
 
-  const onMouseUp = () => {
-    const drag = dragRef.current;
+  const onMouseUp = (e: React.MouseEvent) => {
     if (drag.kind === "none") return;
-    dragRef.current = { kind: "none" };
-    if (phase === "selecting" && sel) {
-      if (sel.width < MIN_SELECT || sel.height < MIN_SELECT) {
-        setSel(null);
-        setPhase("crosshair");
+    setDrag({ kind: "none" });
+    if (drag.kind !== "new" && phase === "committed") {
+      const next = adjustedRect(drag, { x: e.clientX, y: e.clientY });
+      applySelection(drag.orig, next, drag.kind === "move");
+      return;
+    }
+    if (phase === "selecting" && drag.kind === "new") {
+      const end = { x: e.clientX, y: e.clientY };
+      const next = clampSelectionRect(rectFromDrag({ x: drag.startX, y: drag.startY }, end),
+        { width: logicalSize.w, height: logicalSize.h }, 0);
+      if (next.width < MIN_SELECT || next.height < MIN_SELECT) {
+        // 单击锁定按下时看到的控件，晚到的探测结果不能替换它。
+        if (drag.candidate && next.width < MIN_SELECT && next.height < MIN_SELECT && inside(drag.candidate.rect, end)) {
+          setSel(drag.candidate.rect);
+          setPhase("committed");
+        } else {
+          setSel(null);
+          setPhase("crosshair");
+        }
         return;
       }
+      setSel(next);
       setPhase("committed");
+      if (e.ctrlKey) void doCopy(next);
     }
   };
 
-  // 点击自动选窗(十字态,悬停窗口存在且点击位置在窗内)
-  const onClickForWindow = useCallback((e: React.MouseEvent) => {
-    if (phase !== "crosshair" || tool) return;
-    const w = hoverWindow;
-    if (!w || e.button !== 0) return;
-    e.stopPropagation();
-    setSel(w);
-    setPhase("committed");
-  }, [phase, tool, hoverWindow]);
+  useEffect(() => {
+    if (phase === "committed" && sel && drag.kind === "none") lastSelection.current = sel;
+  }, [phase, sel, drag.kind]);
+
 
   // ---- 键盘 ----
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (phase === "flash" || phase === "scrolling") return;
+      if (phase === "flash" || phase === "scrolling" || e.defaultPrevented || e.isComposing) return;
+      if (refreshing) {
+        if (e.key === "Escape") void screenshotCancel();
+        return;
+      }
       if (ocrState) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -488,6 +556,31 @@ export default function ScreenOverlay() {
         }
         return;
       }
+      if (phase === "committed" && sel && drag.kind === "none" && !picking && !e.altKey
+        && ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)
+        && !(e.target instanceof HTMLElement && e.target.closest('input,textarea,[contenteditable=true],[role=combobox]'))) {
+        e.preventDefault();
+        const step = (e.ctrlKey ? 10 : 1) / (payload?.scaleFactor ?? 1);
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        const next = adjustedRect(e.shiftKey
+          ? { kind: "resize", handle: dx ? "e" : "s", orig: sel, startX: 0, startY: 0 }
+          : { kind: "move", orig: sel, startX: 0, startY: 0 }, { x: dx, y: dy });
+        applySelection(sel, next, !e.shiftKey);
+        return;
+      }
+      if (phase === "committed" && annEditor && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === "z" || (key === "y" && !e.shiftKey)) {
+          const target = e.target;
+          if (target instanceof HTMLElement && (target.isContentEditable
+            || target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement)) return;
+          e.preventDefault();
+          if (key === "y" || e.shiftKey) annEditor.redo();
+          else annEditor.undo();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         // 取色模式下 Esc 先退出取色,不取消会话
@@ -496,6 +589,10 @@ export default function ScreenOverlay() {
           return;
         }
         if (phase === "committed") {
+          setDrag({ kind: "none" });
+          setAspectRatio(null);
+          setSidePanel("none");
+          setBoard("desktop");
           setPhase("crosshair");
           setSel(null);
           setTool(null);
@@ -510,6 +607,9 @@ export default function ScreenOverlay() {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && phase === "committed" && sel) {
         e.preventDefault();
         void doCopy();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && phase === "committed" && sel) {
+        e.preventDefault();
+        void doSave();
       } else if ((e.key === "Delete" || e.key === "Backspace") && tool === "select" && annEditor) {
         annEditor.deleteSelected();
       }
@@ -517,21 +617,31 @@ export default function ScreenOverlay() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, sel, annEditor, tool, picking, ocrState, closeOcr, copyOcrText]);
+  }, [phase, sel, annEditor, tool, picking, ocrState, closeOcr, copyOcrText, cornerRadius, payload, aspectRatio, drag, board, refreshing]);
 
   // ---- 放大镜 ----
   const drawMagnifier = (p: { x: number; y: number }) => {
     const canvas = magCanvasRef.current;
     const frame = frameImgRef.current;
     const scale = payload?.scaleFactor ?? 1;
-    if (!canvas || !frame || phase === "idle") return;
+    const { zoom, grid } = magnifier;
+    if (!canvas || !frame || phase === "idle" || zoom <= 0) return;
     const ctx = canvas.getContext("2d")!;
-    const srcSize = MAG_SIZE / MAG_ZOOM;
-    const sx = p.x * scale - srcSize / 2;
-    const sy = p.y * scale - srcSize / 2;
+    const srcSize = MAG_SIZE / zoom;
+    const sx = Math.round(p.x * scale) + 0.5 - srcSize / 2;
+    const sy = Math.round(p.y * scale) + 0.5 - srcSize / 2;
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, MAG_SIZE, MAG_SIZE);
     ctx.drawImage(frame, sx, sy, srcSize, srcSize, 0, 0, MAG_SIZE, MAG_SIZE);
+    if (grid) {
+      ctx.strokeStyle = "rgba(0,0,0,.32)";
+      ctx.beginPath();
+      for (let i = (MAG_SIZE / 2 + zoom / 2) % zoom + .5; i < MAG_SIZE; i += zoom) {
+        ctx.moveTo(i, 0); ctx.lineTo(i, MAG_SIZE);
+        ctx.moveTo(0, i); ctx.lineTo(MAG_SIZE, i);
+      }
+      ctx.stroke();
+    }
   };
 
   /** 光标处像素颜色(hex) */
@@ -563,39 +673,31 @@ export default function ScreenOverlay() {
 
   // ---- 标注初始化 ----
   // flashot 设计:选区确认后标注工具条默认展开,编辑器常驻(tool=select 默认),
-  // 选区内直接可画;移动选区走边框带,resize 走手柄。
-  const selRef = useRef<ScreenshotRect | null>(null);
-  useEffect(() => { selRef.current = sel; }, [sel]);
-
-  const annConfigRef = useRef(annConfig);
-  useEffect(() => { annConfigRef.current = annConfig; }, [annConfig]);
+  // 拖动过程中像素缓存可能刚就绪，此时仍按拖动前的选区初始化。
+  const editorRect = drag.kind === "move" || drag.kind === "resize" ? drag.orig : sel;
 
   useEffect(() => {
     if (phase !== "committed") return;
     if (annHostRef.current && !annEditor) {
       const frame = frameCanvasRef.current;
-      const sel0 = selRef.current;
+      const sel0 = editorRect;
       const scale = payload?.scaleFactor ?? 1;
       // 像素缓存懒加载中 → 等 canvasReady 变化后重跑本 effect
       if (!frame || !sel0) return;
       // 裁剪选区物理底图(马赛克/模糊/放大镜的像素来源)
-      const cc = document.createElement("canvas");
-      cc.width = Math.max(1, Math.round(sel0.width * scale));
-      cc.height = Math.max(1, Math.round(sel0.height * scale));
-      const cctx = cc.getContext("2d")!;
-      cctx.drawImage(
-        frame,
-        Math.round(sel0.x * scale), Math.round(sel0.y * scale), cc.width, cc.height,
-        0, 0, cc.width, cc.height,
-      );
-      const ed = new AnnotationEditor(annHostRef.current, cc, sel0.width, sel0.height, scale);
-      ed.setConfig({ ...annConfigRef.current });
-      ed.setTool("select");
+      const cc = cropAnnotationBase(frame, sel0, scale, board);
+      const syncHistory = () => {
+        setCanUndo(ed.canUndo());
+        setCanRedo(ed.canRedo());
+      };
+      const ed = new AnnotationEditor(annHostRef.current, cc, sel0.width, sel0.height, scale, syncHistory);
+      syncHistory();
+      ed.setConfig(annConfig);
+      ed.setTool(tool ?? "select");
       setAnnEditor(ed);
-      setTool("select");
+      setTool(tool ?? "select");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, canvasReady]);
+  }, [phase, canvasReady, editorRect, annEditor, annConfig, tool, payload, board]);
 
   // 标注样式随属性面板变化实时应用
   useEffect(() => {
@@ -617,21 +719,66 @@ export default function ScreenOverlay() {
     return annEditor.toDataURL(payload.scaleFactor);
   };
 
-  const doCopy = async () => {
-    if (!sel || monitorId === null) return;
+  // 由 screenshot:end 销毁编辑器。取消文件对话框或操作失败时，保留选区和标注。
+  const changeBoard = (mode: Board) => {
+    const frame = frameCanvasRef.current;
+    if (frame && sel && mode !== board) {
+      annEditor?.updateViewport(cropAnnotationBase(frame, sel, payload?.scaleFactor ?? 1, mode), sel.width, sel.height, 0, 0);
+    }
+    setPicking(false);
+    setBoard(mode);
+    setSidePanel("none");
+  };
+
+  const refreshFrame = async () => {
+    if (!payload || !sel || refreshing) return;
+    const revision = payload.revision;
+    setRefreshing(true);
+    setImgError(null);
+    let replaced = false;
     try {
-      await screenshotCopy(monitorId, sel, exportAnnotation(), cornerRadius);
+      const frameUrl = await invoke<string>("screenshot_refresh", { revision, monitorId });
+      replaced = true;
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.src = frameUrl;
+      await img.decode();
+      if (activeFrameRevisionRef.current !== revision) return;
+      const frame = document.createElement("canvas");
+      frame.width = payload.frameWidth;
+      frame.height = payload.frameHeight;
+      const ctx = frame.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      frameDataRef.current = ctx.getImageData(0, 0, frame.width, frame.height);
+      frameCanvasRef.current = frame;
+      frameImgRef.current = img;
+      setPayload({ ...payload, frameUrl });
+      setCanvasReady(true);
+      annEditor?.updateViewport(cropAnnotationBase(frame, sel, payload.scaleFactor, board), sel.width, sel.height, 0, 0);
+    } catch (error) {
+      if (activeFrameRevisionRef.current !== revision) return;
+      if (replaced) void screenshotCancel();
+      else setImgError(`刷新失败，${String(error)}`);
     } finally {
-      finish();
+      if (activeFrameRevisionRef.current === revision) setRefreshing(false);
+    }
+  };
+
+  const doCopy = async (rect = sel) => {
+    if (!rect || monitorId === null) return;
+    try {
+      await screenshotCopy(monitorId, rect, exportAnnotation(), cornerRadius, board);
+    } catch (e) {
+      if (activeFrameRevisionRef.current === payload?.revision) setImgError(`复制失败: ${String(e)}`);
     }
   };
 
   const doSave = async () => {
     if (!sel || monitorId === null) return;
     try {
-      await screenshotSave(monitorId, sel, exportAnnotation(), cornerRadius);
-    } finally {
-      finish();
+      await screenshotSave(monitorId, sel, exportAnnotation(), cornerRadius, board);
+    } catch (e) {
+      if (activeFrameRevisionRef.current === payload?.revision) setImgError(`保存失败: ${String(e)}`);
     }
   };
 
@@ -639,14 +786,12 @@ export default function ScreenOverlay() {
     if (!sel || monitorId === null) return;
     try {
       console.info("[贴图] 调用 screenshot_pin", { monitorId, sel });
-      await screenshotPin(monitorId, sel, exportAnnotation());
+      await screenshotPin(monitorId, sel, exportAnnotation(), board);
       console.info("[贴图] 调用成功");
     } catch (e) {
       // 关键:不再静默 —— 失败时在屏幕上提示并打日志,避免"点了没反应"无从排查
       console.error("[贴图] 失败", e);
-      setImgError(`贴图失败: ${String(e)}`);
-    } finally {
-      finish();
+      if (activeFrameRevisionRef.current === payload?.revision) setImgError(`贴图失败: ${String(e)}`);
     }
   };
 
@@ -667,6 +812,8 @@ export default function ScreenOverlay() {
     setPicking(true);
   };
 
+  const preview = smart.hit ?? (phase === "selecting" && drag.kind === "new"
+    && sel && sel.width < MIN_SELECT && sel.height < MIN_SELECT ? drag.candidate : null);
   const committedSelection = phase === "committed" ? sel : null;
   const committed = committedSelection !== null
     && committedSelection.width >= MIN_SELECT
@@ -679,6 +826,11 @@ export default function ScreenOverlay() {
         annotationSize: { width: SCREENSHOT_LAYOUT.annotationNaturalWidth, height: layoutMeasure.annotationHeight },
       })
     : null;
+  const settingsAbove = !!screenshotLayout && screenshotLayout.annotation.y >= 54 && (
+    screenshotLayout.annotation.placement === "above"
+    || screenshotLayout.annotation.y + screenshotLayout.annotation.height + 54 > logicalSize.h
+  );
+  const settingsHeight = tool && tool !== "select" ? 54 : 0;
 
   useLayoutEffect(() => {
     if (!committed) {
@@ -748,7 +900,8 @@ export default function ScreenOverlay() {
       onMouseDown={onMouseDown}
       onMouseMove={onMouseMove}
       onMouseUp={onMouseUp}
-      onClick={onClickForWindow}
+      onMouseLeave={() => { if (phase === "crosshair") { smart.clear(); setHover(null); } }}
+      onWheel={e => smart.wheel({ x: e.clientX, y: e.clientY }, e.deltaY)}
       onContextMenu={(e) => {
         e.preventDefault();
         if (ocrState) {
@@ -761,10 +914,21 @@ export default function ScreenOverlay() {
       {/* 冻结屏(滚动 HUD 模式隐藏,露出真实桌面) */}
       {payload && phase !== "scrolling" && (
         <img
+          crossOrigin="anonymous"
           src={payload.frameUrl}
           draggable={false}
           style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "fill", pointerEvents: "none", userSelect: "none" }}
         />
+      )}
+      {refreshing && <div style={{ position: "absolute", inset: 0, zIndex: 1000, cursor: "progress" }} />}
+      {phase === "crosshair" && lastSelection.current && (
+        <button type="button" style={{ ...sidePanelStyle, position: "absolute", top: 12, left: "50%", transform: "translateX(-50%)", zIndex: 35, cursor: "pointer" }}
+          onMouseDown={e => e.stopPropagation()}
+          onClick={e => {
+            e.stopPropagation();
+            setSel(clampSelectionRect(lastSelection.current!, { width: logicalSize.w, height: logicalSize.h }, MIN_SELECT));
+            setPhase("committed");
+          }}>复用上次选区</button>
       )}
       {imgError && (
         <div style={{
@@ -772,7 +936,7 @@ export default function ScreenOverlay() {
           background: "rgba(153,27,27,0.9)", color: "#fff", padding: "10px 20px",
           borderRadius: 8, fontSize: 14, pointerEvents: "none",
         }}>
-          {imgError} — 请重启应用后重试(查看日志 nexclip.log)
+          {imgError}
         </div>
       )}
 
@@ -797,38 +961,41 @@ export default function ScreenOverlay() {
           padding: "8px 16px", borderRadius: 10, boxShadow: "0 4px 16px rgba(0,0,0,0.4)",
           pointerEvents: "none", display: "flex", gap: 12, alignItems: "center",
         }}>
-          <span>📜 长截图中… {scrollState?.height ?? 0}px</span>
+          <Icon name="scrollShot" size={16} />
+          <span>长截图中… {scrollState?.height ?? 0}px</span>
           <span style={{ color: "#9ca3af" }}>再次按 {shotHotkey} 结束并复制</span>
           {scrollState?.done && (
             <span style={{ color: scrollState.aborted ? "#f87171" : "#4ade80" }}>
-              {scrollState.aborted ? "已中止" : "完成 ✓"}
+              {scrollState.aborted ? "已中止" : "完成"}
             </span>
           )}
         </div>
       )}
 
-      {/* 悬停高亮:UI 元素(细框) 或整窗(粗框) */}
-      {hoverWindow && payload && phase !== "flash" && phase !== "scrolling" && !tool && (
-        <div style={{
-          position: "absolute", left: hoverWindow.x, top: hoverWindow.y,
-          width: hoverWindow.width, height: hoverWindow.height,
-          border: "2px solid #60a5fa",
-          pointerEvents: "none",
+      {preview && payload && (
+        <div data-screenshot-part="smart-selection" style={{
+          position: "absolute", left: preview.rect.x, top: preview.rect.y,
+          width: preview.rect.width, height: preview.rect.height, pointerEvents: "none",
+          boxShadow: "inset 0 0 0 2px #60a5fa, 0 0 0 100vmax rgba(0,0,0,.26)",
         }}>
-          {hoverWindowInfo && (
-            <div style={{
-              position: "absolute", top: -24, left: 0, background: "rgba(37,99,235,0.9)",
-              color: "#fff", fontSize: 12, padding: "2px 8px", borderRadius: 4, whiteSpace: "nowrap",
-            }}>
-              {hoverWindowInfo.app || "未知应用"}
-              {hoverWindowInfo.title ? ` — ${hoverWindowInfo.title.slice(0, 40)}` : ""}
-            </div>
-          )}
+          <div style={{
+            position: "absolute",
+            top: preview.rect.y >= 30 ? -28
+              : preview.rect.y + preview.rect.height + 30 <= logicalSize.h ? preview.rect.height + 4 : 4,
+            left: Math.min(0, Math.max(-preview.rect.x, logicalSize.w - preview.rect.x - 218)),
+            background: "rgba(28,32,40,.94)", color: "#fff", fontSize: 12,
+            padding: "3px 8px", borderRadius: 5, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums",
+          }}>
+            {Math.round(preview.rect.width * payload.scaleFactor)} × {Math.round(preview.rect.height * payload.scaleFactor)}
+            {preview.count > 1 && <span style={{ marginLeft: 10, color: "#bcd6fb" }}>
+              滚轮切换 {preview.level + 1}/{preview.count}
+            </span>}
+          </div>
         </div>
       )}
 
       {/* 区外变暗 */}
-      {sel && (phase === "selecting" || phase === "committed") && (
+      {!preview && sel && (phase === "selecting" || phase === "committed") && (
         <DimMask rect={sel} width={logicalSize.w} height={logicalSize.h} radius={cornerRadius} />
       )}
 
@@ -854,7 +1021,7 @@ export default function ScreenOverlay() {
               onMouseDown={(e) => {
                 if (e.button !== 0 || !sel) return;
                 e.stopPropagation();
-                dragRef.current = { kind: "move", startX: e.clientX, startY: e.clientY, orig: sel };
+                setDrag({ kind: "move", startX: e.clientX, startY: e.clientY, orig: sel });
               }}
             />
           ))}
@@ -870,20 +1037,18 @@ export default function ScreenOverlay() {
               onMouseDown={(e) => {
                 if (e.button !== 0 || !sel) return;
                 e.stopPropagation();
-                dragRef.current = { kind: "resize", startX: e.clientX, startY: e.clientY, orig: sel, handle: h.key };
+                setDrag({ kind: "resize", startX: e.clientX, startY: e.clientY, orig: sel, handle: h.key });
               }}
             />
           ))}
         </>
       )}
 
-      {/* 尺寸徽章(选区左上角,常驻;拖选时显示在选区上方) */}
-      {sel && (phase === "selecting" || phase === "committed") && sel.width > 0 && (
+      {!preview && sel && phase === "selecting" && sel.width > 0 && (
         <div style={{
           position: "absolute",
           left: sel.x,
-          top: phase === "selecting" ? Math.max(0, sel.y - 28) : sel.y - 1,
-          transform: phase === "selecting" ? undefined : "translateY(-100%)",
+          top: Math.max(0, sel.y - 28),
           background: "rgba(37,99,235,0.92)", color: "#fff", fontSize: 12,
           fontFamily: "ui-monospace, monospace",
           padding: "2px 8px", borderRadius: 5, pointerEvents: "none",
@@ -891,6 +1056,25 @@ export default function ScreenOverlay() {
         }}>
           {Math.round(sel.width * (payload?.scaleFactor ?? 1))} × {Math.round(sel.height * (payload?.scaleFactor ?? 1))}
         </div>
+      )}
+
+      {committed && sel && screenshotLayout && !picking && (
+        <SelectionSize rect={sel} bounds={{ width: logicalSize.w, height: logicalSize.h }}
+          scale={payload?.scaleFactor ?? 1} ratio={aspectRatio}
+          avoid={[
+            screenshotLayout.action,
+            {
+              ...screenshotLayout.annotation,
+              y: screenshotLayout.annotation.y - (settingsAbove ? settingsHeight : 0),
+              height: screenshotLayout.annotation.height + settingsHeight,
+            },
+            ...(pickedColor ? [{ x: sel.x, y: sel.y - 30, width: 110, height: 26 }] : []),
+          ]}
+          onApply={(size, ratio) => {
+            setAspectRatio(ratio);
+            applySelection(sel, clampSelectionRect({ ...sel, ...size }, { width: logicalSize.w, height: logicalSize.h }));
+          }}
+        />
       )}
 
       {/* 取色模式/取色结果提示 */}
@@ -911,7 +1095,7 @@ export default function ScreenOverlay() {
       )}
 
       {/* 放大镜(十字/拖选态,悬停窗口时不显示) */}
-      {(phase === "crosshair" || phase === "selecting" || picking) && hover && !hoverWindow && (
+      {magnifier.zoom > 0 && (phase === "crosshair" || phase === "selecting" || picking) && hover && !preview && (
         <Magnifier
           canvasRef={magCanvasRef}
           x={hover.x}
@@ -923,10 +1107,18 @@ export default function ScreenOverlay() {
 
       {/* 标注画布(选区内,确认后常驻) */}
       {committed && (
-        <div
-          ref={annHostRef}
-          style={{ position: "absolute", left: sel!.x, top: sel!.y, width: sel!.width, height: sel!.height, cursor: tool === "select" ? "default" : "crosshair" }}
-        />
+        <div style={{
+          position: "absolute", left: sel!.x, top: sel!.y, width: sel!.width, height: sel!.height,
+          overflow: "hidden", cursor: "move", pointerEvents: picking ? "none" : "auto",
+          background: board === "transparent" ? "repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 16px 16px"
+            : board === "desktop" ? undefined : board,
+        }}>
+          <div ref={annHostRef} style={{
+            position: "absolute", inset: 0,
+            transform: drag.kind === "resize"
+              ? `translate(${drag.orig.x - sel!.x}px, ${drag.orig.y - sel!.y}px)` : undefined,
+          }} />
+        </div>
       )}
 
       {/* 标注工具条(选区下方,确认后默认展开;属性面板随工具) */}
@@ -942,9 +1134,12 @@ export default function ScreenOverlay() {
         >
           <AnnotationToolbar
             editor={annEditor}
+            canUndo={!!annEditor && canUndo}
+            canRedo={!!annEditor && canRedo}
             tool={tool ?? "select"}
             maxWidth={screenshotLayout.annotation.maxWidth}
             overflowMode={screenshotLayout.annotation.mode}
+            settingsAbove={settingsAbove}
             onToolChange={setTool}
             config={annConfig}
             onConfigChange={(p) => setAnnConfig((prev) => ({ ...prev, ...p }))}
@@ -966,6 +1161,9 @@ export default function ScreenOverlay() {
               - SCREENSHOT_LAYOUT.actionRailWidth - SCREENSHOT_LAYOUT.actionPanelGap,
           ))}
           panel={sidePanel}
+          board={board}
+          onBoard={changeBoard}
+          onRefresh={() => void refreshFrame()}
           onPanel={(p) => setSidePanel((cur) => (cur === p ? "none" : p))}
           cornerRadius={cornerRadius}
           onCornerRadiusChange={setCornerRadius}
@@ -974,6 +1172,7 @@ export default function ScreenOverlay() {
           onSave={() => void doSave()}
           onScroll={() => void doScroll()}
           onOcr={() => void runOcr()}
+          onBarcode={() => void runOcr(true)}
           ocrLoading={ocrState?.status === "loading"}
           onPick={startPicking}
           picking={picking}
@@ -1020,10 +1219,10 @@ export default function ScreenOverlay() {
               padding: "13px 16px 12px", borderBottom: "1px solid rgba(255,255,255,0.09)",
               userSelect: "none",
             }}>
-              <Icon name="type" size={17} color="#60a5fa" />
+              <Icon name={scanningCode ? "qrCode" : "ocr"} size={17} color="#60a5fa" />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div id="screenshot-ocr-title" style={{ fontSize: 14, lineHeight: 1.35, fontWeight: 600 }}>
-                  OCR 识别结果
+                  {resultTitle}
                 </div>
                 {ocrState.status === "success" && (
                   <div style={{ marginTop: 3, color: "#969eaa", fontSize: 11.5, fontVariantNumeric: "tabular-nums" }}>
@@ -1034,7 +1233,7 @@ export default function ScreenOverlay() {
               <button
                 type="button"
                 data-screenshot-part="ocr-close"
-                aria-label="关闭 OCR 识别结果（Esc）"
+                aria-label={`关闭 ${resultTitle}（Esc）`}
                 title="关闭（Esc）"
                 onClick={closeOcr}
                 style={{
@@ -1061,14 +1260,14 @@ export default function ScreenOverlay() {
                   }}
                 >
                   <Icon name="spinner" size={18} className="spin" />
-                  <span>正在识别选区文字…</span>
+                  <span>{scanningCode ? "正在识别二维码和条形码…" : "正在识别选区文字…"}</span>
                 </div>
               )}
               {ocrState.status === "success" && (
                 <>
                   <div
                     data-screenshot-part="ocr-result"
-                    aria-label="OCR 识别结果文本"
+                    aria-label={resultTitle + "文本"}
                     aria-live="polite"
                     style={{
                       width: "100%", minHeight: 116, maxHeight: "min(44vh, 420px)",
@@ -1110,7 +1309,7 @@ export default function ScreenOverlay() {
                   }}
                 >
                   <div style={{ color: "#fca5a5", fontSize: 14, fontWeight: 600, userSelect: "none" }}>
-                    OCR 识别失败
+                    {scanningCode ? "识码失败" : "OCR 识别失败"}
                   </div>
                   <div style={{
                     color: "#9ca3af", fontSize: 13, lineHeight: 1.6,
@@ -1146,7 +1345,7 @@ export default function ScreenOverlay() {
                 </OcrButton>
               )}
               {ocrState.status === "error" && (
-                <OcrButton part="ocr-retry" primary onClick={() => void runOcr()}>
+                <OcrButton part="ocr-retry" primary onClick={() => void runOcr(scanningCode)}>
                   重试
                 </OcrButton>
               )}
@@ -1163,15 +1362,20 @@ function ActionBar(props: {
   barRef: (node: HTMLDivElement | null) => void;
   x: number; y: number; side: "right" | "left";
   railMaxHeight: number; panelMaxWidth: number;
-  panel: "none" | "radius";
-  onPanel: (p: "none" | "radius") => void;
+  panel: SidePanel;
+  onPanel: (p: SidePanel) => void;
+  board: Board;
+  onBoard: (mode: Board) => void;
+  onRefresh: () => void;
   cornerRadius: number;
   onCornerRadiusChange: (r: number) => void;
   onCopy: () => void; onPin: () => void; onSave: () => void; onScroll: () => void;
   onOcr: () => void; ocrLoading: boolean;
+  onBarcode: () => void;
   onPick: () => void; picking: boolean; onCancel: () => void;
 }) {
   const { x, y, side, panel } = props;
+  const blank = props.board !== "desktop";
   return (
     // 二级卡片跟随竖栏；竖栏在右时面板在右，竖栏翻到选区左侧时面板在更左侧。
     <div
@@ -1187,23 +1391,36 @@ function ActionBar(props: {
       onMouseDown={(e) => e.stopPropagation()} // 面板/按钮点击不冒泡(滑条不触发重选)
     >
       <FloatingToolRail maxHeight={props.railMaxHeight} dataPart="action-rail">
-        <FloatingToolButton icon="radius" label="圆角" active={panel === "radius"} onClick={() => props.onPanel("radius")} />
-        <FloatingToolButton icon="pipette" label="取色" active={props.picking} onClick={props.onPick} />
-        <FloatingToolButton icon="scrollShot" label="长截图(滚动拼接,结果自动复制)" onClick={props.onScroll} />
+        <FloatingToolButton tooltipPlacement={side} icon="radius" label="圆角" active={panel === "radius"} onClick={() => props.onPanel("radius")} />
+        <FloatingToolButton tooltipPlacement={side} disabled={blank} icon="pipette" label="取色" active={props.picking} onClick={props.onPick} />
+        <FloatingToolButton tooltipPlacement={side} disabled={blank} icon="scrollShot" label="长截图" onClick={props.onScroll} />
         <FloatingToolButton
-          icon="type"
+          tooltipPlacement={side}
+          icon="ocr"
           label="提取文字（OCR）"
           dataPart="ocr-entry"
-          disabled={props.ocrLoading}
+          disabled={blank || props.ocrLoading}
           onClick={props.onOcr}
         />
+        <FloatingToolButton tooltipPlacement={side} disabled={blank} icon="qrCode" label="识别二维码和条形码" onClick={props.onBarcode} />
+        <FloatingToolButton tooltipPlacement={side} disabled={blank} icon="refresh" label="刷新截图" onClick={props.onRefresh} />
+        <FloatingToolButton tooltipPlacement={side} icon="palette" label="画板" active={blank || panel === "board"} onClick={() => props.onPanel("board")} />
         <FloatingToolDivider />
-        <FloatingToolButton icon="copy" label="复制 (Enter / Ctrl+C)" tone="primary" onClick={props.onCopy} />
-        <FloatingToolButton icon="pin" label="贴图置顶" onClick={props.onPin} />
-        <FloatingToolButton icon="save" label="另存为 (Ctrl+S)" tone="success" onClick={props.onSave} />
+        <FloatingToolButton tooltipPlacement={side} icon="copy" label="复制 (Enter / Ctrl+C)" tone="primary" onClick={props.onCopy} />
+        <FloatingToolButton tooltipPlacement={side} icon="pin" label="贴图置顶" onClick={props.onPin} />
+        <FloatingToolButton tooltipPlacement={side} icon="save" label="另存为 (Ctrl+S)" tone="success" onClick={props.onSave} />
         <FloatingToolDivider />
-        <FloatingToolButton icon="x" label="取消 (Esc)" tone="danger" onClick={props.onCancel} />
+        <FloatingToolButton tooltipPlacement={side} icon="x" label="取消 (Esc)" tone="danger" onClick={props.onCancel} />
       </FloatingToolRail>
+      {panel === "board" && (
+        <div style={{ ...sidePanelStyle, gap: 4, padding: 6, maxWidth: props.panelMaxWidth }}>
+          {(Object.keys(backgrounds) as Board[]).map(mode => (
+            <button type="button" key={mode} aria-pressed={props.board === mode}
+              style={{ color: "inherit", background: props.board === mode ? "#3975dd" : "#ffffff0d", padding: "6px 9px", borderRadius: 6, cursor: "pointer", border: 0 }}
+              onClick={() => props.onBoard(mode)}>{backgrounds[mode]}</button>
+          ))}
+        </div>
+      )}
       {panel === "radius" && (
         <RadiusPanel
           value={props.cornerRadius}
@@ -1346,7 +1563,7 @@ function Magnifier({
   return (
     <div
       style={{
-        position: "absolute", left, top: y - size / 2, pointerEvents: "none",
+        position: "absolute", left: Math.max(0, left), top: Math.max(0, Math.min(y - size / 2, innerHeight - size - 14)), pointerEvents: "none",
         background: "rgba(30,32,38,0.95)", borderRadius: 8, padding: 6,
         boxShadow: "0 4px 16px rgba(0,0,0,0.4)", zIndex: 30,
       }}

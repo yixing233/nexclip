@@ -35,6 +35,22 @@ pub(crate) fn normalize_entry_quick_actions(actions: Vec<String>) -> Vec<String>
 
 // ---- 设置项(默认值与旧版一致) ----
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CaptureOptions {
+    pub cursor: bool,
+    pub excluded_apps: Vec<String>,
+    pub pin_corner: String,
+    pub zoom: u8,
+    pub grid: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self { cursor: false, excluded_apps: vec![], pin_corner: String::new(), zoom: 8, grid: false }
+    }
+}
+
 /// Applies only to launches from NexClip. Older versions always used isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,6 +104,7 @@ pub struct Settings {
     /// 自动监听时忽略远程控制/远程桌面应用写入的剪贴板内容
     pub app_filter_enabled: bool,
     pub remote_clipboard_isolation: RemoteClipboardIsolation,
+    pub uu_follow_startup: bool,
     /// 用户自定义的过滤进程名或可执行文件名
     pub custom_filtered_processes: Vec<String>,
     pub auto_paste: bool,
@@ -124,6 +141,7 @@ pub struct Settings {
     pub window_height: f64,
     /// 截图功能开关
     pub screenshot_enabled: bool,
+    pub capture_options: CaptureOptions,
     /// 截图全局热键
     pub hotkey_screenshot: String,
     /// 活屏快捷截图热键(无选区,直接复制)
@@ -132,6 +150,7 @@ pub struct Settings {
     pub hotkey_screenshot_window: String,
     /// 剪贴板图片贴图
     pub hotkey_pin: String,
+    pub hotkey_annotation: String,
     /// 截图另存为的最近目录(空=默认)
     pub screenshot_save_dir: String,
     /// windows | rapidocr | paddleocr
@@ -164,6 +183,7 @@ impl Default for Settings {
             sensitive_clear_delay_seconds: SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS,
             app_filter_enabled: true,
             remote_clipboard_isolation: RemoteClipboardIsolation::default(),
+            uu_follow_startup: false,
             custom_filtered_processes: Vec::new(),
             auto_paste: true,
             notify_enabled: true,
@@ -187,10 +207,12 @@ impl Default for Settings {
             window_width: 0.0,
             window_height: 0.0,
             screenshot_enabled: true,
+            capture_options: CaptureOptions::default(),
             hotkey_screenshot: "F1".into(),
             hotkey_screenshot_screen: "Ctrl+Shift+F".into(),
             hotkey_screenshot_window: "Ctrl+Shift+W".into(),
             hotkey_pin: "F3".into(),
+            hotkey_annotation: "Ctrl+Alt+D".into(),
             screenshot_save_dir: String::new(),
             ocr_engine: "windows".into(),
         }
@@ -319,6 +341,8 @@ pub struct SettingsDto {
     app_filter_enabled: Option<bool>,
     #[serde(rename = "RemoteClipboardIsolation")]
     remote_clipboard_isolation: Option<RemoteClipboardIsolation>,
+    #[serde(rename = "UuFollowStartup")]
+    uu_follow_startup: Option<bool>,
     #[serde(rename = "CustomFilteredProcesses")]
     custom_filtered_processes: Option<Vec<String>>,
     #[serde(rename = "AutoPaste")]
@@ -361,6 +385,8 @@ pub struct SettingsDto {
     window_height: Option<f64>,
     #[serde(rename = "ScreenshotEnabled")]
     screenshot_enabled: Option<bool>,
+    #[serde(rename = "CaptureOptions")]
+    capture_options: Option<CaptureOptions>,
     #[serde(rename = "HotkeyScreenshot")]
     hotkey_screenshot: Option<String>,
     #[serde(rename = "HotkeyScreenshotScreen")]
@@ -369,6 +395,8 @@ pub struct SettingsDto {
     hotkey_screenshot_window: Option<String>,
     #[serde(rename = "HotkeyPin")]
     hotkey_pin: Option<String>,
+    #[serde(rename = "HotkeyAnnotation")]
+    hotkey_annotation: Option<String>,
     #[serde(rename = "ScreenshotSaveDir")]
     screenshot_save_dir: Option<String>,
     #[serde(rename = "OcrEngine")]
@@ -412,6 +440,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
         .unwrap_or(s.sensitive_clear_delay_seconds);
     s.app_filter_enabled = dto.app_filter_enabled.unwrap_or(s.app_filter_enabled);
     s.remote_clipboard_isolation = dto.remote_clipboard_isolation.unwrap_or(s.remote_clipboard_isolation);
+    s.uu_follow_startup = dto.uu_follow_startup.unwrap_or(s.uu_follow_startup);
     s.custom_filtered_processes = {
         let raw: Vec<String> = dto
             .custom_filtered_processes
@@ -458,6 +487,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.window_width = dto.window_width.unwrap_or(s.window_width);
     s.window_height = dto.window_height.unwrap_or(s.window_height);
     s.screenshot_enabled = dto.screenshot_enabled.unwrap_or(s.screenshot_enabled);
+    s.capture_options = dto.capture_options.unwrap_or_default();
     s.hotkey_screenshot = dto.hotkey_screenshot.unwrap_or(s.hotkey_screenshot);
     s.hotkey_screenshot_screen = dto
         .hotkey_screenshot_screen
@@ -466,6 +496,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
         .hotkey_screenshot_window
         .unwrap_or(s.hotkey_screenshot_window);
     s.hotkey_pin = dto.hotkey_pin.unwrap_or(s.hotkey_pin);
+    s.hotkey_annotation = dto.hotkey_annotation.unwrap_or(s.hotkey_annotation);
     s.screenshot_save_dir = dto.screenshot_save_dir.unwrap_or(s.screenshot_save_dir);
     if let Some(engine) = dto.ocr_engine {
         if ["windows", "rapidocr", "paddleocr"].contains(&engine.as_str()) {
@@ -511,6 +542,7 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         )),
         app_filter_enabled: Some(s.app_filter_enabled),
         remote_clipboard_isolation: Some(s.remote_clipboard_isolation),
+        uu_follow_startup: Some(s.uu_follow_startup),
         custom_filtered_processes: Some(s.custom_filtered_processes.clone()),
         auto_paste: Some(s.auto_paste),
         notify_enabled: Some(s.notify_enabled),
@@ -532,10 +564,12 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         window_width: Some(s.window_width),
         window_height: Some(s.window_height),
         screenshot_enabled: Some(s.screenshot_enabled),
+        capture_options: Some(s.capture_options.clone()),
         hotkey_screenshot: Some(s.hotkey_screenshot.clone()),
         hotkey_screenshot_screen: Some(s.hotkey_screenshot_screen.clone()),
         hotkey_screenshot_window: Some(s.hotkey_screenshot_window.clone()),
         hotkey_pin: Some(s.hotkey_pin.clone()),
+        hotkey_annotation: Some(s.hotkey_annotation.clone()),
         screenshot_save_dir: Some(s.screenshot_save_dir.clone()),
         ocr_engine: Some(s.ocr_engine.clone()),
     }
@@ -649,6 +683,7 @@ mod tests {
         let s = dto_to_settings(dto, Settings::default());
         assert_eq!(s.server_url, "http://127.0.0.1:5033");
         assert_eq!(s.hotkey, "Alt+V");
+        assert_eq!(s.hotkey_annotation, "Ctrl+Alt+D");
         assert_eq!(s.max_history, 200);
         assert_eq!(s.ocr_engine, "windows");
         assert_eq!(s.entry_quick_actions, ["copy", "edit", "remark", "star", "paste"]);
@@ -702,6 +737,23 @@ mod tests {
     }
 
     #[test]
+    fn uu_follow_startup_requires_opt_in_and_preserves_clipboard_policy() {
+        let mut settings = settings_from_dto(serde_json::from_str("{}").unwrap());
+        assert!(!settings.uu_follow_startup);
+        for enabled in [true, false] {
+            for isolated in [true, false] {
+                settings.uu_follow_startup = enabled;
+                settings.remote_clipboard_isolation.uu = isolated;
+                let saved = serde_json::to_value(settings_to_dto(&settings)).unwrap();
+                assert_eq!(saved["UuFollowStartup"], enabled);
+                let restored = settings_from_dto(serde_json::from_value(saved).unwrap());
+                assert_eq!(restored.uu_follow_startup, enabled);
+                assert_eq!(restored.remote_clipboard_isolation.uu, isolated);
+            }
+        }
+    }
+
+    #[test]
     fn remote_clipboard_preferences_preserve_existing_restrictions_and_explicit_off() {
         let old = settings_from_dto(serde_json::from_str(r#"{"AppFilterEnabled":false}"#).unwrap());
         assert!(old.remote_clipboard_isolation.uu);
@@ -739,11 +791,13 @@ mod tests {
         s.auth_token = String::new(); // 空令牌不加密
         s.custom_filtered_processes = vec!["mstsc".into()];
         s.max_history = 42;
+        s.hotkey_annotation = "Ctrl+Shift+F9".into();
         let dto = settings_to_dto(&s);
         let json = serde_json::to_string(&dto).unwrap();
         let back: SettingsDto = serde_json::from_str(&json).unwrap();
         let s2 = dto_to_settings(back, Settings::default());
         assert_eq!(s2.max_history, 42);
+        assert_eq!(s2.hotkey_annotation, "Ctrl+Shift+F9");
         assert_eq!(s2.custom_filtered_processes, vec!["mstsc"]);
     }
 

@@ -5,13 +5,14 @@ import Settings from "./pages/Settings";
 import TransferChat from "./pages/TransferChat";
 import LinkToast from "./pages/LinkToast";
 import ScreenOverlay from "./pages/ScreenOverlay";
+import GlobalAnnotation from "./pages/GlobalAnnotation";
 import ScreenPin from "./pages/ScreenPin";
 import PinTools from "./pages/PinTools";
 import MainWindow from "./components/MainWindow";
 
 /// 开发期错误边界:子组件崩溃时直接显示错误,避免整窗白屏无从排查
 class ErrorBoundary extends Component<
-  { children: ReactNode },
+  { children: ReactNode; windowLabel: string },
   { error: Error | null }
 > {
   state = { error: null as Error | null };
@@ -20,6 +21,9 @@ class ErrorBoundary extends Component<
   }
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("页面崩溃:", error, info);
+    if (this.props.windowLabel === "annotation") {
+      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().close());
+    }
   }
   render() {
     if (this.state.error) {
@@ -56,6 +60,8 @@ export default function App({ windowLabel }: { windowLabel: string }) {
         return <Settings />;
       case "toast":
         return <LinkToast />;
+      case "annotation":
+        return <GlobalAnnotation />;
       default:
         // 截图覆盖窗 / 贴图窗 / 贴图工具条(运行时创建,label 前缀匹配)
         if (windowLabel.startsWith("overlay-")) return <ScreenOverlay />;
@@ -65,5 +71,5 @@ export default function App({ windowLabel }: { windowLabel: string }) {
     }
   }, [windowLabel]);
 
-  return <ErrorBoundary>{page}</ErrorBoundary>;
+  return <ErrorBoundary windowLabel={windowLabel}>{page}</ErrorBoundary>;
 }

@@ -29,13 +29,13 @@ export const SCREENSHOT_LAYOUT = {
   margin: 8,
   minSelection: 4,
   actionRailWidth: 44,
-  actionRailHeight: 278,
+  actionRailHeight: 414,
   actionPanelGap: 6,
   actionPanelMaxWidth: 260,
   annotationMaxWidth: 560,
-  annotationNaturalWidth: 507,
+  annotationNaturalWidth: 476,
   annotationHeight: 40,
-  annotationScrollBreakpoint: 520,
+  annotationScrollBreakpoint: 489,
 } as const;
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
@@ -64,11 +64,72 @@ export function clampSelectionRect(
   };
 }
 
+/** 拖角时固定对角，拖边时固定对边中点。两轴共用同一个缩放量，触边时保持比例。 */
+export function resizeWithRatio(
+  rect: ScreenshotRect, handle: string, dx: number, dy: number,
+  ratio: number, bounds: LayoutSize,
+): ScreenshotRect {
+  const sx = handle.includes("w") ? -1 : handle.includes("e") ? 1 : 0;
+  const sy = handle.includes("n") ? -1 : handle.includes("s") ? 1 : 0;
+  const ax = rect.x + rect.width * (1 - sx) / 2;
+  const ay = rect.y + rect.height * (1 - sy) / 2;
+  const available = (anchor: number, direction: number, extent: number) =>
+    direction < 0 ? anchor : direction > 0 ? extent - anchor : 2 * Math.min(anchor, extent - anchor);
+  const maxWidth = Math.min(available(ax, sx, bounds.width), available(ay, sy, bounds.height) * ratio);
+  const desired = !sy || (sx && Math.abs(dx) >= Math.abs(dy * ratio))
+    ? rect.width + sx * dx : (rect.height + sy * dy) * ratio;
+  const minimum = SCREENSHOT_LAYOUT.minSelection;
+  const width = clamp(desired, Math.max(minimum, minimum * ratio), maxWidth);
+  const height = width / ratio;
+  return { x: ax - width * (1 - sx) / 2, y: ay - height * (1 - sy) / 2, width, height };
+}
+
 export function rectsOverlap(a: LayoutRect, b: LayoutRect): boolean {
   return a.x < b.x + b.width
     && a.x + a.width > b.x
     && a.y < b.y + b.height
     && a.y + a.height > b.y;
+}
+
+/** 尺寸标签和卡片优先贴近锚点，空间紧张时比较各个空隙实际遮挡的面积。 */
+export function placeSizePanel(
+  bounds: LayoutSize, size: LayoutSize, selection: LayoutRect,
+  avoid: LayoutRect[], anchor = selection,
+): LayoutRect {
+  const { width, height } = size;
+  const { margin, gap } = SCREENSHOT_LAYOUT;
+  const maxX = Math.max(margin, bounds.width - margin - width);
+  const maxY = Math.max(margin, bounds.height - margin - height);
+  const x0 = clamp(anchor.x, margin, maxX);
+  const y0 = anchor.y - height - gap;
+  const above = { x: x0, y: y0, width, height };
+  if (y0 >= margin && !rectsOverlap(above, selection) && !avoid.some((r) => rectsOverlap(above, r))) {
+    return above;
+  }
+
+  const xs = new Set([x0, margin, maxX]);
+  const ys = new Set([clamp(y0, margin, maxY), margin, maxY]);
+  for (const r of [selection, ...avoid]) {
+    xs.add(clamp(r.x - width - gap, margin, maxX));
+    xs.add(clamp(r.x + r.width + gap, margin, maxX));
+    ys.add(clamp(r.y - height - gap, margin, maxY));
+    ys.add(clamp(r.y + r.height + gap, margin, maxY));
+  }
+  let best = above;
+  let bestScore = Infinity;
+  for (const x of xs) for (const y of ys) {
+    const area = (r: LayoutRect) =>
+      Math.max(0, Math.min(x + width, r.x + r.width) - Math.max(x, r.x)) *
+      Math.max(0, Math.min(y + height, r.y + r.height) - Math.max(y, r.y));
+    const controls = avoid.reduce((total, r) => total + area(r), 0);
+    const distance = Math.hypot(x - x0, y - y0) / (bounds.width + bounds.height + height);
+    const score = (controls ? width * height + controls : 0) + area(selection) + distance;
+    if (score < bestScore) {
+      best = { x, y, width, height };
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
 interface AnnotationInterval {

@@ -1,13 +1,13 @@
-// 标注工具条:严格对齐 flashot src/annotation/Toolbar.tsx。
-// 13 工具(无 select 按钮,再点当前工具回选择态)+ 撤销/重做;
-// 属性面板(PropertyPanel)随工具/选中图形显示在工具条下方:
-// 色板(flashot 10 色) + 笔宽(1-20) + 工具专属模式。
-import { useEffect, useRef, useState } from "react";
-import { Tooltip } from "antd";
+// 截图、贴图和全局批注共用的标注工具条与独立设置条。
+// 再次点击当前工具回到选择态，支持撤销和重做。
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Popover, Tooltip } from "antd";
 import { Icon, type IconName } from "../../icons";
-import { AnnotationEditor, PRESET_COLORS, DEFAULT_CONFIG, type AnnotationConfig, type Tool } from "./editor";
+import { Palette, isColor, TextStyle } from "./Palette";
+import { AnnotationEditor, DEFAULT_CONFIG, type AnnotationConfig, type Tool } from "./editor";
 import { enumLocalFonts, staticFontList, SYSTEM_FONT_VALUE, type FontEntry } from "./fonts";
 import { SCREENSHOT_LAYOUT } from "../../utils/screenshotLayout";
+import ToolDropdown from "./ToolDropdown";
 
 /// flashot TOOLS 顺序与图标(图标为语义名,四库 MAP 提供)
 const TOOLS: { id: Tool; icon: IconName | null; label: string }[] = [
@@ -23,16 +23,33 @@ const TOOLS: { id: Tool; icon: IconName | null; label: string }[] = [
   { id: "marker", icon: null, label: "标号" }, // 数字徽章图标
   { id: "magnifier", icon: "search" as IconName, label: "放大镜" },
   { id: "eraser", icon: "eraser", label: "橡皮" },
-  { id: "measure", icon: "measure", label: "测量" },
 ];
 
 const TOOL_GROUPS = [TOOLS.slice(0, 5), TOOLS.slice(5, 11), TOOLS.slice(11)];
+const DRAWING_GROUPS = [[...TOOL_GROUPS[0], { id: "laser", icon: "laser", label: "激光笔" } as const]];
+
+const penKey = (tool: Tool) => `annotation.pen.${tool}`;
+
+export function rememberedPen(tool: Tool) {
+  const pen = { color: DEFAULT_CONFIG.color, strokeWidth: DEFAULT_CONFIG.strokeWidth };
+  try {
+    const saved = JSON.parse(localStorage.getItem(penKey(tool)) ?? "null");
+    if (isColor(saved?.color)) pen.color = saved.color;
+    if (Number.isInteger(saved?.strokeWidth) && saved.strokeWidth >= 1 && saved.strokeWidth <= 20) {
+      pen.strokeWidth = saved.strokeWidth;
+    }
+  } catch { /* 存储不可用或记录损坏时仍可使用默认画笔。 */ }
+  return pen;
+}
 
 interface Props {
+  drawingOnly?: boolean;
+  dragHandle?: React.ReactNode;
   editor: AnnotationEditor | null;
   tool: Tool;
   maxWidth?: number;
   overflowMode?: "wrap" | "scroll";
+  settingsAbove?: boolean;
   tooltipPlacement?: "top" | "right" | "bottom" | "left";
   canUndo?: boolean;
   canRedo?: boolean;
@@ -46,12 +63,10 @@ interface Props {
 }
 
 export default function AnnotationToolbar({
-  editor, tool, maxWidth = SCREENSHOT_LAYOUT.annotationMaxWidth, overflowMode,
+  editor, tool, maxWidth = SCREENSHOT_LAYOUT.annotationMaxWidth, overflowMode, settingsAbove = false,
   tooltipPlacement = "top", canUndo, canRedo, onUndo, onRedo, onCommit, onCancel,
-  onToolChange, config, onConfigChange,
+  onToolChange, config, onConfigChange, drawingOnly, dragHandle,
 }: Props) {
-  const [, force] = useState(0);
-  const repaint = () => force((n) => n + 1);
   const safeMaxWidth = Math.max(0, maxWidth);
   const layoutMode = overflowMode
     ?? (safeMaxWidth < SCREENSHOT_LAYOUT.annotationScrollBreakpoint ? "scroll" : "wrap");
@@ -67,6 +82,19 @@ export default function AnnotationToolbar({
       return;
     }
     onToolChange(t);
+    const pen = rememberedPen(t);
+    if (pen.color !== config.color || pen.strokeWidth !== config.strokeWidth) onConfigChange(pen);
+  };
+
+  const updateConfig = (patch: Partial<AnnotationConfig>) => {
+    onConfigChange(patch);
+    if (patch.color === undefined && patch.strokeWidth === undefined) return;
+    try {
+      localStorage.setItem(penKey(tool), JSON.stringify({
+        color: patch.color ?? config.color,
+        strokeWidth: patch.strokeWidth ?? config.strokeWidth,
+      }));
+    } catch { /* 忽略存储失败，保留本次修改。 */ }
   };
 
   // flashot:橡皮也有属性(擦除模式);仅 select 无面板
@@ -79,20 +107,15 @@ export default function AnnotationToolbar({
       data-screenshot-part="annotation-toolbar"
       data-layout-mode={layoutMode}
       style={{
-        display: "flex", flexDirection: "column", alignItems: "stretch",
-        width: layoutMode === "scroll" ? safeMaxWidth : undefined,
+        position: "relative", width: layoutMode === "scroll" ? safeMaxWidth : "max-content",
         maxWidth: safeMaxWidth, minWidth: 0, boxSizing: "border-box",
-        overflow: "hidden", borderRadius: 12,
-        background: "rgba(35,37,41,0.98)",
-        border: "1px solid rgba(255,255,255,0.12)",
-        boxShadow: "0 2px 5px rgba(0,0,0,0.18)",
       }}
       onMouseDown={(e) => e.stopPropagation()} // 工具条点击不冒泡到选区逻辑
     >
-      {/* 主工具与次级设置共用一张表面，属性区由细分隔线收纳 */}
       <div
         data-screenshot-part="annotation-toolbar-row"
         style={{
+          ...surfaceStyle,
           ...barStyle,
           maxWidth: "100%",
           boxSizing: "border-box",
@@ -102,7 +125,8 @@ export default function AnnotationToolbar({
         }}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {TOOL_GROUPS.map((group, index) => (
+        {dragHandle}
+        {(drawingOnly ? DRAWING_GROUPS : TOOL_GROUPS).map((group, index) => (
           <div key={group[0].id} style={toolGroupWrapperStyle}>
             {index > 0 && <Divider />}
             <div style={toolGroupStyle}>
@@ -112,6 +136,7 @@ export default function AnnotationToolbar({
                   icon={t.icon}
                   markerNumber={t.id === "marker" ? 1 : undefined}
                   label={t.label}
+                  hint={drawingOnly && t.id === "ellipse" ? "椭圆（按住 Shift 画正圆）" : undefined}
                   active={tool === t.id}
                   onClick={() => handleToolClick(t.id)}
                   tooltipPlacement={tooltipPlacement}
@@ -125,6 +150,9 @@ export default function AnnotationToolbar({
           <div style={toolGroupStyle}>
             <IconBtn name="undo" title="撤销 (Ctrl+Z)" disabled={!undoEnabled} tooltipPlacement={tooltipPlacement} onClick={() => onUndo ? onUndo() : editor?.undo()} />
             <IconBtn name="redo" title="重做 (Ctrl+Shift+Z)" disabled={!redoEnabled} tooltipPlacement={tooltipPlacement} onClick={() => onRedo ? onRedo() : editor?.redo()} />
+            {drawingOnly && (
+              <IconBtn name="trash" title="清空批注" disabled={!editor?.hasShapes()} tooltipPlacement={tooltipPlacement} onClick={() => editor?.clearShapes()} />
+            )}
           </div>
         </div>
         {(onCommit || onCancel) && (
@@ -139,7 +167,7 @@ export default function AnnotationToolbar({
               )}
               {onCancel && (
                 <IconBtn
-                  name="x" title="取消 (Esc)" variant="cancel"
+                  name="x" title={drawingOnly ? "退出批注 (Esc)" : "取消 (Esc)"} variant="cancel"
                   tooltipPlacement={tooltipPlacement} onClick={onCancel}
                 />
               )}
@@ -149,11 +177,13 @@ export default function AnnotationToolbar({
       </div>
       {showPanel && (
         <PropertyPanel
+          key={tool}
           maxWidth={safeMaxWidth}
-          overflowMode={layoutMode}
+          above={settingsAbove}
+          centered={drawingOnly}
           tool={tool}
           config={config}
-          onChange={(p) => { onConfigChange(p); repaint(); }}
+          onChange={updateConfig}
         />
       )}
     </div>
@@ -163,10 +193,11 @@ export default function AnnotationToolbar({
 // ---- 属性面板(flashot PropertyPanel 对齐) ----
 
 function PropertyPanel({
-  maxWidth, overflowMode, tool, config, onChange,
+  maxWidth, above, centered, tool, config, onChange,
 }: {
   maxWidth: number;
-  overflowMode: "wrap" | "scroll";
+  above: boolean;
+  centered?: boolean;
   tool: Tool;
   config: AnnotationConfig;
   onChange: (patch: Partial<AnnotationConfig>) => void;
@@ -175,72 +206,49 @@ function PropertyPanel({
     <div
       data-screenshot-part="annotation-property-panel"
       style={{
-        ...panelStyle,
+        ...surfaceStyle, ...panelStyle,
+        ...(centered ? { left: "50%", transform: "translateX(-50%)" } : {}),
+        gap: tool === "line" || tool === "text" ? 5 : 8,
         maxWidth,
-        minWidth: 0,
-        boxSizing: "border-box",
-        ...(overflowMode === "scroll"
-          ? { width: "100%", flexWrap: "nowrap", overflowX: "auto", overflowY: "hidden" }
-          : {}),
+        [above ? "bottom" : "top"]: "calc(100% + 6px)",
       }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* 色板:flashot 10 色(橡皮/模糊无颜色语义) */}
       {tool !== "eraser" && tool !== "blur" && (
         <>
-          <div style={groupStyle}>
-            {PRESET_COLORS.map((c) => (
-              <button
-                key={c}
-                title={c}
-                onClick={() => onChange({ color: c })}
-                type="button"
-                aria-label={"颜色 " + c}
-                aria-pressed={config.color === c}
-                style={{
-                  width: 24, height: 24, borderRadius: 8, flexShrink: 0,
-                  border: config.color === c ? "1px solid rgba(255,255,255,0.8)" : "1px solid transparent",
-                  background: config.color === c ? "rgba(255,255,255,0.11)" : "transparent",
-                  display: "grid", placeItems: "center", cursor: "pointer", padding: 0,
-                }}
-                className="annotation-toolbar-button"
-              >
-                <span style={{
-                  width: 14, height: 14, borderRadius: 4, background: c,
-                  border: "1px solid rgba(255,255,255,0.18)", boxSizing: "border-box",
-                }} />
-              </button>
-            ))}
-          </div>
+          <Palette color={config.color} change={(color) => onChange({ color })}
+            compact={tool === "rect" || tool === "arrow" || tool === "text" || maxWidth < 435} />
           <DividerV />
         </>
       )}
       {/* 笔宽 1-20(橡皮=擦除范围;模糊无粗细) */}
       {tool !== "blur" && (
-        <div style={groupStyle}>
-          <span style={labelStyle}>{tool === "eraser" ? "擦除范围" : "粗细"}</span>
-          <input
-            type="range" min={1} max={20} value={config.strokeWidth}
-            onChange={(e) => onChange({ strokeWidth: Number(e.target.value) })}
-            style={{ width: 90, accentColor: "#7db5ff", cursor: "pointer" }}
-          />
-          <span style={valueStyle}>{config.strokeWidth}</span>
-        </div>
+        <StrokeWidth
+          label={tool === "eraser" ? "擦除范围" : "粗细"}
+          value={config.strokeWidth}
+          onChange={(strokeWidth) => onChange({ strokeWidth })}
+        />
       )}
 
+      {["draw", "arrow", "rect", "ellipse"].includes(tool) && (
+        <ToolDropdown label="线型" line value={config.shapeLines?.[tool] ?? "solid"}
+          options={[{ v: "solid", label: "实线" }, { v: "dotted", label: "点线" }, { v: "dashed", label: "虚线" }]}
+          onChange={(v) => onChange({ shapeLines: { ...config.shapeLines, [tool]: v } })} />
+      )}
       {tool === "line" && (
         <>
           <DividerV />
-          <Segment
+          <ToolDropdown
             label="线形"
-            options={[{ v: "straight", label: "直线" }, { v: "wavy", label: "波形" }]}
             value={config.lineShape}
+            options={[{ v: "straight", label: "直线" }, { v: "wavy", label: "波形" }]}
             onChange={(v) => onChange({ lineShape: v as AnnotationConfig["lineShape"] })}
           />
-          <Segment
-            label="线型"
-            options={[{ v: "solid", label: "实线" }, { v: "dotted", label: "点线" }, { v: "dashed", label: "虚线" }]}
+          <ToolDropdown
+            label="线型" line
             value={config.lineStyle}
+            options={[{ v: "solid", label: "实线" }, { v: "dotted", label: "点线" }, { v: "dashed", label: "虚线" }]}
             onChange={(v) => onChange({ lineStyle: v as AnnotationConfig["lineStyle"] })}
           />
         </>
@@ -248,18 +256,21 @@ function PropertyPanel({
       {tool === "arrow" && (
         <>
           <DividerV />
-          <Segment
+          <ToolDropdown
             label="箭头"
             options={[{ v: "v-shape", label: "细箭头" }, { v: "filled-triangle", label: "实心箭头" }]}
             value={config.arrowStyle}
             onChange={(v) => onChange({ arrowStyle: v as AnnotationConfig["arrowStyle"] })}
           />
+          <ToolDropdown label="方向" plain value={config.arrowDirection}
+            options={[{ v: "forward", label: "正向" }, { v: "reverse", label: "反向" }, { v: "both", label: "双向" }]}
+            onChange={(v) => onChange({ arrowDirection: v as AnnotationConfig["arrowDirection"] })} />
         </>
       )}
       {(tool === "rect" || tool === "ellipse") && (
         <>
           <DividerV />
-          <Segment
+          <ToolDropdown
             label="填充"
             options={[{ v: "hollow", label: "空心" }, { v: "solid", label: "实心" }]}
             value={config.fill}
@@ -267,19 +278,22 @@ function PropertyPanel({
           />
         </>
       )}
+      {tool === "rect" && (
+        <ToolDropdown label="圆角" plain value={String(config.rectRadius)}
+          options={[0, 4, 8, 12, 16, 24, 36].map(n => ({ v: String(n), label: n ? `圆角 ${n}` : "直角" }))}
+          onChange={(v) => onChange({ rectRadius: Number(v) })} />
+      )}
       {tool === "text" && (
         <>
           <DividerV />
-          <div style={groupStyle}>
-            <span style={labelStyle}>字体</span>
-            <FontSelect value={config.fontFamily} onChange={(v) => onChange({ fontFamily: v })} />
-          </div>
+          <TextStyle config={config} change={onChange} />
+          <FontSelect value={config.fontFamily} onChange={(v) => onChange({ fontFamily: v })} />
           <div style={groupStyle}>
             <span style={labelStyle}>字号</span>
             <input
-              type="range" min={1} max={72} value={config.fontSize}
+              type="range" aria-label="字号" min={1} max={72} value={config.fontSize}
               onChange={(e) => onChange({ fontSize: Number(e.target.value) })}
-              style={{ width: 90, accentColor: "#7db5ff", cursor: "pointer" }}
+              style={{ width: 66, accentColor: "#7db5ff", cursor: "pointer" }}
             />
             <span style={valueStyle}>{config.fontSize}</span>
           </div>
@@ -288,8 +302,12 @@ function PropertyPanel({
       {tool === "blur" && (
         <>
           <DividerV />
-          <Segment
-            label="模式"
+          <ToolDropdown
+            label="模糊形状" value={config.blurShape}
+            options={[{ v: "rect", label: "矩形" }, { v: "circle", label: "椭圆" }]}
+            onChange={(v) => onChange({ blurShape: v as AnnotationConfig["blurShape"] })} />
+          <ToolDropdown
+            label="模糊模式"
             options={[{ v: "mosaic", label: "马赛克" }, { v: "gaussian", label: "高斯" }]}
             value={config.blurMode}
             onChange={(v) => onChange({ blurMode: v as AnnotationConfig["blurMode"] })}
@@ -297,7 +315,7 @@ function PropertyPanel({
           <div style={groupStyle}>
             <span style={labelStyle}>强度</span>
             <input
-              type="range" min={4} max={30} value={config.blurIntensity}
+              type="range" aria-label="强度" min={4} max={30} value={config.blurIntensity}
               onChange={(e) => onChange({ blurIntensity: Number(e.target.value) })}
               style={{ width: 80, accentColor: "#7db5ff", cursor: "pointer" }}
             />
@@ -308,8 +326,8 @@ function PropertyPanel({
       {tool === "highlight" && (
         <>
           <DividerV />
-          <Segment
-            label="方式"
+          <ToolDropdown
+            label="高亮方式"
             options={[{ v: "freehand", label: "手绘" }, { v: "straight", label: "直线" }]}
             value={config.highlightMode}
             onChange={(v) => onChange({ highlightMode: v as AnnotationConfig["highlightMode"] })}
@@ -319,7 +337,7 @@ function PropertyPanel({
       {tool === "spotlight" && (
         <>
           <DividerV />
-          <Segment
+          <ToolDropdown
             label="形状"
             options={[{ v: "rect", label: "矩形" }, { v: "circle", label: "圆形" }]}
             value={config.spotlightShape}
@@ -330,22 +348,11 @@ function PropertyPanel({
       {tool === "eraser" && (
         <>
           <DividerV />
-          <Segment
-            label="模式"
+          <ToolDropdown
+            label="擦除模式"
             options={[{ v: "pixel", label: "像素擦除" }, { v: "stroke", label: "整笔擦除" }]}
             value={config.eraserMode}
             onChange={(v) => onChange({ eraserMode: v as AnnotationConfig["eraserMode"] })}
-          />
-        </>
-      )}
-      {tool === "measure" && (
-        <>
-          <DividerV />
-          <Segment
-            label="方式"
-            options={[{ v: "free", label: "自由" }, { v: "axis", label: "水平/垂直" }]}
-            value={config.measureMode}
-            onChange={(v) => onChange({ measureMode: v as AnnotationConfig["measureMode"] })}
           />
         </>
       )}
@@ -353,36 +360,74 @@ function PropertyPanel({
   );
 }
 
-function Segment({
-  label, options, value, onChange,
-}: {
+function stopControlKey(e: React.KeyboardEvent) {
+  if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+}
+
+function StrokeWidth({ label, value, onChange }: {
   label: string;
-  options: { v: string; label: string }[];
-  value: string;
-  onChange: (v: string) => void;
+  value: number;
+  onChange: (width: number) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const current = useRef({ value, onChange });
+  useLayoutEffect(() => { current.current = { value, onChange }; }, [value, onChange]);
+
+  // React 的 wheel 监听默认是被动的。只在圆点上拦截滚轮，避免窄屏工具栏跟着滚动。
+  useEffect(() => {
+    const node = button.current!;
+    const wheel = (event: WheelEvent) => {
+      if (!event.deltaY) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const state = current.current;
+      const next = Math.max(1, Math.min(20, state.value - Math.sign(event.deltaY)));
+      if (next === state.value) return;
+      state.value = next;
+      state.onChange(next);
+    };
+    node.addEventListener("wheel", wheel, { passive: false });
+    return () => node.removeEventListener("wheel", wheel);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      button.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", close, true);
+    return () => window.removeEventListener("keydown", close, true);
+  }, [open]);
+
   return (
-    <div style={groupStyle} role="group" aria-label={label}>
-      <span style={labelStyle}>{label}</span>
-      <div style={segmentStyle}>
-        {options.map((o) => (
-          <button
-            key={o.v}
-            type="button"
-            className="annotation-toolbar-button"
-            aria-pressed={value === o.v}
-            onClick={() => onChange(o.v)}
-            style={{
-              ...segmentButtonStyle,
-              background: value === o.v ? "rgba(76,137,245,0.95)" : "transparent",
-              color: value === o.v ? "#fff" : "#cbd5e1",
-            }}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-    </div>
+    <Popover
+      trigger="click" placement="bottom" color="#292c31"
+      open={open} onOpenChange={setOpen} destroyOnHidden
+      styles={{ body: { padding: "9px 12px", borderRadius: 10 } }}
+      content={
+        <div className="annotation-width-card" onKeyDown={stopControlKey}>
+          <span>{label}</span>
+          <input
+            type="range" aria-label={label} min={1} max={20} value={value}
+            onChange={(e) => onChange(e.target.valueAsNumber)}
+          />
+          <output>{value} px</output>
+        </div>
+      }
+    >
+      <button
+        ref={button} type="button" className="annotation-toolbar-button annotation-width-dot"
+        aria-label={label} aria-expanded={open} onKeyDown={stopControlKey}
+        title={`${label} ${value} px，滚轮调节，点击展开`}
+      >
+        <span aria-hidden="true" style={{ transform: `scale(${value / 20})` }} />
+      </button>
+    </Popover>
   );
 }
 
@@ -405,40 +450,29 @@ function FontSelect({ value, onChange }: { value: string; onChange: (v: string) 
   }, [loaded]);
 
   return (
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      style={{
-        background: "rgba(255,255,255,0.08)", color: "#e5e7eb", border: "none",
-        borderRadius: 7, fontSize: 12, padding: "4px 7px", cursor: "pointer",
-        colorScheme: "dark", maxWidth: 150,
-      }}
-    >
-      {fonts.map((f) => (
-        <option key={f.id} value={f.id} style={{ background: "#1f2937", color: "#e5e7eb" }}>
-          {f.display}
-        </option>
-      ))}
-    </select>
+    <ToolDropdown font label="字体" value={value} onChange={onChange}
+      options={fonts.map((f) => ({ v: f.id, label: f.display }))} />
   );
 }
 
 function ToolButton({
-  icon, markerNumber, label, active, onClick, tooltipPlacement,
+  icon, markerNumber, label, hint, active, onClick, tooltipPlacement,
 }: {
   icon: IconName | null;
   markerNumber?: number;
   label: string;
+  hint?: string;
   active: boolean;
   onClick: () => void;
   tooltipPlacement: "top" | "right" | "bottom" | "left";
 }) {
   return (
     <Tooltip
-      title={label}
+      title={hint ?? label}
       placement={tooltipPlacement}
       mouseEnterDelay={0.15}
-      styles={{ root: { boxShadow: "0 2px 5px rgba(0,0,0,0.16)" } }}
+      mouseLeaveDelay={0}
+      styles={{ root: { pointerEvents: "none" }, body: { pointerEvents: "none" } }}
     >
       <button
         type="button"
@@ -488,7 +522,8 @@ function IconBtn({ name, title, onClick, disabled, variant = "default", tooltipP
       title={title}
       placement={tooltipPlacement}
       mouseEnterDelay={0.15}
-      styles={{ root: { boxShadow: "0 2px 5px rgba(0,0,0,0.16)" } }}
+      mouseLeaveDelay={0}
+      styles={{ root: { pointerEvents: "none" }, body: { pointerEvents: "none" } }}
     >
       <button
         type="button"
@@ -517,17 +552,20 @@ function IconBtn({ name, title, onClick, disabled, variant = "default", tooltipP
   );
 }
 
+const surfaceStyle: React.CSSProperties = {
+  background: "rgba(35,37,41,0.98)", borderRadius: 11, boxSizing: "border-box",
+  border: "1px solid rgba(255,255,255,0.12)", boxShadow: "0 2px 6px rgba(0,0,0,0.2)",
+};
 const barStyle: React.CSSProperties = {
   display: "flex", alignItems: "center", gap: 2, padding: "4px 5px",
   userSelect: "none",
   flexWrap: "wrap", maxWidth: SCREENSHOT_LAYOUT.annotationMaxWidth,
 };
 const panelStyle: React.CSSProperties = {
-  display: "flex", alignItems: "center", gap: 8, padding: "6px 8px",
-  borderTop: "1px solid rgba(255,255,255,0.08)",
-  background: "rgba(255,255,255,0.035)",
+  position: "absolute", left: 0, width: "max-content",
+  display: "flex", alignItems: "center", padding: "6px 8px",
   color: "#e5e7eb", fontSize: 12,
-  flexWrap: "wrap", maxWidth: SCREENSHOT_LAYOUT.annotationMaxWidth,
+  overflowX: "auto", overflowY: "hidden",
 };
 const groupStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" };
 const toolGroupWrapperStyle: React.CSSProperties = { display: "flex", alignItems: "center", gap: 2, flexShrink: 0 };
@@ -538,15 +576,6 @@ const iconButtonVariants = {
   confirm: { color: "#fff", background: "#3978e8", hoverBackground: "#4a88f2" },
   cancel: { color: "#f28b8b", background: "transparent", hoverBackground: "rgba(242,139,139,0.12)" },
 } as const;
-const segmentStyle: React.CSSProperties = {
-  display: "inline-flex", alignItems: "center", gap: 2, padding: 2,
-  borderRadius: 8, background: "rgba(255,255,255,0.055)",
-};
-const segmentButtonStyle: React.CSSProperties = {
-  border: "none", borderRadius: 6, fontSize: 11, fontWeight: 500,
-  minHeight: 25, padding: "3px 8px", cursor: "pointer",
-  transition: "background-color 120ms ease, color 120ms ease",
-};
 const labelStyle: React.CSSProperties = { color: "#a8adb6", fontSize: 11 };
 const valueStyle: React.CSSProperties = { width: 24, color: "#dce1e8", textAlign: "right", fontSize: 11, fontVariantNumeric: "tabular-nums" };
 const DividerV = () => <div aria-hidden="true" style={{ width: 1, height: 18, background: "rgba(255,255,255,0.1)", flexShrink: 0 }} />;
