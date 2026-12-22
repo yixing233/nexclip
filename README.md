@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版 **2.0.6**，适用于 Windows x64。
-[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.6_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.6.md)
+当前正式版 **2.0.7.1**，适用于 Windows x64。
+[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.7.1_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.7.1.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -28,7 +28,7 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 
 ### 远控软件占用剪贴板
 
-在 NexClip 的 **设置 → 剪贴板 → 远控软件 · 禁用本机剪贴板** 中，**UU 远程、向日葵、ToDesk** 各有一个开关。默认开启，沿用之前的受限启动方式。关闭后，该软件下次从 NexClip 启动时保留普通剪贴板权限。开关会自动保存，切换时不会启动或退出软件。
+在 NexClip 的 **设置 → 剪贴板 → 远控软件** 中，**UU 远程、向日葵、ToDesk** 各有一个「禁用本机剪贴板」开关。默认开启。关闭后，该软件下次从 NexClip 启动时保留普通剪贴板权限。开关会自动保存，切换时不会启动或退出软件。
 
 手动启动时，在设置里点击软件名称旁的 **受限启动** 或 **普通启动**。NexClip 托盘菜单不再提供 UU 启动入口。
 
@@ -39,7 +39,6 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 开关控制下次从 NexClip 启动时的行为。**当前权限看软件名称下方的状态**。启动后、设置窗口重新获得焦点或点击开关左侧的 **刷新** 图标时，NexClip 会只读检查当前主控端的 Windows 窗口站权限。刷新不会启动客户端，也不会更改现有进程的权限。
 
 - **已确认：主控端无本机剪贴板访问权限**：当前检查到的主控端窗口站句柄均不含剪贴板权限。
-- **仅限制剪贴板读写**：UU 交接启动后，主控端仍在 NexClip 创建的 Windows Job Object 中，但没有继承受限窗口站。此时仍可能打开、占用剪贴板。
 - **隔离未生效**：开关已打开，当前主控端仍有访问权限。客户端转交启动且没有继承受限句柄时可能发生这种情况。
 - **暂时读不到**：进程还在初始化、系统不允许查询或权限结果不一致。请稍后刷新。
 
@@ -51,7 +50,9 @@ NexClip 优先从本机注册的 `GameViewerService` 安装路径定位 UU，再
 | [向日葵](https://service.oray.com/question/55153.html) | `Oray\SunLogin\SunloginClient\SunloginClient.exe` 或 `SunLogin\SunloginClient\SunloginClient.exe` |
 | [ToDesk](https://todesk.com/helpcenter/solo-213.html) | `ToDesk\ToDesk.exe` |
 
-受限启动前，NexClip 会先验证 Windows 是否拒绝测试进程打开剪贴板。UU 优先使用同一安装目录的官方启动器，并在创建进程时同时限制窗口站访问和进程树的剪贴板读写。NexClip 只检查最终主控端。重启 NexClip 后，无法再确认此前创建的 Job Object 成员关系，界面仅报告窗口站权限。
+受限启动前，NexClip 会验证 Windows 是否拒绝测试进程打开剪贴板。UU 需要同一安装目录下的官方启动器和主控端。NexClip 只在本次启动交接期间使用 Windows 调试事件，在新主控端执行前取得本次启动参数，按相同路径和参数创建继承受限窗口站的主控端。参数不写入日志或配置。交接阶段不运行未隔离的主控端和崩溃报告子进程。启动完成后主控端不受调试。
+
+UU 受限启动、权限自检和状态检查均内置于 NexClip，随 Windows 客户端一起安装和更新。手动和跟随启动使用同一套权限设置。受限主控端无法自行创建子进程，依赖子进程的部分功能可能受限。若当前 Windows 策略或 UU 版本不支持隔离，NexClip 会取消本次受限启动并提示原因，不会自动改为普通启动。
 
 普通快捷方式、开机自启、被控端和由其他服务独立启动的进程不在限制范围内。NexClip 不会结束远控或强行释放已有的锁。「过滤远程控制应用」只影响历史记录采集。
 
@@ -135,7 +136,7 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.6
+node scripts/publish-direct.mjs --publish 2.0.7.1
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换

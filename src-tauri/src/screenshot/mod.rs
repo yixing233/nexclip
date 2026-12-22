@@ -8,6 +8,7 @@
 //! 乘以 scale_factor 转物理坐标(四舍五入 + clamp 到帧边界)。
 
 pub mod scroll;
+mod overlay;
 pub mod win_block;
 pub mod window_probe;
 pub(crate) mod element_probe;
@@ -244,7 +245,7 @@ pub fn delay_capture(app: &AppHandle, seconds: u64) {
 
 pub fn begin_capture(app: &AppHandle) {
     if DELAY.swap(0, Ordering::SeqCst) != 0 { return; }
-    if scroll::abort_if_scrolling() {
+    if scroll::finish_if_scrolling() {
         return;
     }
     if IN_SESSION.load(Ordering::SeqCst) {
@@ -292,6 +293,7 @@ fn capture_is_current(revision: u64) -> bool {
 
 fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     let t0 = std::time::Instant::now();
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     let frames = capture_frames(crate::capture_options(app).cursor)?;
     log::info!("[截图计时] 截屏: {:?} ({} 显示器)", t0.elapsed(), frames.len());
     if !capture_is_current(revision) {
@@ -339,7 +341,7 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
         let payload = CaptureStartPayload {
             revision,
             monitor_id: f.monitor_id,
-            frame_url: frame_url(f.monitor_id),
+            frame_url: frame_url(f.monitor_id, revision),
             frame_width: f.width,
             frame_height: f.height,
             monitor_x: f.x,
@@ -361,16 +363,13 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
         .map_err(|e| format!("emit screenshot:start 失败: {e}"))?;
     }
 
-    // 隐藏 WebView2 会被后台节流。先显示但保持鼠标穿透，唤醒前端后再接管输入。
+    // 唤醒被节流的 WebView2，所有屏幕绘制完成前保持文档焦点。
     for f in session_frames() {
         if !capture_is_current(revision) {
             return Ok(());
         }
         if let Some(w) = app.get_webview_window(&format!("overlay-{}", f.monitor_id)) {
-            w.set_position(PhysicalPosition::new(f.x, f.y)).map_err(|e| e.to_string())?;
-            w.set_size(PhysicalSize::new(f.width, f.height)).map_err(|e| e.to_string())?;
-            w.set_ignore_cursor_events(true).map_err(|e| e.to_string())?;
-            w.show().map_err(|e| e.to_string())?;
+            overlay::stage(&w, Some(&f))?;
         }
     }
 
@@ -402,32 +401,15 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
             return Ok(());
         }
         if let Some(w) = app.get_webview_window(&format!("overlay-{}", f.monitor_id)) {
-            w.set_ignore_cursor_events(false).map_err(|e| e.to_string())?;
+            overlay::passthrough(&w, false)?;
         }
     }
     log::info!("[截图计时] 可交互: {:?}", t0.elapsed());
-    if let Some(w) = app.get_webview_window(&format!("overlay-{focus_id}")) {
-        for attempt in 0..8 {
-            if w.is_focused().unwrap_or(false) || (attempt > 0 && frames.iter().any(|f| {
-                if f.monitor_id == focus_id {
-                    return false;
-                }
-                app.get_webview_window(&format!("overlay-{}", f.monitor_id))
-                    .is_some_and(|overlay| overlay.is_focused().unwrap_or(false))
-            })) {
-                break;
-            }
-            if !capture_is_current(revision) {
-                return Ok(());
-            }
-            if w.is_visible().unwrap_or(false) {
-                let _ = w.set_focus();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-    }
     if !capture_is_current(revision) {
         return Ok(());
+    }
+    if let Some(w) = app.get_webview_window(&format!("overlay-{focus_id}")) {
+        overlay::focus_if_unchanged(&w, foreground);
     }
     log::info!("[截图计时] 总计(到显示): {:?}", t0.elapsed());
     app.emit("screenshot:revealed", revision).ok();
@@ -445,12 +427,13 @@ pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) 
         let monitor = monitors.iter().find(|m| m.x().ok() == Some(frame.x) && m.y().ok() == Some(frame.y))
             .ok_or("显示器布局已改变，请重新截图")?;
         let cursor = crate::capture_options(&app).cursor;
-        window.hide().map_err(|e| e.to_string())?;
+        overlay::hide(&window)?;
+        let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
         let image = monitor.capture_image();
         if !capture_is_current(revision) { return Err("截图会话已结束".into()); }
-        let _ = window.show();
-        let _ = window.set_focus();
+        overlay::restore(&window)?;
+        overlay::focus_if_unchanged(&window, foreground);
         let mut image = image.map_err(|e| e.to_string())?;
         if image.dimensions() != (frame.width, frame.height) { return Err("分辨率已改变，请重新截图".into()); }
         force_opaque(&mut image);
@@ -465,7 +448,7 @@ pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) 
         let s = session.as_mut().filter(|_| capture_is_current(revision)).ok_or("截图会话已结束")?;
         *s.frames.iter_mut().find(|f| f.monitor_id == monitor_id).ok_or("屏幕不可用")? = frame;
         s.pngs.iter_mut().find(|(id, _)| *id == monitor_id).ok_or("屏幕不可用")?.1 = png;
-        Ok(format!("{}?refresh={}", frame_url(monitor_id), uuid::Uuid::new_v4()))
+        Ok(format!("{}&refresh={}", frame_url(monitor_id, revision), uuid::Uuid::new_v4()))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -569,10 +552,13 @@ pub fn end_session_internal(app: &AppHandle) {
     IN_SESSION.store(false, Ordering::SeqCst);
     win_block::stop_block();
     let rev = REVISION.load(Ordering::SeqCst);
+    let scroll_monitor = scroll::cancel(rev);
     for (label, w) in app.webview_windows() {
         if label.starts_with("overlay-") {
-            let _ = w.set_ignore_cursor_events(false);
-            let _ = w.hide();
+            let _ = overlay::hide(&w);
+            if scroll_monitor.is_some_and(|id| label == format!("overlay-{id}")) {
+                let _ = w.set_content_protected(false);
+            }
         }
     }
     app.emit("screenshot:end", rev).ok();
@@ -580,11 +566,6 @@ pub fn end_session_internal(app: &AppHandle) {
     *PENDING_READY.lock().unwrap_or_else(|p| p.into_inner()) = None;
     READY_CHANGED.notify_all();
     clear_last_payloads();
-}
-
-/// 点所在显示器 id(供长截图事件路由)。
-pub fn monitor_of_point(x: i32, y: i32) -> u32 {
-    monitor_for_point(&session_frames(), x, y)
 }
 
 fn monitor_for_point(frames: &[FrozenFrame], x: i32, y: i32) -> u32 {
@@ -776,16 +757,17 @@ fn flash_overlay(app: &AppHandle, monitor_id: u32, rect: Option<(i32, i32, u32, 
     let payload = FlashPayload { monitor_id, rect, duration_ms: 420, scale_factor: scale };
     let _ = app.emit_to(&label, "screenshot:flash", payload);
     if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.set_ignore_cursor_events(true);
-        let _ = w.show();
+        if let Err(e) = overlay::stage(&w, None) {
+            log::warn!("无法显示截图反馈: {e}");
+            return;
+        }
         let app2 = app.clone();
         let label2 = label.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(520));
             if !in_session() {
                 if let Some(w) = app2.get_webview_window(&label2) {
-                    let _ = w.hide();
-                    let _ = w.set_ignore_cursor_events(false);
+                    let _ = overlay::hide(&w);
                 }
             }
         });
@@ -1009,9 +991,9 @@ fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Stri
 
 // ==================== 自定义协议帧供给与启动预创建 ====================
 
-/// 冻结帧 URL(Windows 下 webview 请求 http://nexclip-frame.localhost/{id})。
-pub fn frame_url(monitor_id: u32) -> String {
-    format!("http://nexclip-frame.localhost/{monitor_id}")
+/// 同一显示器的每次截图使用独立 URL，防止复用上次预览的已解码图片。
+fn frame_url(monitor_id: u32, revision: u64) -> String {
+    format!("http://nexclip-frame.localhost/{monitor_id}?revision={revision}")
 }
 
 /// 贴图 URL。
@@ -1099,6 +1081,12 @@ mod tests {
         let mut img = image::RgbaImage::from_raw(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 127]).unwrap();
         force_opaque(&mut img);
         assert_eq!(img.as_raw(), &[1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn preview_url_identifies_both_screen_and_session() {
+        assert_ne!(frame_url(0, 1), frame_url(0, 2));
+        assert_ne!(frame_url(0, 2), frame_url(1, 2));
     }
 
     #[test]

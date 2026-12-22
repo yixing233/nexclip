@@ -142,6 +142,8 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
         if (cmd === "app_info") return { version: "fixture", os: "Windows" };
         if (cmd === "update_check_state") return null;
         if (cmd === "smart_detect") return state.smartActions[args.text] ?? null;
+        if (cmd === "list_link_browsers") return state.browsers ?? [];
+        if (cmd === "open_link_in_browser" && state.browserError) throw state.browserError;
         if (cmd === "smart_exec" && state.delaySmartExec) {
           await new Promise((resolve) => { state.finishSmartExec = resolve; });
         }
@@ -360,6 +362,81 @@ async function verifyHistoryTools() {
   results.push("Failed searches, batch comparison and merge order, delete/undo, plain-text and numbered paste, and image OCR entry point");
 }
 
+async function verifyFileActions() {
+  const toast = await openPage("toast", 360);
+  await toast.setViewportSize({ width: 360, height: 132 });
+  await toast.waitForFunction(() => [...fixture.listeners.values()].some(l => l.event === "smart-action"));
+  const file = (name) => {
+    const arg = "D:\\资料\\" + name;
+    return { kind: "local_file", title: "打开所在位置 · " + name, subtitle: arg + " (2.4 MB)",
+      primary: { kind: "locate_path", arg }, secondary: { kind: "open_file", arg } };
+  };
+  const open = toast.getByRole("button", { name: "打开文件" });
+  for (const [index, [name, icon]] of [["项目说明.PDF", "file-pdf"], ["预算.xlsx", "file-spreadsheet"], ["README", "file"]].entries()) {
+    await toast.evaluate(payload => fixture.emit("smart-action", payload), { ...file(name), toastRevision: index + 1 });
+    await open.locator(".lucide-" + icon).waitFor();
+    assert.equal(await toast.locator(".link-toast-primary .lucide-folder-open").count(), 1);
+  }
+  await open.click();
+  assert.deepEqual(await toast.evaluate(() => fixture.calls.find(c => c.cmd === "smart_exec").args.action), file("README").secondary);
+  await toast.close();
+
+  const history = await openPage();
+  await history.evaluate(action => { fixture.smartActions[fixture.history[0].text] = action; }, file("项目说明.pdf"));
+  await history.locator('.entry-card[data-id="160"]').click({ button: "right" });
+  await history.getByRole("menuitem", { name: "打开文件" }).locator(".lucide-file-pdf").waitFor();
+  assert.equal(await history.getByRole("menuitem", { name: "打开所在位置" }).locator(".lucide-folder-open").count(), 1);
+  await history.close();
+  results.push("File actions show type-specific icons and a generic fallback, with separate folder and open actions");
+}
+
+async function verifyLinkBrowsers() {
+  const page = await openPage("toast", 360);
+  await page.setViewportSize({ width: 360, height: 132 });
+  await page.waitForFunction(() => [...fixture.listeners.values()].some((listener) => listener.event === "smart-action"));
+  const show = (revision, kind = "url") => page.evaluate(([toastRevision, kind]) => {
+    fixture.emit("smart-action", { kind, toastRevision, title: "访问 example.org",
+      subtitle: "https://example.org/" + "article/".repeat(20),
+      primary: { kind: kind === "url" ? "open_url" : "open_path", arg: "https://example.org/" } });
+  }, [revision, kind]);
+  await show(1, "local_folder");
+  await page.getByText("打开所在位置").waitFor();
+  assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "list_link_browsers")), false);
+  await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    canvas.getContext("2d").fillRect(0, 0, 32, 32);
+    fixture.browsers = ["Edge", "Firefox", "Chrome", "Quark", "A", "B", "C", "D", "E"].map((name, i) =>
+      ({ id: "client-" + i, name, isDefault: i === 0, icon: i === 1 ? null : canvas.toDataURL() }));
+  });
+  await show(2);
+  const icons = page.getByRole("group", { name: "选择浏览器" });
+  await icons.waitFor();
+  await icons.hover();
+  assert.equal(await icons.getByRole("button").count(), 9);
+  assert.equal(await icons.locator("img").count(), 8);
+  assert.ok(await icons.getByRole("button", { name: "使用 Edge 打开（默认）" }).isVisible());
+  assert.ok(await icons.evaluate(el => el.scrollWidth > el.clientWidth && el.scrollHeight === el.clientHeight));
+  const primary = page.getByRole("button", { name: "打开链接", exact: true });
+  const box = await primary.boundingBox();
+  assert.ok(box.width >= 95 && box.x + box.width <= 360 && box.y + box.height < 132);
+  await page.evaluate(() => { fixture.browserError = "浏览器已不可用"; });
+  await icons.getByRole("button", { name: "使用 Firefox 打开" }).click();
+  await page.getByRole("alert").getByText(/浏览器已不可用/).waitFor();
+  assert.ok(await primary.isEnabled());
+  await page.evaluate(() => { fixture.browserError = null; });
+  await icons.getByRole("button", { name: "使用 E 打开", exact: true }).click();
+  await icons.waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "open_link_in_browser").map(c => c.args)),
+    [{ browserId: "client-1", revision: 2 }, { browserId: "client-8", revision: 2 }]);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "hide_toast").length), 1);
+  await show(3, "local_folder");
+  await page.getByText("打开所在位置").waitFor();
+  assert.equal(await icons.count(), 0);
+  await page.close();
+  results.push("Browser choices stay in one row on web links only, keep the default action and handle launch errors");
+}
+
 async function verifyToastReplacement() {
   const page = await openPage("toast", 360);
   await page.waitForFunction(() => [...fixture.listeners.values()].some((listener) => listener.event === "smart-action"));
@@ -450,6 +527,10 @@ async function verifyRemoteClipboard() {
   const launches = () => page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "launch_remote_client")
     .map(({ args }) => args));
   const follow = page.getByRole("switch", { name: "UU 远程跟随 NexClip 启动", exact: true });
+  const group = page.locator(".settings-group").filter({ has: uu });
+  await group.getByRole("switch", { name: "UU 远程跟随 NexClip 启动", exact: true }).waitFor();
+  await group.getByText(/后台受限启动 UU，隔离失败则取消启动/).waitFor();
+  assert.equal(await group.getByText("禁用本机剪贴板", { exact: true }).count(), 3);
   for (const row of [uu, sun, desk]) await row.getByText(/未找到主控端/).waitFor();
   assert.equal(await follow.isChecked(), false);
   await follow.click();
@@ -468,6 +549,7 @@ async function verifyRemoteClipboard() {
     window.dispatchEvent(new Event("focus"));
   });
   await launch("UU 远程").waitFor();
+  await uu.getByText(/无法确认剪贴板隔离时会取消启动/).waitFor();
   await page.evaluate(() => { fixture.remoteStatus.uu = "running"; });
   await launch("UU 远程").click();
   await uu.getByText(/暂时读不到/).waitFor();
@@ -527,9 +609,6 @@ async function verifyRemoteClipboard() {
   await page.evaluate(() => fixture.completeLaunch.uu());
   await uu.getByText(/隔离未生效：主控端仍有本机剪贴板访问权限/).waitFor();
   await uu.getByText(/从 UU 托盘退出/).waitFor();
-  await page.evaluate(() => { fixture.remoteStatus.uu = "limited"; });
-  await refresh("UU 远程").click();
-  await uu.getByText(/仅限制剪贴板读写，主控端仍可能占用剪贴板/).waitFor();
   assert.equal(await launch("UU 远程").count(), 0);
   assert.equal(await uu.getByText(/已确认/).count(), 0);
   const beforeRefresh = await launches();
@@ -539,7 +618,7 @@ async function verifyRemoteClipboard() {
   await refresh("UU 远程").click();
   await uu.getByText(/暂时读不到/).waitFor();
   assert.equal(await uu.getByText(/隔离未生效/).count(), 0);
-  results.push("UU distinguishes full access, read/write limits and unknown status after handoff");
+  results.push("UU distinguishes full access and unknown status after handoff");
   await page.evaluate(() => {
     fixture.remoteQueryError.uu = "检查主控端运行状态失败";
     fixture.remoteStatus.todesk = "running";
@@ -815,6 +894,8 @@ async function verifyAll() {
   await verifySyncPerformance();
   await verifyAppIcons();
   await verifyGlobalAnnotation();
+  await verifyFileActions();
+  await verifyLinkBrowsers();
   await verifyToastReplacement();
   await verifyHistoryTools();
   await verifyHistoryWithoutFilters();
@@ -1223,6 +1304,11 @@ async function verifyAll() {
 
 try {
   if (process.argv.includes("--sync-performance")) await verifySyncPerformance();
+  else if (process.argv.includes("--file-actions")) await verifyFileActions();
+  else if (process.argv.includes("--link-browsers")) {
+    await verifyLinkBrowsers();
+    await verifyToastReplacement();
+  }
   else if (process.argv.includes("--remote-clipboard")) await verifyRemoteClipboard();
   else if (process.argv.includes("--app-icons")) await verifyAppIcons();
   else if (process.argv.includes("--annotation")) {

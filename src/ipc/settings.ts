@@ -75,7 +75,7 @@ export const remoteClients = [
   { id: "todesk", name: "ToDesk" },
 ] as const;
 export type RemoteClient = (typeof remoteClients)[number]["id"];
-export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted" | "limited";
+export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted";
 
 export function remoteClipboardStatus(client: RemoteClient) {
   return invoke<RemoteClipboardStatus>("remote_clipboard_status", { client });

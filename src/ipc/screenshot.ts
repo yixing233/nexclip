@@ -46,10 +46,9 @@ export interface FlashPayload {
 
 /// 长截图进度载荷
 export interface ScrollProgress {
-  rounds: number;
+  revision: number;
   height: number;
-  done: boolean;
-  aborted: boolean;
+  status: "tracking" | "unaligned" | "limit" | "unavailable" | "saving" | "copyFailed";
 }
 
 export async function screenshotOverlayReady(revision: number, monitorId: number): Promise<void> {
@@ -72,14 +71,12 @@ export async function screenshotCopy(
   rect: ScreenshotRect,
   annotationPng: string | null,
   cornerRadius?: number,
-  background?: string,
 ): Promise<void> {
   await invoke("screenshot_copy", {
     monitorId,
     rect,
     annotationPng,
     cornerRadius: cornerRadius ?? 0,
-    background,
   });
 }
 
@@ -88,14 +85,12 @@ export async function screenshotSave(
   rect: ScreenshotRect,
   annotationPng: string | null,
   cornerRadius?: number,
-  background?: string,
 ): Promise<string | null> {
   return invoke<string | null>("screenshot_save", {
     monitorId,
     rect,
     annotationPng,
     cornerRadius: cornerRadius ?? 0,
-    background,
   });
 }
 
@@ -103,13 +98,11 @@ export async function screenshotPin(
   monitorId: number,
   rect: ScreenshotRect,
   annotationPng: string | null,
-  background?: string,
 ): Promise<void> {
   await invoke("screenshot_pin", {
     monitorId,
     rect,
     annotationPng,
-    background,
   });
 }
 
@@ -120,12 +113,13 @@ export async function screenshotOcr(
   return invoke<string>("screenshot_ocr", { monitorId, rect });
 }
 
-/// 长截图(选区固定滚动拼接,结果入剪贴板)
+/// 固定选区，手动向下滚动，截图热键结束并复制。
 export async function scrollCaptureStart(
+  revision: number,
   monitorId: number,
   rect: ScreenshotRect,
 ): Promise<void> {
-  await invoke("scroll_capture_start", { monitorId, rect, annotationPng: null });
+  await invoke("scroll_capture_start", { revision, monitorId, rect });
 }
 
 /// 活屏快捷截图(无选区)

@@ -913,6 +913,8 @@ pub fn run() {
             commands::sync_rename_device,
             commands::sync_devices_refresh,
             commands::smart_detect,
+            platform::browsers::list_link_browsers,
+            platform::browsers::open_link_in_browser,
             commands::get_netdisk_clients,
             commands::smart_exec,
             commands::chat_query,

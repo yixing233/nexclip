@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rustc-env=NEXCLIP_VERSION={public}");
     println!("cargo:rerun-if-changed=icons/icon.ico");
     println!("cargo:rerun-if-changed=src/platform/remote_clipboard.hpp");
+    println!("cargo:rerun-if-changed=src/platform/uu_handoff.hpp");
     println!("cargo:rerun-if-changed=src/platform/station_access.hpp");
     println!("cargo:rerun-if-changed=src/platform/remote_clipboard.cpp");
     cc::Build::new()

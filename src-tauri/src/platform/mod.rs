@@ -9,6 +9,7 @@
 
 pub mod app_icon;
 pub mod autostart;
+pub mod browsers;
 pub mod hotkey;
 pub mod monitor;
 pub mod paste;

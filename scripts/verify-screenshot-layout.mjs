@@ -342,6 +342,95 @@ async function openSizeCard(page, outside = true) {
 }
 
 try {
+  for (const mode of ["截图", "贴图", "全局批注"]) {
+    const pin = mode === "贴图";
+    const viewport = pin ? { width: 640, height: 160 } : { width: 920, height: 680 };
+    const page = mode === "截图" ? await openOverlay(920, 680, 1)
+      : await openMockPage(pin ? "pin-tools-palette" : "annotation", { viewport }, {
+        pinTools: { revision: 1, visible: true, editing: true, scaleMenuOpen: false },
+      });
+    const button = name => page.getByRole("button", { name, exact: true });
+    if (mode === "截图") await selectRect(page, [100, 90], [680, 420]);
+    if (pin) await waitForPinToolsReady(page);
+    await button(mode === "全局批注" ? "激光笔" : "直线").click();
+    await button("自定义调色板").click();
+    const card = page.locator(".annotation-style-card");
+    await card.waitFor();
+    assert.equal(await card.getByRole("textbox").count(), 0, "color selection must not require a hex field");
+    await settleLayout(page);
+    assertInside(await bounds(page, ".annotation-style-card"), viewport.width, viewport.height, mode);
+    if (mode === "截图") {
+      const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
+      assertNoOverlap(await bounds(page, ".annotation-style-card"), selection, "palette clears the screenshot");
+    }
+    assert.ok(await card.evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth));
+    const hue = await page.getByRole("slider", { name: "色相" }).boundingBox();
+    await page.mouse.click(hue.x + hue.width / 2, hue.y + hue.height / 2);
+    const plane = await page.getByRole("slider", { name: "饱和度与明度" }).boundingBox();
+    await dragMouse(page, plane.x + 10, plane.y + 5, plane.x + plane.width / 2, plane.y + plane.height / 2);
+    const chosen = await page.locator(".annotation-palette button[aria-pressed=true]").getAttribute("aria-label");
+    const color = chosen.slice("颜色 ".length);
+    assert.match(color, /^#(?:3.|4.)(?:7.|8.)(?:7.|8.)$/, "dragging in the cyan region picks a muted teal");
+    if (pin) {
+      const colors = await page.evaluate(() => fixture.calls.filter(c => c.args.event === "pin:annotation-config")
+        .map(c => c.args.payload.color).filter(Boolean));
+      assert.equal(colors.length, 2, "send one patch per gesture to the pinned image");
+      assert.equal(colors.at(-1), color);
+    }
+    await button("添加").click();
+    assert.equal(await button("选择 " + color).getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await card.waitFor({ state: "hidden" });
+    assert.equal(await button(chosen).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.evaluate(() => fixture.calls.some(c =>
+      c.cmd === "screenshot_cancel" || c.cmd === "plugin:window|close")), false);
+    passed.push(mode + "调色板支持拖动选色、收藏和 Esc 收起");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(960, 680, 1);
+    await selectRect(page, [340, 155], [820, 620]);
+    const selected = await bounds(page, '[data-screenshot-part="selection-border"]');
+    const button = name => page.getByRole("button", { name, exact: true });
+    const outside = async selector => {
+      const box = page.locator(selector).first();
+      await box.waitFor();
+      await box.evaluate(el => Promise.all((el.closest(".ant-popover, .ant-tooltip") ?? el)
+        .getAnimations().map(a => a.finished)));
+      await settleLayout(page);
+      const r = await bounds(page, selector);
+      assertInside(r, 960, 680, selector);
+      assertNoOverlap(r, selected, selector);
+    };
+    await button("直线").hover();
+    await outside(".ant-tooltip-inner");
+    await button("直线").click();
+    await outside('[data-screenshot-part="annotation-toolbar-row"]');
+    await outside('[data-screenshot-part="annotation-property-panel"]');
+    for (const [opener, selector] of [
+      [button("自定义调色板"), ".annotation-style-card"],
+      [button("粗细"), ".annotation-width-card"],
+      [page.getByRole("combobox", {name: "线型"}), ".annotation-options"],
+    ]) {
+      await opener.click();
+      await outside(selector);
+      await page.keyboard.press("Escape");
+      await page.locator(selector).waitFor({ state: "hidden" });
+    }
+    await button("文字").click();
+    await button("文字背景与描边").click();
+    for (const field of ["背景", "描边"]) {
+      await button("自定义" + field + "色").click();
+      await outside(".annotation-spectrum");
+      await page.getByRole("slider", { name: "饱和度与明度" }).click();
+      await button("返回").click();
+    }
+    assert.equal(await page.getByRole("slider", { name: "描边宽度" }).inputValue(), "2");
+    passed.push("底部空间不足时工具栏、属性、提示、颜色和文字样式避开选区");
+    await page.close();
+  }
+
   {
     const page = await openOverlay(1024, 720, 102, 1.5);
     const smart = '[data-screenshot-part="smart-selection"]';
@@ -394,12 +483,17 @@ try {
     await page.getByRole("button", { name: "刷新截图" }).click();
     await page.locator('img[src*="frame-refresh"]').waitFor({ timeout: 4000 });
     assert.deepEqual(await bounds(page, ".konvajs-content"), initial);
-    await page.getByRole("button", { name: "画板", exact: true }).click();
-    await page.getByRole("button", { name: "透明", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "画板", exact: true }).count(), 0);
+    assert.equal(await page.locator('[data-screenshot-part="action-rail"] [data-action="palette"]').count(), 0);
     await page.keyboard.press("Control+s");
     const saved = await page.evaluate(() => fixture.calls.find(c => c.cmd === "screenshot_save")?.args);
-    assert.equal(saved.background, "transparent");
+    assert.ok(!Object.hasOwn(saved, "background"));
     assert.ok(saved.annotationPng?.startsWith("data:image/png"));
+    await page.getByRole("button", { name: "贴图置顶", exact: true }).click();
+    const pinned = await page.evaluate(() => fixture.calls.find(c => c.cmd === "screenshot_pin")?.args);
+    assert.ok(!Object.hasOwn(pinned, "background"));
+    assert.deepEqual(pinned.rect, saved.rect);
+    assert.ok(pinned.annotationPng?.startsWith("data:image/png"));
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "复用上次选区" }).click();
     await page.locator(".konvajs-content").waitFor();
@@ -409,9 +503,9 @@ try {
     await dragMouse(page, 90, 130, 510, 400);
     await page.keyboard.up("Control");
     const copied = await page.evaluate(() => fixture.calls.find(c => c.cmd === "screenshot_copy")?.args);
-    assert.equal(copied.background, "desktop");
+    assert.ok(!Object.hasOwn(copied, "background"));
     assert.deepEqual(copied.rect, { x: 90, y: 130, width: 420, height: 270 });
-    passed.push("逐层选取、刷新保留标注、透明画板导出、重用选区及 Ctrl 直接复制");
+    passed.push("逐层选取、刷新保留标注、原图保存和贴图、重用选区及 Ctrl 直接复制");
     await page.close();
   }
   {
@@ -469,6 +563,8 @@ try {
     await action("crop");
     await page.locator("[data-pin-region]").waitFor();
     await dragMouse(page,480,360,160,120);
+    assertNoOverlap(await bounds(page, ".pin-region-controls"),
+      { left: 160, top: 120, right: 480, bottom: 360 }, "crop controls clear pin region");
     await page.keyboard.press("Enter");
     await page.waitForFunction(()=>fixture.calls.some(c=>c.cmd==="pin_transform"));
     assert.deepEqual(await page.evaluate(()=>fixture.calls.find(c=>c.cmd==="pin_transform").args.region),[.25,.25,.75,.75]);
@@ -561,14 +657,14 @@ try {
     const tool = (name) => page.getByRole("button", { name, exact: true }).click();
     const pen = async (color, size) => {
       assert.equal(await page.getByRole("button", { name: "颜色 " + color }).getAttribute("aria-pressed"), "true");
-      assert.ok((await page.getByRole("button", { name: "粗细" }).getAttribute("title")).startsWith("粗细 " + size + " px"));
+      assert.ok((await page.getByRole("button", { name: "粗细" }).getAttribute("aria-description")).startsWith(size + " px"));
     };
     await selectRect(page, [100, 90], [680, 420]);
     await tool("画笔");
     await tool("颜色 #0099ff");
     await page.getByRole("button", { name: "粗细" }).hover();
     await page.mouse.wheel(0, -120);
-    await page.waitForFunction(() => document.querySelector(".annotation-width-dot")?.title.includes("5 px"));
+    await page.waitForFunction(() => document.querySelector(".annotation-width-dot")?.getAttribute("aria-description")?.includes("5 px"));
     await tool("箭头");
     await pen("#ff0000", 4);
     await tool("颜色 #ffcc00");
@@ -690,6 +786,8 @@ try {
     assert.equal(await tip.evaluate((el) => getComputedStyle(el).pointerEvents), "none");
     await page.getByRole("button", { name: "取色", exact: true }).click({ timeout: 2000 });
     await page.getByText("点击屏幕任意位置取色").waitFor({ timeout: 2000 });
+    assertNoOverlap(await bounds(page, ".selection-color-tip"),
+      await bounds(page, '[data-screenshot-part="selection-border"]'), "color tip clears selection");
     passed.push(`长截图提示位于竖栏外侧 (${side})，可直接点击上一项取色`);
     await page.close();
   }
@@ -707,7 +805,7 @@ try {
     assert.ok(await panel.evaluate((p) => p.scrollWidth <= p.clientWidth), "line controls fit 440px");
     await dot.hover();
     await page.mouse.wheel(0, -120);
-    await page.waitForFunction(() => document.querySelector(".annotation-width-dot").title.includes("5 px"));
+    await page.waitForFunction(() => document.querySelector(".annotation-width-dot").getAttribute("aria-description").includes("5 px"));
     await dot.click();
     await slider.waitFor();
     assert.equal(await slider.inputValue(), "5");

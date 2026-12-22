@@ -1,7 +1,7 @@
 // 截图、贴图和全局批注共用的标注工具条与独立设置条。
 // 再次点击当前工具回到选择态，支持撤销和重做。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Popover, Tooltip } from "antd";
+import { EditorPopover as Popover, EditorTooltip as Tooltip } from "./EditorPopup";
 import { Icon, type IconName } from "../../icons";
 import { Palette, isColor, TextStyle } from "./Palette";
 import { AnnotationEditor, DEFAULT_CONFIG, type AnnotationConfig, type Tool } from "./editor";
@@ -407,6 +407,7 @@ function StrokeWidth({ label, value, onChange }: {
   return (
     <Popover
       trigger="click" placement="bottom" color="#292c31"
+      hint={`${label} ${value} px，滚轮调节，点击展开`}
       open={open} onOpenChange={setOpen} destroyOnHidden
       styles={{ body: { padding: "9px 12px", borderRadius: 10 } }}
       content={
@@ -423,7 +424,7 @@ function StrokeWidth({ label, value, onChange }: {
       <button
         ref={button} type="button" className="annotation-toolbar-button annotation-width-dot"
         aria-label={label} aria-expanded={open} onKeyDown={stopControlKey}
-        title={`${label} ${value} px，滚轮调节，点击展开`}
+        aria-description={`${value} px，滚轮调节，点击展开`}
       >
         <span aria-hidden="true" style={{ transform: `scale(${value / 20})` }} />
       </button>

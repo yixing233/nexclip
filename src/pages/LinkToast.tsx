@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Tooltip } from "antd";
 import { Icon, type IconName } from "../icons";
-import { hideToast, smartExec, type SmartAction, type SmartActionSpec } from "../ipc/chat";
+import { FileTypeIcon } from "../components/FileTypeIcon";
+import {
+  hideToast, listLinkBrowsers, openLinkInBrowser, smartExec,
+  type LinkBrowser, type SmartAction, type SmartActionSpec,
+} from "../ipc/chat";
+import { imageSrc } from "../ipc/history";
 import { subscribeEvent } from "../ipc/events";
 import {
   DEFAULT_TOAST_SECONDS,
@@ -13,7 +18,14 @@ import {
 import { useTextOverflow } from "../utils/useTextOverflow";
 import "./LinkToast.css";
 
-type ActionRole = "primary" | "secondary";
+type ActionRole = "primary" | "secondary" | `browser:${string}`;
+
+function BrowserIcon({ browser }: { browser: LinkBrowser }) {
+  const [failed, setFailed] = useState(false);
+  return browser.icon && !failed
+    ? <img src={imageSrc(browser.icon)} alt="" width={20} height={20} draggable={false} onError={() => setFailed(true)} />
+    : <Icon name="globe" size={18} />;
+}
 
 interface ActiveCard {
   action: SmartAction;
@@ -97,6 +109,8 @@ export default function LinkToast() {
   const [displaySeconds, setDisplaySeconds] = useState(DEFAULT_TOAST_SECONDS);
   const [hovered, setHovered] = useState(false);
   const [pending, setPending] = useState<PendingAction | null>(null);
+  const [browsers, setBrowsers] = useState<LinkBrowser[]>([]);
+  const refreshBrowsersAt = useRef(0);
 
   const cardRef = useRef<ActiveCard | null>(null);
   const pendingRef = useRef<PendingAction | null>(null);
@@ -199,6 +213,20 @@ export default function LinkToast() {
   const busyRole = card && pending?.revision === card.revision ? pending.role : null;
   const paused = hovered || busyRole != null;
   const activeRevision = card?.revision ?? 0;
+  const isWebLink = card?.action.kind === "url" && card.action.primary.kind === "open_url";
+
+  useEffect(() => {
+    if (!isWebLink || Date.now() < refreshBrowsersAt.current) return;
+    // The toast window stays mounted between copies. Share one lookup across rapid replacements.
+    refreshBrowsersAt.current = Infinity;
+    void listLinkBrowsers().then((items) => {
+      setBrowsers(items);
+      refreshBrowsersAt.current = Date.now() + 60_000;
+    }).catch(() => {
+      setBrowsers([]);
+      refreshBrowsersAt.current = Date.now() + 5_000;
+    });
+  }, [isWebLink, activeRevision]);
 
   useEffect(() => {
     if (!activeRevision || paused) return;
@@ -221,10 +249,10 @@ export default function LinkToast() {
     return () => window.cancelAnimationFrame(frame);
   }, [activeRevision, paused, closeCard, paintProgress]);
 
-  const runAction = async (spec: SmartActionSpec, role: ActionRole) => {
+  const runAction = async (role: ActionRole) => {
     const active = cardRef.current;
     if (
-      !active ||
+      !active || active.revision !== card?.revision ||
       activeRevisionRef.current !== active.revision ||
       pendingRef.current?.revision === active.revision
     ) {
@@ -239,8 +267,13 @@ export default function LinkToast() {
     }
 
     try {
-      await smartExec(spec);
+      if (role === "primary" || role === "secondary") {
+        await smartExec(active.action[role]!);
+      } else {
+        await openLinkInBrowser(role.slice("browser:".length), revision);
+      }
     } catch (error) {
+      if (role.startsWith("browser:")) refreshBrowsersAt.current = 0;
       if (activeRevisionRef.current !== revision || cardRef.current?.revision !== revision) {
         return;
       }
@@ -338,12 +371,36 @@ export default function LinkToast() {
       )}
 
       <div className="link-toast-actions">
+        {isWebLink && browsers.length > 0 && (
+          <div className="link-toast-browsers" role="group" aria-label="选择浏览器"
+            onWheel={(event) => {
+              if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY;
+            }}
+          >
+            {browsers.map((browser) => {
+              const label = `使用 ${browser.name} 打开${browser.isDefault ? "（默认）" : ""}`;
+              const role = `browser:${browser.id}` as const;
+              return (
+                <Tooltip key={browser.id} title={label} placement="top" mouseEnterDelay={0.3}>
+                  <button type="button" className="link-toast-browser"
+                    aria-label={label} aria-busy={busyRole === role} disabled={busyRole != null}
+                    onClick={() => void runAction(role)}
+                  >
+                    {busyRole === role
+                      ? <Icon name="spinner" size={16} className="link-toast-spin" />
+                      : <BrowserIcon key={browser.icon} browser={browser} />}
+                  </button>
+                </Tooltip>
+              );
+            })}
+          </div>
+        )}
         <button
           type="button"
           className="link-toast-action link-toast-primary"
           disabled={busyRole != null}
           aria-busy={busyRole === "primary"}
-          onClick={() => void runAction(action.primary, "primary")}
+          onClick={() => void runAction("primary")}
         >
           {busyRole === "primary" ? (
             <Icon name="spinner" size={13} className="link-toast-spin" />
@@ -360,10 +417,12 @@ export default function LinkToast() {
             className="link-toast-action link-toast-secondary"
             disabled={busyRole != null}
             aria-busy={busyRole === "secondary"}
-            onClick={() => void runAction(secondary, "secondary")}
+            onClick={() => void runAction("secondary")}
           >
             {busyRole === "secondary" ? (
               <Icon name="spinner" size={12} className="link-toast-spin" />
+            ) : secondary.kind === "open_file" ? (
+              <FileTypeIcon fileName={secondary.arg} size={16} />
             ) : (
               <Icon name={actionIcon(secondary, action)} size={12} />
             )}

@@ -1,4 +1,4 @@
-// Shared by the embedded launcher and the standalone UU utility.
+// Linked into the NexClip desktop client and its native regression test.
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -7,6 +7,8 @@
 #include <shellapi.h>
 #include <ole2.h>
 #include <strsafe.h>
+#include <exception>
+#include <thread>
 #include "station_access.hpp"
 
 #pragma comment(lib, "user32.lib")
@@ -68,7 +70,13 @@ public:
 
 enum class LaunchMode { Manual, Probe, UuAutoRun };
 
-HANDLE createClientProcess(const wchar_t* path, LaunchMode mode, STARTUPINFOW& startup, bool restricted) {
+enum class Policy { Normal, StationOnly, UuLauncher, UuController };
+
+HANDLE createClientProcess(const wchar_t* path, LaunchMode mode, STARTUPINFOW& startup,
+                           Policy policy, wchar_t* handoff = nullptr) {
+    const bool restricted = policy != Policy::Normal;
+    const bool controller = policy == Policy::UuController;
+    const bool launcher = policy == Policy::UuLauncher;
     PROCESS_INFORMATION child{};
     const bool probe = mode == LaunchMode::Probe;
     const wchar_t* argument = probe ? probeArg : L"";
@@ -89,43 +97,44 @@ HANDLE createClientProcess(const wchar_t* path, LaunchMode mode, STARTUPINFOW& s
     auto separator = wcsrchr(directory, L'\\');
     if (!separator) throw Failure{L"程序路径无效", ERROR_BAD_PATHNAME};
     *separator = L'\0';
-    const DWORD flags = (restricted ? EXTENDED_STARTUPINFO_PRESENT : 0) | (probe ? CREATE_NO_WINDOW : 0);
-    if (!CreateProcessW(path, command, nullptr, nullptr, restricted, flags,
+    const DWORD flags = (restricted ? EXTENDED_STARTUPINFO_PRESENT : 0) | (probe ? CREATE_NO_WINDOW : 0) |
+                        ((controller || launcher) ? CREATE_SUSPENDED : 0) | (launcher ? DEBUG_PROCESS : 0);
+    if (!CreateProcessW(path, handoff ? handoff : command, nullptr, nullptr, restricted, flags,
                         nullptr, directory, &startup, &child))
         throw Failure{probe ? L"启动自检进程失败" : L"启动远控主控端失败", GetLastError()};
-    CloseHandle(child.hThread);
+    Handle thread{child.hThread};
+    if (controller || launcher) {
+        // Verify our own suspended child before its entry point runs. Never
+        // terminate an existing controller or a process found by name.
+        PROCESS_MITIGATION_CHILD_PROCESS_POLICY childPolicy{};
+        if (stationAccess(child.hProcess) != ClipboardAccess::Denied ||
+            (controller && (!GetProcessMitigationPolicy(child.hProcess, ProcessChildProcessPolicy, &childPolicy, sizeof(childPolicy)) ||
+                            !childPolicy.NoChildProcessCreation)) ||
+            ResumeThread(thread.value) != 1) {
+            TerminateProcess(child.hProcess, ERROR_ACCESS_DENIED);
+            CloseHandle(child.hProcess);
+            throw Failure{L"无法确认 UU 剪贴板隔离，已取消受限启动", 0};
+        }
+    }
     return child.hProcess;
 }
 
-// UU can start a new controller without inheriting any handles. Install the
-// job at process creation so that handoff still carries read/write limits.
-// A job alone cannot prevent OpenClipboard, so never report it as Restricted.
-HANDLE clipboardJob() {
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!job) throw Failure{L"创建 UU 剪贴板限制失败", GetLastError()};
-    JOBOBJECT_BASIC_UI_RESTRICTIONS limits{
-        JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-    };
-    if (!SetInformationJobObject(job, JobObjectBasicUIRestrictions, &limits, sizeof(limits))) {
-        const auto error = GetLastError();
-        CloseHandle(job);
-        throw Failure{L"设置 UU 剪贴板读写限制失败", error};
-    }
-    return job;
-}
-
-HANDLE launch(const wchar_t* path, LaunchMode mode, bool restricted, HANDLE job = nullptr) {
-    if (!restricted) {
+HANDLE launch(const wchar_t* path, LaunchMode mode, Policy isolation, wchar_t* handoff = nullptr) {
+    if (isolation == Policy::Normal) {
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
-        return createClientProcess(path, mode, startup, false);
+        return createClientProcess(path, mode, startup, isolation);
     }
     Station station;
     if (!station.value) throw Failure{L"打开受限窗口站失败", GetLastError()};
-    Attributes attributes(job ? 2 : 1);
-    if (job && !UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                                           &job, sizeof(job), nullptr, nullptr))
-        throw Failure{L"应用 UU 剪贴板读写限制失败", GetLastError()};
+    const bool strictUu = isolation == Policy::UuController;
+    Attributes attributes(strictUu ? 2 : 1);
+    // A second process could reconnect to WinSta0 with full access. Do not
+    // fall back to a job's read/write limits: those still allow OpenClipboard.
+    DWORD policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    if (strictUu && !UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                                                &policy, sizeof(policy), nullptr, nullptr))
+        throw Failure{L"系统不支持阻止 UU 转交启动，已取消受限启动", GetLastError()};
     if (!UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    &station.value, sizeof(station.value), nullptr, nullptr))
         throw Failure{L"指定要继承的窗口站失败", GetLastError()};
@@ -137,7 +146,7 @@ HANDLE launch(const wchar_t* path, LaunchMode mode, bool restricted, HANDLE job 
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.lpDesktop = desktop;
     startup.lpAttributeList = attributes.list;
-    return createClientProcess(path, mode, startup.StartupInfo, true);
+    return createClientProcess(path, mode, startup.StartupInfo, isolation, handoff);
 }
 
 // Exercise a GUI thread with OLE, both with and without a window handle.
@@ -166,11 +175,11 @@ int probeChild() {
     return result;
 }
 
-void verifyLaunch(HANDLE job = nullptr) {
+void verifyLaunch(bool strictUu = false) {
     wchar_t self[MAX_PATH];
     DWORD size = GetModuleFileNameW(nullptr, self, MAX_PATH);
     if (!size || size >= MAX_PATH) throw Failure{L"获取自检程序路径失败", GetLastError()};
-    Handle probe{launch(self, LaunchMode::Probe, true, job)};
+    Handle probe{launch(self, LaunchMode::Probe, strictUu ? Policy::UuController : Policy::StationOnly)};
     DWORD result = 0;
     const DWORD wait = WaitForSingleObject(probe.value, 5000);
     if (wait == WAIT_TIMEOUT) throw Failure{L"剪贴板权限自检超时，已取消启动", WAIT_TIMEOUT};
@@ -181,9 +190,9 @@ void verifyLaunch(HANDLE job = nullptr) {
 
 // Values are shared with remote_clipboard.rs. Running means we can detect the
 // client but cannot establish its clipboard rights from the current snapshot.
-enum Status { Ready, Missing, Running, Starting, Restricted, Failed, Unrestricted, Limited };
+enum Status { Ready, Missing, Running, Starting, Restricted, Failed, Unrestricted };
 
-Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath, HANDLE job = nullptr) {
+Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session))
         throw Failure{L"查询当前会话失败", GetLastError()};
@@ -212,10 +221,7 @@ Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath, HANDLE
         const auto access = stationAccess(process.value);
         if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT || access == ClipboardAccess::Unknown)
             return Running;
-        BOOL member = FALSE;
-        if (job && !IsProcessInJob(process.value, job, &member)) return Running;
-        const Status current = access == ClipboardAccess::Denied ? Restricted :
-                               member ? Limited : Unrestricted;
+        const Status current = access == ClipboardAccess::Denied ? Restricted : Unrestricted;
         if (result != Ready && result != current) return Running;
         result = current;
     } while (Process32NextW(processes.value, &entry));
@@ -297,6 +303,8 @@ bool findClient(Client id, wchar_t (&client)[MAX_PATH], wchar_t* entry = nullptr
     return false;
 }
 
+#include "uu_handoff.hpp"
+
 struct LockGuard {
     SRWLOCK* lock;
     ~LockGuard() { if (lock) ReleaseSRWLockExclusive(lock); }
@@ -305,19 +313,27 @@ struct LockGuard {
 // Wait for the GUI to initialize or an early relaunch to finish. Neither the
 // original process's survival nor a matching PID proves a permission grant.
 Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path, bool restricted,
-                     HANDLE job = nullptr) {
+                     bool strictUu = false) {
+    if (strictUu) {
+        // Only this handle belongs to our new controller. The startup worker
+        // has already exited and the original, untrusted handoff never ran.
+        WaitForInputIdle(initial, 5000);
+        for (int sample = 0; sample < 3; ++sample) {
+            if (WaitForSingleObject(initial, 250) != WAIT_TIMEOUT)
+                throw Failure{L"UU 主程序已退出，未转为普通启动", 0};
+            if (stationAccess(initial) != ClipboardAccess::Denied) {
+                TerminateProcess(initial, ERROR_ACCESS_DENIED);
+                throw Failure{L"无法验证 UU 主控端权限，已停止本次启动", 0};
+            }
+        }
+        return runningStatus(spec, path);
+    }
     const DWORD wait = WaitForSingleObject(initial, restricted ? 5000 : 1000);
     if (wait == WAIT_FAILED) throw Failure{L"检查主控端运行状态失败", GetLastError()};
     const auto deadline = GetTickCount64() + 4000;
-    Status previous = Ready;
     for (;;) {
-        const auto status = runningStatus(spec, path, job);
-        // UU can briefly expose the inherited station before the controller
-        // finishes initialization. Confirm the result in a second snapshot.
-        if (status == Restricted || status == Limited || status == Unrestricted) {
-            if (!job || status == previous) return status;
-        }
-        previous = status;
+        const auto status = runningStatus(spec, path);
+        if (status == Restricted || status == Unrestricted) return status;
         if (GetTickCount64() >= deadline) {
             if (status != Ready) return Running;
             DWORD exitCode = 0;
@@ -332,10 +348,9 @@ Status clientStatus(Client id, bool start, bool restricted, bool autoRun) {
     struct ClientLocks {
         SRWLOCK launch = SRWLOCK_INIT;
         SRWLOCK state = SRWLOCK_INIT;
-        Handle job{};
     };
     static ClientLocks locks[ClientCount];
-    auto& [launchLock, stateLock, job] = locks[id];
+    auto& [launchLock, stateLock] = locks[id];
     const auto& spec = clients[id];
     // Coalesce simultaneous launches from startup and settings. A read-only
     // query must never swallow a real launch request.
@@ -345,22 +360,19 @@ Status clientStatus(Client id, bool start, bool restricted, bool autoRun) {
     LockGuard state{&stateLock};
     wchar_t client[MAX_PATH], entry[MAX_PATH];
     if (!findClient(id, client, start ? entry : nullptr)) return Missing;
-    const Status current = runningStatus(spec, client, job.value);
+    const Status current = runningStatus(spec, client);
     if (!start || current != Ready) return current;
-    if (job.value) {
-        CloseHandle(job.value);
-        job.value = nullptr;
-    }
+    const bool strictUu = restricted && id == Uu;
     if (restricted) {
-        if (id == Uu) job.value = clipboardJob();
-        verifyLaunch(job.value);
+        verifyLaunch(strictUu);
         // The client may have started automatically while the probe was running.
         const Status rechecked = runningStatus(spec, client);
         if (rechecked != Ready) return rechecked;
     }
     const auto mode = autoRun && id == Uu ? LaunchMode::UuAutoRun : LaunchMode::Manual;
-    Handle initial{launch(entry, mode, restricted, job.value)};
-    return observeLaunch(initial.value, spec, client, restricted, job.value);
+    Handle initial{strictUu ? launchIsolatedUu(entry, client, mode)
+                            : launch(entry, mode, restricted ? Policy::StationOnly : Policy::Normal)};
+    return observeLaunch(initial.value, spec, client, restricted, strictUu);
 }
 
 int checkedStatus(Client id, bool start, wchar_t* message, size_t capacity, bool restricted = true,

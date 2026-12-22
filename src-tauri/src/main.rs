@@ -10,10 +10,10 @@ fn main() {
         .as_deref()
         .and_then(|s| s.to_str())
     {
-        Some("--nexclip-remote-probe" | "--nexclip-uu-probe") => {
+        Some("--nexclip-remote-probe") => {
             std::process::exit(remote_clipboard::probe())
         }
-        Some("--nexclip-remote-self-test" | "--nexclip-uu-self-test") => {
+        Some("--nexclip-remote-self-test") => {
             std::process::exit(remote_clipboard::self_test())
         }
         Some("--nexclip-clipboard-read") => {

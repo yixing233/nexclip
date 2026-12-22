@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.7"
+version = "2.0.7+1"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -65,6 +65,7 @@ windows = { version = "0.58", features = [
     "implement",
 ] }
 windows-core = "0.58"
+winreg = "0.56"
 xcap = "0.9"
 base64 = "0.22"
 sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util"] }

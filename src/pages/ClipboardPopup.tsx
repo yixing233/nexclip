@@ -1542,13 +1542,15 @@ function EntryCard({
             { type: "divider" },
             {
               key: "smart-primary",
-              icon: <Icon name="externalLink" size={13} />,
+              icon: <Icon name={smart.primary.kind === "locate_path" || smart.primary.kind === "open_path" ? "folderOpen" : "externalLink"} size={13} />,
               label: smartActionLabel(smart.primary, smart.title),
             },
             ...(smart.secondary
               ? [{
                   key: "smart-secondary",
-                  icon: <Icon name="copy" size={13} />,
+                  icon: smart.secondary.kind === "open_file"
+                    ? <FileTypeIcon fileName={smart.secondary.arg} size={15} />
+                    : <Icon name="copy" size={13} />,
                   label: smartActionLabel(smart.secondary, smart.title, true),
                 }]
               : []),

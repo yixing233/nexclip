@@ -69,7 +69,6 @@ pub enum RemoteStatus {
     Starting,
     Restricted,
     Unrestricted,
-    Limited,
 }
 
 fn query(client: RemoteClient, request: Request, restricted: bool) -> Result<RemoteStatus, String> {
@@ -91,7 +90,6 @@ fn query(client: RemoteClient, request: Request, restricted: bool) -> Result<Rem
         3 => Ok(RemoteStatus::Starting),
         4 => Ok(RemoteStatus::Restricted),
         6 => Ok(RemoteStatus::Unrestricted),
-        7 => Ok(RemoteStatus::Limited),
         _ => {
             let len = message
                 .iter()
@@ -137,8 +135,15 @@ pub(crate) fn start_uu_if_enabled(app: &AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let client = RemoteClient::Uu;
         match query(client, Request::UuAutoRun, restricted) {
+            Ok(RemoteStatus::Unrestricted | RemoteStatus::Running) if restricted => {
+                crate::notify(&app, &app.state::<Arc<Mutex<AppState>>>(), "UU 剪贴板隔离未确认",
+                    "请先从 UU 托盘退出主控端，再从 NexClip 设置中受限启动。");
+            }
             Ok(status) => log::info!("UU 远程跟随启动检查结果: {status:?}"),
-            Err(error) => log::warn!("UU 远程跟随启动失败: {error}"),
+            Err(error) => {
+                log::warn!("UU 远程跟随启动失败: {error}");
+                crate::notify(&app, &app.state::<Arc<Mutex<AppState>>>(), "UU 远程跟随启动失败", &error);
+            }
         }
         let _ = app.emit("remote-clipboard-changed", client);
     });

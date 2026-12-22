@@ -49,6 +49,21 @@ export async function getNetdiskClients(): Promise<NetdiskClient[]> {
   return invoke<NetdiskClient[]>("get_netdisk_clients");
 }
 
+export interface LinkBrowser {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  icon: string | null;
+}
+
+export function listLinkBrowsers(): Promise<LinkBrowser[]> {
+  return invoke<LinkBrowser[]>("list_link_browsers");
+}
+
+export function openLinkInBrowser(browserId: string, revision: number): Promise<void> {
+  return invoke("open_link_in_browser", { browserId, revision });
+}
+
 export async function smartExec(action: SmartActionSpec): Promise<void> {
   await invoke("smart_exec", { action });
 }

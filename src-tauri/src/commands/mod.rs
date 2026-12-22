@@ -2464,7 +2464,6 @@ fn screenshot_crop(
     annotation_png: Option<&[u8]>,
     adjustments: Option<&crate::screenshot::Adjustments>,
     corner_radius: u32,
-    background: Option<&str>,
 ) -> Result<image::RgbaImage, String> {
     let sess = crate::screenshot::session_frames_public();
     let frame = sess
@@ -2475,18 +2474,7 @@ fn screenshot_crop(
     if phys.2 == 0 || phys.3 == 0 {
         return Err("选区为空".into());
     }
-    let mut img = match background {
-        None | Some("desktop") => crate::screenshot::crop_rgba(&frame, phys).ok_or("裁剪失败")?,
-        Some(mode) => {
-            let color = match mode {
-                "transparent" => [0; 4],
-                "white" => [255; 4],
-                "black" => [0, 0, 0, 255],
-                _ => return Err("未知画板背景".into()),
-            };
-            image::RgbaImage::from_pixel(phys.2, phys.3, image::Rgba(color))
-        }
-    };
+    let mut img = crate::screenshot::crop_rgba(&frame, phys).ok_or("裁剪失败")?;
     if let Some(adj) = adjustments {
         crate::screenshot::apply_adjustments(&mut img, adj);
     }
@@ -2532,7 +2520,6 @@ pub async fn screenshot_copy(
     annotation_png: Option<String>,
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
-    background: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ann = annotation_png
@@ -2551,7 +2538,6 @@ pub async fn screenshot_copy(
             ann.as_deref(),
             adjustments.as_ref(),
             corner_radius.unwrap_or(0),
-            background.as_deref(),
         )?;
         let png = crate::screenshot::encode_png(&img)?;
         crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png }, 5000)
@@ -2572,7 +2558,7 @@ pub async fn screenshot_ocr(
     let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
     drop(state);
     tauri::async_runtime::spawn_blocking(move || {
-        let img = screenshot_crop(monitor_id, &rect, None, None, 0, None)?;
+        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
         let png = crate::screenshot::encode_png(&img)?;
         crate::clipboard_tools::ocr_png(&engine, &png)
             .map_err(|error| format!("截图 OCR 失败: {error}"))
@@ -2591,12 +2577,17 @@ pub fn screenshot_save(
     annotation_png: Option<String>,
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
-    background: Option<String>,
 ) -> Result<Option<String>, String> {
     let ann = annotation_png.as_deref().and_then(|s| {
         if s.is_empty() { None } else { Some(decode_data_url(s)) }
     }).transpose()?;
-    let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), adjustments.as_ref(), corner_radius.unwrap_or(0), background.as_deref())?;
+    let img = screenshot_crop(
+        monitor_id,
+        &rect,
+        ann.as_deref(),
+        adjustments.as_ref(),
+        corner_radius.unwrap_or(0),
+    )?;
     let last_dir = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         guard.settings.screenshot_save_dir.clone()
@@ -2624,15 +2615,14 @@ pub fn screenshot_save(
     Ok(Some(path))
 }
 
-/// 选区确认 → 长截图:覆盖窗点击穿透 + 滚动拼接,结果自动入剪贴板。
+/// 选区确认后由用户滚动页面，再按截图热键才复制。
 #[tauri::command]
 pub fn scroll_capture_start(
     app: AppHandle,
+    revision: u64,
     monitor_id: u32,
     rect: ScreenshotRect,
-    _annotation_png: Option<String>,
 ) -> Result<(), String> {
-    use tauri::Manager;
     let sess = crate::screenshot::session_frames_public();
     let frame = sess
         .into_iter()
@@ -2642,15 +2632,7 @@ pub fn scroll_capture_start(
     if phys.2 == 0 || phys.3 == 0 {
         return Err("选区为空".into());
     }
-    // 选区显示器本地物理坐标 → 虚拟桌面物理坐标
-    let vx = frame.x + phys.0 as i32;
-    let vy = frame.y + phys.1 as i32;
-    // 覆盖窗点击穿透(滚动要落到下层窗口)
-    if let Some(w) = app.get_webview_window(&format!("overlay-{monitor_id}")) {
-        let _ = w.set_ignore_cursor_events(true);
-    }
-    crate::screenshot::scroll::start(app, (frame.x, frame.y), (vx, vy, phys.2, phys.3));
-    Ok(())
+    crate::screenshot::scroll::start(app, revision, frame, phys)
 }
 
 /// 活屏快捷截图(热键也能触发;命令供前端/未来托盘用)。
@@ -2675,7 +2657,6 @@ pub async fn screenshot_pin(
     monitor_id: u32,
     rect: ScreenshotRect,
     annotation_png: Option<String>,
-    background: Option<String>,
 ) -> Result<(), String> {
     log::info!("贴图开始: monitor={monitor_id} rect={:?}", (rect.x, rect.y, rect.width, rect.height));
     let ann = annotation_png.as_deref().and_then(|s| {
@@ -2698,7 +2679,7 @@ pub async fn screenshot_pin(
     let pin_id = uuid::Uuid::new_v4().simple().to_string();
     let pin_id_task = pin_id.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32), String> {
-        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0, background.as_deref())?;
+        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0)?;
         let path = crate::screenshot::pin_path(&pin_id_task);
         let png = crate::screenshot::encode_png(&img)?;
         std::fs::write(&path, png).map_err(|e| format!("贴图缓存写入失败: {e}"))?;
@@ -3552,13 +3533,11 @@ fn calculate_pin_tools_rail_bounds(
     let visible_pin_right = pin_right.clamp(work_left, work_right);
     let right_space = (work_right - visible_pin_right).max(0) as u32;
     let left_space = (visible_pin_left - work_left).max(0) as u32;
-    let min_visible_width = (44.0 * scale_factor).round() as u32;
-
-    let (x, width) = if right_space >= min_visible_width {
-        (visible_pin_right, requested_width.min(right_space))
-    } else if left_space >= min_visible_width {
-        let width = requested_width.min(left_space);
-        (visible_pin_left - width as i32, width)
+    // 透明区域还要容纳提示和调整面板，不能只按 44px 的按钮栏判断。
+    let (x, width) = if right_space >= requested_width {
+        (visible_pin_right, requested_width)
+    } else if left_space >= requested_width {
+        (visible_pin_left - requested_width as i32, requested_width)
     } else {
         return calculate_pin_tools_bounds(
             pin_position,
@@ -3631,6 +3610,31 @@ fn calculate_pin_tools_bounds(
     } else {
         (44.0 * scale_factor).round() as u32
     };
+    // 上下均放不下时先尝试两侧。编辑器至少保留可滚动工具条和调色板所需的宽度。
+    if editing && below_space.max(above_space) < requested_height {
+        let left = (visible_pin_left - work_left) as u32;
+        let right = (work_right - visible_pin_right) as u32;
+        let side_width = left.max(right).min(requested_width);
+        let min_width = min_left_aligned_width.min(requested_width);
+        let width = side_width.max(min_width);
+        let side_overlap = width - side_width;
+        let vertical_overlap = requested_height - below_space.max(above_space);
+        if side_width >= min_width
+            || u64::from(side_overlap) * u64::from(requested_height)
+                < u64::from(vertical_overlap) * u64::from(requested_width)
+        {
+            let x = if right >= left { visible_pin_right } else { visible_pin_left - width as i32 };
+            return (
+                PhysicalPosition::new(
+                    x.clamp(work_left, work_right - width as i32),
+                    visible_pin_top.min(work_bottom - requested_height as i32),
+                ),
+                PhysicalSize::new(width, requested_height),
+            );
+        }
+        let y = if below_space >= above_space { work_bottom - requested_height as i32 } else { work_top };
+        return (PhysicalPosition::new(pin_left, y), PhysicalSize::new(requested_width, requested_height));
+    }
     let (x, width) = if available_right >= min_left_aligned_width {
         (pin_left, requested_width.min(available_right))
     } else {
@@ -3810,6 +3814,35 @@ mod pin_tools_layout_tests {
 
         assert_eq!(position, PhysicalPosition::new(0, 700));
         assert_eq!(size, PhysicalSize::new(160, 300));
+    }
+
+    #[test]
+    fn rail_reserves_tip_width_on_the_other_side() {
+        let (position, size) = calculate_pin_tools_rail_bounds(
+            PhysicalPosition::new(400, 100),
+            PhysicalSize::new(530, 400),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1000, 800),
+            1.0,
+            false,
+        );
+        assert_eq!(position, PhysicalPosition::new(240, 100));
+        assert_eq!(size, PhysicalSize::new(160, 256));
+    }
+
+    #[test]
+    fn tall_pin_uses_side_space_for_the_editor_instead_of_a_thin_strip() {
+        let (position, size) = calculate_pin_tools_bounds(
+            PhysicalPosition::new(-1200, 30),
+            PhysicalSize::new(1100, 1000),
+            PhysicalPosition::new(-1920, 0),
+            PhysicalSize::new(1920, 1080),
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(size, PhysicalSize::new(640, 160));
+        assert_eq!(position, PhysicalPosition::new(-1840, 30));
     }
 
     #[test]

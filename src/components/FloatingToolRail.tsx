@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Tooltip } from "antd";
+import { EditorTooltip as Tooltip } from "./annotation/EditorPopup";
 import { Icon, type IconName } from "../icons";
 
 type FloatingToolRailProps = {

@@ -216,6 +216,7 @@ export default function TransferChat() {
   const [offerBusyId, setOfferBusyId] = useState<string | null>(null);
   const autoSaveStartedRef = useRef<Set<string>>(new Set());
 
+  const deviceBarRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   // 是否跟随到底部:用户上滑查看历史后不再强制拉回
@@ -704,6 +705,22 @@ export default function TransferChat() {
       });
     }
   };
+
+  // 仅在设备栏溢出时转换纵向滚轮，触控板横滑和缩放交给 WebView。
+  useEffect(() => {
+    const bar = deviceBarRef.current;
+    if (!bar) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      if (bar.scrollWidth <= bar.clientWidth) return;
+      event.preventDefault();
+      const step = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? bar.clientWidth : 1;
+      bar.scrollLeft += event.deltaY * step;
+    };
+    bar.addEventListener("wheel", onWheel, { passive: false });
+    return () => bar.removeEventListener("wheel", onWheel);
+  }, []);
 
   // 首次进入与在线状态刷新；设备事件和定时刷新同步更新状态。
   useEffect(() => {
@@ -1207,7 +1224,7 @@ export default function TransferChat() {
           </Tooltip>
         </Popconfirm>
         <span className="transfer-toolbar-divider" />
-        <div className="device-chip-bar">
+        <div className="device-chip-bar" ref={deviceBarRef}>
           <button
             type="button"
             className={`device-chip device-chip-all${allDevices ? " active" : ""}`}

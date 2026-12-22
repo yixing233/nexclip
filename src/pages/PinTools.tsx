@@ -304,7 +304,7 @@ export default function PinTools() {
   if (!pinId) return null;
 
   const editToolbarMaxWidth = Math.min(600, Math.max(0, viewport.width - 16));
-  const editToolbarOverflowMode = editToolbarMaxWidth < 300 ? "scroll" : "wrap";
+  const editToolbarOverflowMode = editToolbarMaxWidth < 540 ? "scroll" : "wrap";
 
   return (
     <div

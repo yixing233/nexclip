@@ -29,7 +29,7 @@ export const SCREENSHOT_LAYOUT = {
   margin: 8,
   minSelection: 4,
   actionRailWidth: 44,
-  actionRailHeight: 414,
+  actionRailHeight: 386, // 10 个按钮、2 个分隔条，加间距和边框内边距
   actionPanelGap: 6,
   actionPanelMaxWidth: 260,
   annotationMaxWidth: 560,
@@ -94,28 +94,28 @@ export function rectsOverlap(a: LayoutRect, b: LayoutRect): boolean {
 /** 尺寸标签和卡片优先贴近锚点，空间紧张时比较各个空隙实际遮挡的面积。 */
 export function placeSizePanel(
   bounds: LayoutSize, size: LayoutSize, selection: LayoutRect,
-  avoid: LayoutRect[], anchor = selection,
+  avoid: LayoutRect[], anchor = selection, preferred?: { x: number; y: number },
 ): LayoutRect {
   const { width, height } = size;
   const { margin, gap } = SCREENSHOT_LAYOUT;
   const maxX = Math.max(margin, bounds.width - margin - width);
   const maxY = Math.max(margin, bounds.height - margin - height);
-  const x0 = clamp(anchor.x, margin, maxX);
-  const y0 = anchor.y - height - gap;
-  const above = { x: x0, y: y0, width, height };
-  if (y0 >= margin && !rectsOverlap(above, selection) && !avoid.some((r) => rectsOverlap(above, r))) {
-    return above;
+  const x0 = clamp(preferred?.x ?? anchor.x, margin, maxX);
+  const y0 = clamp(preferred?.y ?? anchor.y - height - gap, margin, maxY);
+  const initial = { x: x0, y: y0, width, height };
+  if (!rectsOverlap(initial, selection) && !rectsOverlap(initial, anchor) && !avoid.some((r) => rectsOverlap(initial, r))) {
+    return initial;
   }
 
   const xs = new Set([x0, margin, maxX]);
-  const ys = new Set([clamp(y0, margin, maxY), margin, maxY]);
-  for (const r of [selection, ...avoid]) {
+  const ys = new Set([y0, margin, maxY]);
+  for (const r of [selection, ...avoid, anchor]) {
     xs.add(clamp(r.x - width - gap, margin, maxX));
     xs.add(clamp(r.x + r.width + gap, margin, maxX));
     ys.add(clamp(r.y - height - gap, margin, maxY));
     ys.add(clamp(r.y + r.height + gap, margin, maxY));
   }
-  let best = above;
+  let best = initial;
   let bestScore = Infinity;
   for (const x of xs) for (const y of ys) {
     const area = (r: LayoutRect) =>
@@ -123,7 +123,12 @@ export function placeSizePanel(
       Math.max(0, Math.min(y + height, r.y + r.height) - Math.max(y, r.y));
     const controls = avoid.reduce((total, r) => total + area(r), 0);
     const distance = Math.hypot(x - x0, y - y0) / (bounds.width + bounds.height + height);
-    const score = (controls ? width * height + controls : 0) + area(selection) + distance;
+    // 可交互弹层优先避开触发按钮和选区；尺寸标签优先保持其他控件可用。
+    const covered = area(selection);
+    const priority = width * height * (avoid.length + 1);
+    const score = (preferred
+      ? (area(anchor) ? priority * 2 : 0) + (covered ? priority : 0)
+      : (controls ? width * height : 0)) + covered + controls + distance;
     if (score < bestScore) {
       best = { x, y, width, height };
       bestScore = score;
@@ -224,13 +229,19 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
     actionX = leftX;
   } else {
     const rightSpace = Math.max(0, bounds.width - margin - rightX);
-    const leftSpace = Math.max(0, leftX - margin);
+    const leftSpace = Math.max(0, selection.x - gap - margin);
     actionSide = rightSpace >= leftSpace ? "right" : "left";
     const maxActionX = Math.max(margin, bounds.width - margin - actionWidth);
     actionX = clamp(actionSide === "right" ? rightX : leftX, margin, maxActionX);
   }
   const maxActionY = Math.max(margin, bounds.height - margin - actionHeight);
-  const bottomAlignedY = selection.y + selection.height - actionHeight;
+  let bottomAlignedY = selection.y + selection.height - actionHeight;
+  if (!rightFits && !leftFits) {
+    const above = selection.y - gap - actionHeight;
+    const below = selection.y + selection.height + gap;
+    bottomAlignedY = above >= margin || (below > maxActionY && selection.y > bounds.height - below)
+      ? above : below;
+  }
   const actionY = clamp(bottomAlignedY, margin, maxActionY);
   const action: ScreenshotLayout["action"] = {
     x: actionX,
@@ -244,7 +255,7 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
   const aboveY = selection.y - gap - annotationHeight;
   const belowFits = belowY >= margin && belowY + annotationHeight <= bounds.height - margin;
   const aboveFits = aboveY >= margin && aboveY + annotationHeight <= bounds.height - margin;
-  const placement: "below" | "above" = belowFits ? "below" : "above";
+  const placement = belowFits || (!aboveFits && bounds.height - belowY >= selection.y - gap) ? "below" : "above";
   let annotationY: number;
   if (placement === "below") {
     annotationY = belowFits
@@ -277,7 +288,12 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
   const chosenIntervals = intervals.length > 0
     ? intervals
     : [{ left: margin, right: Math.max(margin, bounds.width - margin) }];
-  const placementResult = chooseAnnotationPlacement(chosenIntervals, selection.x, preferredWidth);
+  // 上下放不下时，允许横栏在左右空白处收窄并滚动。
+  const sides = !belowFits && !aboveFits ? chosenIntervals.flatMap(({ left, right }) => [
+    { left, right: Math.min(right, selection.x - gap) },
+    { left: Math.max(left, selection.x + selection.width + gap), right },
+  ]).filter(slot => slot.right - slot.left >= ANNOTATION_ANCHOR_MIN_WIDTH) : [];
+  const placementResult = chooseAnnotationPlacement(sides.length ? sides : chosenIntervals, selection.x, preferredWidth);
   const maxWidth = placementResult.maxWidth;
   const occupiedWidth = maxWidth;
   const annotationX = placementResult.x;

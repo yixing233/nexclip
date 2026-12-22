@@ -592,6 +592,28 @@ async function runChecks(browser) {
   assert.equal(tabletInfo.statusVisible, true);
   assert.equal(tabletInfo.innerText.includes("离线"), true);
 
+  const bar = toolbar.locator(".device-chip-bar");
+  await page.evaluate(() => fixture.emit("devices-changed", [
+    ...fixture.devices,
+    ...Array.from({ length: 10 }, (_, i) => ({ id: "extra-" + i, name: "Device " + i, online: true })),
+  ]));
+  await bar.getByText("Device 9", { exact: true }).waitFor({ state: "attached" });
+  assert.ok(await bar.evaluate(el => el.scrollWidth > el.clientWidth
+    && el.clientHeight === el.offsetHeight && getComputedStyle(el, "::-webkit-scrollbar").display === "none"));
+  const chatTop = await chatScroll.evaluate(el => el.scrollTop);
+  await onlinePhone.hover();
+  await page.mouse.wheel(0, 100);
+  await page.waitForFunction(() => document.querySelector(".device-chip-bar").scrollLeft > 0);
+  await page.mouse.wheel(0, -100);
+  await page.waitForFunction(() => document.querySelector(".device-chip-bar").scrollLeft === 0);
+  await page.mouse.wheel(80, 0);
+  await page.waitForFunction(() => document.querySelector(".device-chip-bar").scrollLeft > 0);
+  assert.equal(await chatScroll.evaluate(el => el.scrollTop), chatTop);
+  assert.equal(await bar.locator('[aria-pressed="true"]').count(), 0);
+  await page.evaluate(() => fixture.emit("devices-changed", fixture.devices));
+  await bar.getByText("Device 9", { exact: true }).waitFor({ state: "detached" });
+  results.push("设备栏隐藏滚动条，滚轮双向横移并保留原生横滚，不改变接收设备或聊天位置");
+
   let modal = await openFileModal(page);
   await modal.locator(".file-transfer-history").waitFor();
   let historyItems = modal.locator(".file-transfer-history .file-transfer-history-item");

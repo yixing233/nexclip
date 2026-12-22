@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Popover } from "antd";
+import { EditorPopover as Popover } from "./EditorPopup";
 import { Icon } from "../../icons";
 import { resolveFontStack } from "./fonts";
 
@@ -99,7 +99,7 @@ export default function ToolDropdown({ label, options, value, onChange, font = f
   return (
     <Popover
       trigger="click" open={open} onOpenChange={(next) => next ? highlight(selected) : setActive(null)}
-      placement={window.innerHeight <= 200 ? "right" : "bottom"} arrow={false}
+      placement={window.innerHeight <= 200 ? "right" : "bottom"} hint={label}
       color="#292c31" destroyOnHidden
       styles={{ body: { padding: 4, borderRadius: 10, border: "1px solid rgba(255,255,255,.12)" } }}
       content={
@@ -123,7 +123,7 @@ export default function ToolDropdown({ label, options, value, onChange, font = f
         </div>
       }
     >
-      <button ref={button} type="button" role="combobox" aria-label={label} title={label}
+      <button ref={button} type="button" role="combobox" aria-label={label}
         aria-controls={open ? id : undefined} aria-expanded={open}
         aria-activedescendant={open ? `${id}-${active}` : undefined}
         onMouseDown={(e) => {

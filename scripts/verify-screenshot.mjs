@@ -67,12 +67,22 @@ const ready = (page) => page.evaluate(() => fixture.calls.filter((call) => call.
 const frame = (page) => page.locator('img[src*="fixture-frame-"]');
 
 try {
+  // Reuse each monitor's path across sessions, as the native frame protocol does.
+  const frameUrl = (revision, id) => `${baseUrl}/fixture-frame-${id}.png?revision=${revision}`;
+  const frameColor = (revision, id) => [revision * 80, id * 180, 40];
   const screens = await Promise.all([0, 1].map(async (id) => {
     const { page } = await openPage(null, id);
     const target = await page.evaluate(() =>
       [...fixture.listeners.values()].find((item) => item.event === "screenshot:start").target);
     assert.equal(target.label, `overlay-${id}`);
-    await page.route("**/fixture-frame-*.png", (route) => route.fulfill({ contentType: "image/png", body: pixel }));
+    await page.route("**/fixture-frame-*.png?revision=*", (route) => {
+      const url = new URL(route.request().url());
+      const rgb = frameColor(Number(url.searchParams.get("revision")), id);
+      return route.fulfill({
+        contentType: "image/svg+xml",
+        body: `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="rgb(${rgb})"/></svg>`,
+      });
+    });
     return page;
   }));
   for (const [revision, order] of [[1, [0, 1]], [2, [1, 0]]]) {
@@ -83,7 +93,7 @@ try {
         ...payload(revision), monitorId, monitorX: monitorId === 1 ? -1200 : 0,
         monitorWidth: monitorId === 1 ? 1200 : 800, monitorHeight: monitorId === 1 ? 900 : 600,
         scaleFactor: monitorId === 1 ? 1.5 : 1,
-        frameUrl: `${baseUrl}/fixture-frame-${revision}-${monitorId}.png`,
+        frameUrl: frameUrl(revision, monitorId),
       };
       await Promise.all(screens.map((page) => emit(page, "screenshot:start", start, `overlay-${monitorId}`)));
     }
@@ -93,13 +103,19 @@ try {
       const replies = await page.evaluate((rev) => fixture.calls.filter((c) =>
         c.cmd === "screenshot_overlay_ready" && c.args.revision === rev).map((c) => c.args.monitorId), revision);
       assert.deepEqual(replies, [id], `overlay-${id} must acknowledge only its own monitor`);
-      assert.equal(await frame(page).getAttribute("src"), `${baseUrl}/fixture-frame-${revision}-${id}.png`);
+      assert.equal(await frame(page).getAttribute("src"), frameUrl(revision, id));
+      const preview = await frame(page).evaluate((img) => {
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        return [...ctx.getImageData(0, 0, 1, 1).data];
+      });
+      assert.deepEqual(preview, [...frameColor(revision, id), 255], "preview must match this monitor and revision");
       await emit(page, "screenshot:end", revision);
       await frame(page).waitFor({ state: "detached" });
     }
   }
   await Promise.all(screens.map((page) => page.close()));
-  results.push("Two overlays acknowledge their own frames in either delivery order and reset together");
+  results.push("Two overlays display the correct pixels and acknowledge their own frames in either delivery order");
 
   {
     const { page } = await openPage();
@@ -109,7 +125,7 @@ try {
     await frame(page).waitFor();
     await page.waitForTimeout(400);
     assert.equal(await frame(page).count(), 1, "a previous flash must not hide the new session");
-    await emit(page, "scroll:progress", { done: true, aborted: false, rounds: 2, height: 900 });
+    await emit(page, "scroll:progress", { revision: 1, status: "saving", height: 900 });
     await emit(page, "screenshot:end", 1);
     await emit(page, "screenshot:start", payload(2));
     await page.waitForTimeout(900);
@@ -118,14 +134,47 @@ try {
     results.push("Flash and scroll completion cannot reset a newer selection");
   }
 
-  const { page } = await openPage(payload(1));
+  {
+    const { page } = await openPage();
+    await page.route("**/fixture-frame-*.png", (route) => route.fulfill({ contentType: "image/png", body: pixel }));
+    await emit(page, "screenshot:start", { ...payload(8), frameWidth: 800, frameHeight: 600 });
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "screenshot_overlay_ready"));
+    await page.mouse.move(100, 110);
+    await page.mouse.down();
+    await page.mouse.move(550, 390, { steps: 4 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: "长截图", exact: true }).click({ timeout: 4000 });
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "scroll_capture_start"));
+    assert.equal(await page.evaluate(() => fixture.calls.find(c => c.cmd === "scroll_capture_start").args.revision), 8);
+    await page.getByText("手动向下滚动").waitFor({ timeout: 3000 });
+    await emit(page, "scroll:progress", { revision: 8, status: "unaligned", height: 580 });
+    await page.getByText("未对齐，请稍向上滚").waitFor({ timeout: 3000 });
+    await page.waitForTimeout(1500);
+    await emit(page, "scroll:progress", { revision: 8, status: "tracking", height: 872 });
+    await emit(page, "scroll:progress", { revision: 7, status: "saving", height: 320 });
+    await page.getByText("872px").waitFor({ timeout: 3000 });
+    await page.getByText(/F1 结束并复制/).waitFor({ timeout: 3000 });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "screenshot_cancel" || c.cmd === "screenshot_copy")), false);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "screenshot_cancel").length), 1,
+      "Escape must cancel a manual capture when the overlay retains focus");
+    await page.close();
+    results.push("Manual scrolling survives pauses and stale progress, then accepts Escape without copying");
+  }
+
+  const { page, requests } = await openPage(payload(1));
   await frame(page).waitFor();
   assert.equal(await page.getByText("截图初始化中…", { exact: false }).count(), 0);
   assert.equal(await page.evaluate(() => [...fixture.listeners.values()].filter((item) => item.event === "screenshot:start").length), 1);
   assert.equal(await page.evaluate(() => fixture.calls.filter((call) => call.cmd === "screenshot_pending_start").length), 1);
   results.push("Cold-start recovery waits for the live listener and survives StrictMode");
 
+  // A second monitor may still be decoding when the first screen is ready.
+  await page.waitForTimeout(1400);
+  assert.deepEqual(await ready(page), [], "never take focus before the actual frozen image loads");
+  for (const route of requests) await route.fulfill({ contentType: "image/png", body: pixel });
   await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "screenshot_overlay_ready"));
+  assert.ok(await frame(page).evaluate((img) => img.complete && img.naturalWidth > 0));
   assert.deepEqual(await ready(page), [1]);
   await emit(page, "screenshot:start", payload(1));
   await page.waitForTimeout(1400);
@@ -165,10 +214,11 @@ try {
   await broken.page.waitForTimeout(100);
   for (const route of broken.requests) await route.abort();
   await broken.page.getByText("冻结帧加载失败", { exact: false }).waitFor();
-  assert.deepEqual(await ready(broken.page), [4]);
-  assert.equal(await frame(broken.page).count(), 1);
+  assert.deepEqual(await ready(broken.page), []);
+  assert.equal(await broken.page.evaluate(() =>
+    fixture.calls.filter((call) => call.cmd === "screenshot_cancel").length), 1);
   await broken.page.close();
-  results.push("Image failure preserves an interactive current session and reports the error");
+  results.push("A failed preview cancels instead of capturing clicks over the live desktop");
 
   console.log(`Passed ${results.length} screenshot regression groups:\n${results.map((item) => `- ${item}`).join("\n")}`);
 } finally {
