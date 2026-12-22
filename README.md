@@ -2,9 +2,9 @@
 
 NexClip Android 端是基于 Jetpack Compose 与 Miuix 设计风格打造的高性能剪贴板同步工具。
 
-当前正式版：**20261204.01**。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v20261204.01/NexClip_v20261204.01_Android.apk) ·
-[发布说明](docs/releases/v20261204.01.md)
+当前正式版 **20261222.01**。
+[下载安装包](https://update.157342.xyz/releases/NexClip_v20261222.01_Android.apk) ·
+[发布说明](docs/releases/v20261222.01.md)
 
 支持 **Android 12（API 31）及以上**，当前 APK 面向 arm64-v8a 设备。
 Android 12 / 12L 保留普通背景模糊、半透明表面和动画；Android 13 及以上使用玻璃折射与着色器特效。
@@ -49,8 +49,10 @@ Android 12 / 12L 保留普通背景模糊、半透明表面和动画；Android 1
 
 ```powershell
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 20261204.01
+node scripts/publish-direct.mjs --publish 20261222.01
 ```
+
+以上只更新旧版通道。还需在 `server` 分支按 `scripts/UPDATES.md` 完成签名并发布到 R2，平台参数用 `android`。新版客户端只读取官方签名的 `stable-android.json`，默认从 R2 下载，失败后依次使用官方镜像和 GitHub。
 
 ---
 

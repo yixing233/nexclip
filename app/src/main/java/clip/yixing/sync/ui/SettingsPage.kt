@@ -235,7 +235,7 @@ internal fun SettingsPage(
     var bootStart by remember { mutableStateOf(SyncSettings.bootStartEnabled(context)) }
     var autoCheckUpdate by remember { mutableStateOf(SyncSettings.autoCheckUpdate(context)) }
     var updateSourceIndex by remember { mutableStateOf(SyncSettings.updateSource(context)) }
-    val updateSourceLabels = remember { listOf("GitHub Releases (默认)", "服务端直连加速") }
+    val updateSourceLabels = remember { listOf("官方直连（默认）", "GitHub Releases") }
     var notificationStyle by remember { mutableStateOf(SyncSettings.notificationStyle(context)) }
     val notificationStyles = remember { NotificationStyle.entries }
     val notificationStyleLabels = remember { notificationStyles.map { it.label } }
@@ -687,7 +687,7 @@ internal fun SettingsPage(
                                     autoCheckUpdate = checked
                                     SyncSettings.setAutoCheckUpdate(context, checked)
                                 },
-                                title = "启动检查新版本"
+                                title = "自动检查新版本"
                             )
                             WindowDropdownPreference(
                                 items = updateSourceLabels,
@@ -1893,18 +1893,13 @@ internal fun SettingsPage(
                                                     .clickable(enabled = !checkingUpdate) {
                                                         scope.launch {
                                                             checkingUpdate = true
-                                                            val curVer = appVersionName(context)
-                                                            val res = clip.yixing.sync.util.UpdateChecker.check(
-                                                                currentVersion = curVer,
-                                                                updateSource = updateSourceIndex,
-                                                                serverUrl = SyncSettings.serverUrl(context)
-                                                            )
+                                                            val res = clip.yixing.sync.util.UpdateChecker.check(context)
                                                             checkingUpdate = false
                                                             res.onSuccess { info ->
                                                                 if (info.hasUpdate) {
                                                                     updateDialogInfo = info
                                                                 } else {
-                                                                    snackbarHostState.showAppSnack("当前已是最新版本 (v$curVer)", SnackType.Success)
+                                                                    snackbarHostState.showAppSnack("当前已是最新版本 (v${info.currentVersion})", SnackType.Success)
                                                                 }
                                                             }.onFailure { err ->
                                                                 snackbarHostState.showAppSnack("检查更新失败: ${err.message ?: "网络错误"}", SnackType.Error)
@@ -1941,18 +1936,13 @@ internal fun SettingsPage(
                                                 .clickable(enabled = !checkingUpdate) {
                                                     scope.launch {
                                                         checkingUpdate = true
-                                                        val curVer = appVersionName(context)
-                                                        val res = clip.yixing.sync.util.UpdateChecker.check(
-                                                            currentVersion = curVer,
-                                                            updateSource = updateSourceIndex,
-                                                            serverUrl = SyncSettings.serverUrl(context)
-                                                        )
+                                                        val res = clip.yixing.sync.util.UpdateChecker.check(context)
                                                         checkingUpdate = false
                                                         res.onSuccess { info ->
                                                             if (info.hasUpdate) {
                                                                 updateDialogInfo = info
                                                             } else {
-                                                                snackbarHostState.showAppSnack("当前已是最新版本 (v$curVer)", SnackType.Success)
+                                                                snackbarHostState.showAppSnack("当前已是最新版本 (v${info.currentVersion})", SnackType.Success)
                                                             }
                                                         }.onFailure { err ->
                                                             snackbarHostState.showAppSnack("检查更新失败: ${err.message ?: "网络错误"}", SnackType.Error)
@@ -2771,13 +2761,6 @@ private fun appVersion(context: android.content.Context): String {
             append(info.longVersionCode)
             append(")")
         }
-    }.getOrDefault("?")
-}
-
-/** 纯 versionName(不含 versionCode 后缀),用于版本号比较与检查更新请求 */
-private fun appVersionName(context: android.content.Context): String {
-    return runCatching {
-        ownPackageInfo(context).versionName ?: "?"
     }.getOrDefault("?")
 }
 

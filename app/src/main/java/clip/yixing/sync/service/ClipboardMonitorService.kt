@@ -23,16 +23,22 @@ import clip.yixing.sync.util.AppSourceHelper
 import clip.yixing.sync.util.ImageLoader
 import clip.yixing.sync.util.NotificationStyle
 import clip.yixing.sync.util.SyncSettings
+import clip.yixing.sync.util.shouldSkipCapture
 import android.widget.Toast
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,14 +75,18 @@ class ClipboardMonitorService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var uploadJob: Job? = null
+    private val uploadMutex = Mutex()
     private var heartbeatJob: Job? = null
+    private var historyJob: Job? = null
+    private val historyMutex = Mutex()
+    private var reconciledServer: String? = null
     private var legacyMigrationJob: Job? = null
     private var lastUploadHash: String? = null
     private var lastLocalText: String? = null
     private var lastLocalImgHash: String? = null
     private var lastLocalTime: Long = 0L
     private lateinit var clipboard: ClipboardManager
-    private var push: PushClient? = null
+    @Volatile private var push: PushClient? = null
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -125,19 +135,19 @@ class ClipboardMonitorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(SyncNotificationManager.NOTIFICATION_ID_FOREGROUND, buildNotification())
+        // QR pairing can start an already running, previously unpaired service.
+        if (SyncSettings.isPaired(this) && push?.matchesSettings() != true) connectPush()
         updateShizukuListenerState()
         return START_STICKY
     }
 
     override fun onDestroy() {
         if (instance == this) instance = null
-        uploadJob?.cancel()
-        heartbeatJob?.cancel()
-        heartbeatJob = null
-        accessibilityGuardJob?.cancel()
-        accessibilityGuardJob = null
-        push?.disconnect()
+        scope.cancel()
+        isApplyingRemote = false
+        val oldPush = push
         push = null
+        oldPush?.disconnect()
         clipboard.removePrimaryClipChangedListener(listener)
         clip.yixing.sync.shizuku.ShizukuClipboardMonitor.stop()
         clip.yixing.sync.shizuku.ShizukuClipboardManager.unregisterClipboardListener()
@@ -150,10 +160,20 @@ class ClipboardMonitorService : Service() {
         super.onDestroy()
     }
 
+    private fun PushClient.matchesSettings(): Boolean = matches(
+        SyncSettings.serverUrl(this@ClipboardMonitorService),
+        SyncSettings.ensureDeviceId(this@ClipboardMonitorService),
+        SyncSettings.deviceToken(this@ClipboardMonitorService),
+    )
+
     /** 连接 SignalR:收到推送 → 记录 + 写回剪贴板 + 通知 */
     private fun connectPush() {
         val ctx = this
-        push?.disconnect()
+        val oldPush = push
+        push = null
+        historyJob?.cancel()
+        heartbeatJob?.cancel()
+        oldPush?.disconnect()
         val url = SyncSettings.serverUrl(ctx)
         val deviceId = SyncSettings.ensureDeviceId(ctx)
         val deviceToken = SyncSettings.deviceToken(ctx)
@@ -168,22 +188,20 @@ class ClipboardMonitorService : Service() {
             deviceId,
             deviceToken,
         )
+        val server = sha256(url.trimEnd('/'))
+        fun isCurrent() = push === client && instance === ctx && SyncSettings.isPaired(ctx) && client.matchesSettings()
+
         client.onEntryReceived = onEntryReceived@ { entry ->
-            val localDeviceId = SyncSettings.ensureDeviceId(ctx)
-            if (entry.deviceId == localDeviceId) {
-                // 忽略来自本机的回显广播，避免自写回环与重复记录
-                return@onEntryReceived
-            }
+            if (!isCurrent()) return@onEntryReceived
+            val remoteClip = entry.toRemoteClip(server, deviceId, live = true) ?: return@onEntryReceived
+            withHistory(ctx, false) { it.mergeRemote(listOf(remoteClip)) }
             val text = entry.text
             val imgRef = entry.imageRef
-            val isManual = entry.isManual
             if (!imgRef.isNullOrBlank()) {
-                addCaptured(ctx, "[图片]", imgRef, sourceDevice = entry.deviceName ?: "其他设备", isManual = isManual)
                 notifyPush(entry.deviceName ?: "其他设备", "[图片]", imgRef)
             } else if (!text.isNullOrBlank()) {
                 val hash = sha256(text)
                 lastUploadHash = hash
-                addCaptured(ctx, text, null, sourceDevice = entry.deviceName ?: "其他设备", isManual = isManual)
                 isApplyingRemote = true
                 val newClip = ClipData.newPlainText("NexClip", text)
                 try {
@@ -202,7 +220,9 @@ class ClipboardMonitorService : Service() {
                 notifyPush(entry.deviceName ?: "其他设备", text)
             }
         }
-        client.onStateChanged = { state ->
+        client.onStateChanged = stateChanged@ { state ->
+            if (push !== client) return@stateChanged
+            historyJob?.cancel()
             val connected = state == "connected"
             isServerConnected.value = connected
             serverConnectionState.value = if (connected) {
@@ -211,6 +231,32 @@ class ClipboardMonitorService : Service() {
                 ServerConnectionState.DISCONNECTED
             }
             if (connected) {
+                historyJob = scope.launch {
+                    historyMutex.withLock {
+                        try {
+                            val api = SyncApi(url, deviceId, deviceToken)
+                            fun checkSession() {
+                                ensureActive()
+                                if (!isCurrent()) throw CancellationException("Clipboard session changed")
+                            }
+                            backfillHistory(reconciledServer != server, { offset, limit ->
+                                checkSession()
+                                api.getHistory(offset, limit)
+                            }) { entries ->
+                                val clips = entries.mapNotNull { it.toRemoteClip(server, deviceId, live = false) }
+                                checkSession()
+                                // Silent merge only. Do not replay clipboard writes, uploads or push alerts.
+                                history(ctx).mergeRemote(clips)
+                            }
+                            checkSession()
+                            reconciledServer = server
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.w("NexClip", "History backfill failed: ${e.javaClass.simpleName}")
+                        }
+                    }
+                }
                 heartbeatJob?.cancel()
                 heartbeatJob = scope.launch(Dispatchers.IO) {
                     while (isActive) {
@@ -240,7 +286,9 @@ class ClipboardMonitorService : Service() {
                 heartbeatJob = null
             }
         }
-        client.onAuthFailure = {
+        client.onAuthFailure = authFailure@ {
+            if (!isCurrent()) return@authFailure
+            historyJob?.cancel()
             isServerConnected.value = false
             serverConnectionState.value = ServerConnectionState.DISCONNECTED
             heartbeatJob?.cancel()
@@ -355,6 +403,7 @@ class ClipboardMonitorService : Service() {
     }
 
     fun processIncomingClip(clipData: ClipData, overrideSourcePkg: String? = null) {
+        if (clipData.shouldSkipCapture(this)) return
         val item = clipData.getItemAt(0) ?: return
 
         val isMarkedInternal = clipData.description?.extras?.getBoolean("is_nexclip_internal") == true
@@ -421,7 +470,7 @@ class ClipboardMonitorService : Service() {
 
                 uploadJob?.cancel()
                 uploadJob = scope.launch(Dispatchers.IO) {
-                    delay(600)
+                    delay(UPLOAD_DEBOUNCE_MS)
                     val ctx = this@ClipboardMonitorService
                     try {
                         if (!SyncSettings.isPaired(ctx) || SyncSettings.deviceToken(ctx).isBlank()) return@launch
@@ -444,12 +493,17 @@ class ClipboardMonitorService : Service() {
                         }
 
                         val api = SyncApi(SyncSettings.serverUrl(ctx), SyncSettings.ensureDeviceId(ctx), SyncSettings.deviceToken(ctx))
-                        api.uploadImage(
-                            compressed.bytes,
-                            SyncSettings.ensureDeviceId(ctx),
-                            SyncSettings.deviceName(ctx),
-                            mimeType = compressed.mimeType,
-                        )
+                        uploadMutex.withLock {
+                            ensureActive()
+                            api.uploadImage(
+                                compressed.bytes,
+                                SyncSettings.ensureDeviceId(ctx),
+                                SyncSettings.deviceName(ctx),
+                                mimeType = compressed.mimeType,
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: clip.yixing.sync.data.ApiException) {
                         // 只有服务端明确表示"凭证失效 / 设备被移除"时才清空本地配对。
                         // 403(身份不匹配)与"缺少凭证"都不清 —— 凭证本身可能仍然有效,
@@ -515,12 +569,17 @@ class ClipboardMonitorService : Service() {
 
         uploadJob?.cancel()
         uploadJob = scope.launch(Dispatchers.IO) {
-            delay(600) // 去抖
+            delay(UPLOAD_DEBOUNCE_MS)
             val ctx = this@ClipboardMonitorService
             try {
                 if (!SyncSettings.isPaired(ctx) || SyncSettings.deviceToken(ctx).isBlank()) return@launch
                 val api = SyncApi(SyncSettings.serverUrl(ctx), SyncSettings.ensureDeviceId(ctx), SyncSettings.deviceToken(ctx))
-                api.putText(text, SyncSettings.ensureDeviceId(ctx), SyncSettings.deviceName(ctx))
+                uploadMutex.withLock {
+                    ensureActive()
+                    api.putText(text, SyncSettings.ensureDeviceId(ctx), SyncSettings.deviceName(ctx))
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: clip.yixing.sync.data.ApiException) {
                 if (SyncSettings.shouldClearPairingOn(e)) {
                     android.util.Log.w("NexClip", "文本上传鉴权失败,清除配对: ${e.message}")
@@ -566,6 +625,7 @@ class ClipboardMonitorService : Service() {
     }
 
     companion object {
+        private const val UPLOAD_DEBOUNCE_MS = 75L
         private const val PREFS_CAPTURED = "captured_clips"
 
         @Volatile
@@ -750,7 +810,8 @@ class ClipboardMonitorService : Service() {
                 else sourceApp ?: AppSourceHelper.resolveAppName(context, sourcePackage)
             withHistory(context, Unit) { store ->
                 store.update { current ->
-                    val existing = current.firstOrNull {
+                    val existing = if (isManual) null else current.firstOrNull {
+                        if (it.isManual) return@firstOrNull false
                         if (!imageRef.isNullOrBlank()) it.imageRef == imageRef
                         else it.imageRef.isNullOrBlank() && it.text == text
                     }
@@ -767,7 +828,7 @@ class ClipboardMonitorService : Service() {
                             sourceApp = if (isFinalRemote) {
                                 sourceApp ?: existing.sourceApp?.takeIf { existing.sourceDevice != "本机" }
                             } else resolvedApp ?: existing.sourceApp,
-                            isManual = isManual || existing.isManual,
+                            remoteKey = null,
                         )
                     } else {
                         CapturedClip(
@@ -859,15 +920,15 @@ class ClipboardMonitorService : Service() {
             historyStore ?: run {
                 val appContext = context.applicationContext
                 val storage = CapturedHistoryStorage(appContext.getSharedPreferences(PREFS_CAPTURED, Context.MODE_PRIVATE))
-                CapturedHistoryStore(historyState, storage::read, { snapshot ->
+                CapturedHistoryStore(historyState, storage::read, { snapshot, keys ->
                     persistExecutor.execute {
                         try {
-                            storage.write(snapshot)
+                            storage.write(snapshot, keys)
                         } catch (error: Exception) {
                             reportHistoryError(appContext, error)
                         }
                     }
-                }, { SyncSettings.maxHistory(appContext) }).also { historyStore = it }
+                }, { SyncSettings.maxHistory(appContext) }, storage::readRemoteKeys).also { historyStore = it }
             }
         }
 

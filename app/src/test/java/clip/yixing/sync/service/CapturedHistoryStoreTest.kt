@@ -13,9 +13,9 @@ class CapturedHistoryStoreTest {
         var disk = initial
         var reads = 0
         val writes = mutableListOf<List<CapturedClip>>()
-        val store = CapturedHistoryStore(state, { reads++; disk }, {
-            writes.add(it)
-            disk = it
+        val store = CapturedHistoryStore(state, { reads++; disk }, { clips, _ ->
+            writes.add(clips)
+            disk = clips
         }, { limit })
     }
 
@@ -71,7 +71,7 @@ class CapturedHistoryStoreTest {
         val store = CapturedHistoryStore(state, {
             check(!broken) { "corrupt input" }
             listOf(old)
-        }, { writes++ }, { 50 })
+        }, { _, _ -> writes++ }, { 50 })
         assertThrows(IllegalStateException::class.java) { store.update { emptyList() } }
         assertEquals(0, writes)
         broken = false

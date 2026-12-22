@@ -45,6 +45,9 @@ class PushClient(
 
     val isConnected: Boolean get() = connection?.connectionState == HubConnectionState.CONNECTED
 
+    fun matches(url: String, id: String, token: String): Boolean =
+        serverUrl == url && deviceId == id && deviceToken == token
+
     fun connect() {
         if (started) return
         started = true
@@ -53,7 +56,9 @@ class PushClient(
             java.net.URLEncoder.encode(deviceToken, "UTF-8")
         val conn = HubConnectionBuilder.create(hubUrl)
             // 直连服务端:忽略系统/Wi-Fi 代理,避免代理转发内网地址导致连不上
-            .setHttpClientBuilderCallback { b -> b.proxy(java.net.Proxy.NO_PROXY) }
+            .setHttpClientBuilderCallback { b ->
+                b.proxy(java.net.Proxy.NO_PROXY).addInterceptor(SyncTransport.route)
+            }
             .build()
         connection = conn
         conn.on("ClipboardUpdated", { raw ->

@@ -32,6 +32,7 @@ import clip.yixing.sync.service.CapturedClip
 import clip.yixing.sync.service.ClipboardMonitorService
 import clip.yixing.sync.showAppSnack
 import clip.yixing.sync.util.ImageLoader
+import clip.yixing.sync.util.shouldSkipCapture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -125,7 +126,7 @@ fun Modifier.clipDropTarget(
                         isHovered = false
                         val androidDragEvent = event.toAndroidDragEvent()
                         val clipData = androidDragEvent.clipData ?: return false
-                        if (clipData.itemCount <= 0) return false
+                        if (clipData.shouldSkipCapture(context)) return false
 
                         scope.launch(Dispatchers.IO) {
                             var savedCount = 0

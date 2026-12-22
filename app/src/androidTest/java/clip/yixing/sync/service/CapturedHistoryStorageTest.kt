@@ -39,6 +39,22 @@ class CapturedHistoryStorageTest {
     }
 
     @Test
+    fun clearedRemoteMessagesStayDeletedAfterDiskRoundTrip() {
+        fun open(): CapturedHistoryStore {
+            val storage = CapturedHistoryStorage(prefs)
+            return CapturedHistoryStore(MutableStateFlow(emptyList()), storage::read, storage::write,
+                { 50 }, storage::readRemoteKeys)
+        }
+        val message = CapturedClip("test", 7, sourceDevice = "PC", isManual = true, remoteKey = "server:7")
+        val store = open()
+        assertTrue(store.mergeRemote(listOf(message)))
+        assertEquals(listOf(message), CapturedHistoryStorage(prefs).read())
+        store.clear(keepFavorites = false)
+        assertFalse(open().mergeRemote(listOf(message)))
+        assertTrue(CapturedHistoryStorage(prefs).read().isEmpty())
+    }
+
+    @Test
     fun legacyHistoryMigratesWithoutChangingItsIdentity() {
         val raw = """[{"t":"legacy","m":42,"fav":true}]"""
         assertTrue(prefs.edit().putString("clips", raw).commit())

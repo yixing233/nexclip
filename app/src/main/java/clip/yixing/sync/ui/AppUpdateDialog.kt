@@ -93,7 +93,11 @@ fun AppUpdateDialog(
                 }
             }
         } else {
-            UpdateChecker.installApk(context, apk)
+            scope.launch {
+                val install = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    UpdateChecker.installApk(context, apk, info)
+                }
+                install
                 .onSuccess { needInstallPermission = false }
                 .onFailure { ex ->
                     needInstallPermission = false
@@ -103,6 +107,7 @@ fun AppUpdateDialog(
                         }
                     }
                 }
+            }
         }
     }
 
@@ -115,9 +120,7 @@ fun AppUpdateDialog(
             scope.launch {
                 val result = UpdateChecker.downloadApk(
                     context = context,
-                    downloadUrl = url,
-                    latestVersion = info.latestVersion,
-                    expectedSha256 = info.sha256
+                    info = info
                 ) { read, total, pct, speed ->
                     downloadProgress = pct
                     downloadSpeed = speed

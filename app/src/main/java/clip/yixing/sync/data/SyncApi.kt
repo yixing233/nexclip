@@ -2,13 +2,11 @@ package clip.yixing.sync.data
 
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 data class ClipboardEntry(
     val id: Long,
@@ -105,11 +103,7 @@ class SyncApi(
     private val authDeviceId: String = "",
     private val authDeviceToken: String = "",
 ) {
-    private val client = OkHttpClient.Builder()
-        .proxy(java.net.Proxy.NO_PROXY)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val client = SyncTransport.http
 
     private fun builder(method: String, path: String): Request.Builder =
         Request.Builder().url(serverUrl.trimEnd('/') + path).apply {
@@ -438,12 +432,7 @@ class SyncApi(
         }
         val req = builder("POST", "/api/files").post(builder.build()).build()
         // 上传可能远超 30s readTimeout:大文件在 Wi-Fi 上 2MB/s 也需要分钟级
-        val longClient = client.newBuilder()
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
-            .callTimeout(300, TimeUnit.SECONDS)
-            .build()
-        val resp = longClient.newCall(req).execute()
+        val resp = SyncTransport.files.newCall(req).execute()
         resp.use {
             val json = JSONObject(it.body?.string() ?: "{}")
             return FileTransferInfo(

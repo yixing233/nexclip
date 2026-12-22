@@ -13,8 +13,8 @@ android {
         applicationId = "clip.yixing.sync"
         minSdk = 31
         targetSdk = 36
-        versionCode = 13
-        versionName = "20261204.01"
+        versionCode = 14
+        versionName = "20261222.01"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -75,12 +75,14 @@ dependencies {
     implementation(libs.mlkit.barcode.scanning)
     implementation(libs.zxing.core)
     implementation(libs.okhttp)
+    implementation("androidx.work:work-runtime:2.10.1")
     implementation(libs.signalr)
     implementation(libs.kotlinx.coroutines.android)
     // 短信验证码规则库的 JSON 反序列化(见 sms/rules)
     implementation(libs.kotlinx.serialization.json)
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")

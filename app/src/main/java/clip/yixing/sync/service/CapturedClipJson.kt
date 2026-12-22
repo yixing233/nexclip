@@ -16,6 +16,7 @@ internal object CapturedClipJson {
                 put("pkg", clip.sourcePackage)
                 put("app", clip.sourceApp)
                 put("man", clip.isManual)
+                put("remote", clip.remoteKey)
             })
         }
     }
@@ -33,6 +34,7 @@ internal object CapturedClipJson {
             sourcePackage = item.optionalString("pkg"),
             sourceApp = item.optionalString("app"),
             isManual = item.optBoolean("man", false),
+            remoteKey = item.optionalString("remote"),
             // Old installations used this identity; migrate without changing their record IDs.
             id = item.optionalString("id") ?: "$time-${text.hashCode()}",
         )

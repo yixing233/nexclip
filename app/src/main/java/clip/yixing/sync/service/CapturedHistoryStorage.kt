@@ -23,9 +23,11 @@ internal class CapturedHistoryStorage(private val prefs: SharedPreferences) {
         }
     }
 
-    fun write(clips: List<CapturedClip>) {
+    fun readRemoteKeys(): Set<String> = prefs.getStringSet("remote_keys", null).orEmpty()
+
+    fun write(clips: List<CapturedClip>, keys: Set<String> = emptySet()) {
         val raw = CapturedClipJson.encode(clips).toString()
-        val editor = prefs.edit().putString("clips", raw)
+        val editor = prefs.edit().putString("clips", raw).putStringSet("remote_keys", keys)
         lastGoodRaw?.let { editor.putString("clips_backup", it) }
         // Runs on the persistence executor. Completion now means the file has been committed.
         check(editor.commit()) { "Failed to persist clipboard history" }

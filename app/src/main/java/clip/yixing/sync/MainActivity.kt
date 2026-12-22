@@ -181,6 +181,7 @@ class MainActivity : ComponentActivity() {
                 NexClipTheme {
                     MainScreen(
                         initialOpenFiles = launchIntentSignal.openFiles,
+                        initialOpenUpdate = launchIntentSignal.openUpdate,
                         initialShareUris = launchIntentSignal.shareUris,
                     )
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -192,7 +193,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** onCreate/onNewIntent 提取的启动信号(打开文件页 / 待上传分享 Uri) */
-    data class LaunchIntentSignal(val openFiles: Boolean, val shareUris: List<android.net.Uri>)
+    data class LaunchIntentSignal(val openFiles: Boolean, val shareUris: List<android.net.Uri>, val openUpdate: Boolean = false)
 
     @Volatile
     private var launchIntentSignal: LaunchIntentSignal = LaunchIntentSignal(false, emptyList())
@@ -210,7 +211,7 @@ class MainActivity : ComponentActivity() {
             else -> emptyList()
         }
         val openFiles = intent.getBooleanExtra(SyncNotificationManager.EXTRA_OPEN_FILES_PAGE, false) || shareUris.isNotEmpty()
-        return LaunchIntentSignal(openFiles, shareUris)
+        return LaunchIntentSignal(openFiles, shareUris, intent.action == clip.yixing.sync.util.UpdateWorker.OPEN_UPDATE)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -273,7 +274,7 @@ private class PagerNavigator(private val scope: CoroutineScope) {
 }
 
 @Composable
-internal fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List<android.net.Uri> = emptyList()) {
+internal fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: List<android.net.Uri> = emptyList(), initialOpenUpdate: Boolean = false) {
     val pagerState = rememberPagerState(pageCount = { 3 })
     val scope = rememberCoroutineScope()
     val pagerNavigator = remember { PagerNavigator(scope) }
@@ -330,36 +331,23 @@ internal fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: Lis
     // 启动检查发现新版本后，点击 snackbar「更新」直接在应用内下载安装
     var updateDialogInfo by remember { mutableStateOf<UpdateInfo?>(null) }
 
-    LaunchedEffect(Unit) {
-        if (SyncSettings.autoCheckUpdate(appContext)) {
-            delay(1500)
-            val info = runCatching {
-                val curVer = try {
-                    val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        appContext.packageManager.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0L))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        appContext.packageManager.getPackageInfo(appContext.packageName, 0)
-                    }
-                    pInfo.versionName ?: "20261204.01"
-                } catch (_: Exception) {
-                    "20261204.01"
-                }
-                clip.yixing.sync.util.UpdateChecker.check(
-                    currentVersion = curVer,
-                    updateSource = SyncSettings.updateSource(appContext),
-                    serverUrl = SyncSettings.serverUrl(appContext)
-                ).getOrNull()
-            }.getOrNull()
-            if (info != null && info.hasUpdate) {
+    var openUpdate by remember { mutableStateOf(initialOpenUpdate) }
+    LaunchedEffect(openUpdate) {
+        if (openUpdate) {
+            val result = clip.yixing.sync.util.UpdateChecker.check(appContext)
+            updateDialogInfo = result.getOrNull()?.takeIf { it.hasUpdate }
+            if (updateDialogInfo == null) {
+                snackbarHostState.showAppSnack(result.exceptionOrNull()?.message ?: "已是最新版本", SnackType.Info)
+            }
+            openUpdate = false
+        } else if (!initialOpenUpdate && SyncSettings.autoCheckUpdate(appContext)) {
+            delay(5000)
+            clip.yixing.sync.util.UpdateWorker.automatic(appContext) { info ->
                 val res = snackbarHostState.showAppSnack(
-                    message = "发现新版本 v${info.latestVersion}",
-                    type = SnackType.Info,
-                    actionLabel = "更新"
+                    message = "发现新版本 v${info.latestVersion}", type = SnackType.Info, actionLabel = "更新"
                 )
-                if (res == SnackbarResult.ActionPerformed) {
-                    updateDialogInfo = info
-                }
+                if (res == SnackbarResult.ActionPerformed) updateDialogInfo = info
+                true
             }
         }
     }
@@ -377,6 +365,7 @@ internal fun MainScreen(initialOpenFiles: Boolean = false, initialShareUris: Lis
     DisposableEffect(activity) {
         val forward: (MainActivity.LaunchIntentSignal) -> Unit = { signal ->
             if (signal.openFiles) isFilesOpen = true
+            if (signal.openUpdate) openUpdate = true
             pendingShareUris.clear()
             pendingShareUris.addAll(signal.shareUris)
         }

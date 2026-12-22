@@ -17,6 +17,7 @@ class SyncApp : Application(), XposedServiceHelper.OnServiceListener {
 
         // 初始化通知渠道 (普通通知 / 实时通知 / HyperOS 超级岛)
         clip.yixing.sync.service.SyncNotificationManager.initChannels(this)
+        clip.yixing.sync.util.UpdateWorker.schedule(this)
 
         registerPackageChangeReceiver()
     }

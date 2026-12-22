@@ -17,9 +17,9 @@ object SyncSettings {
     const val KEY_DEVICE_NAME = "device_name"
     const val KEY_BOOT_START_ENABLED = "boot_start_enabled"
     const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
-    const val KEY_UPDATE_SOURCE = "update_source"
-    const val UPDATE_SOURCE_GITHUB = 0
-    const val UPDATE_SOURCE_DIRECT = 1
+    const val KEY_UPDATE_SOURCE = "update_download_source_v2"
+    const val UPDATE_SOURCE_DIRECT = 0
+    const val UPDATE_SOURCE_GITHUB = 1
     const val KEY_FLOATING_BOTTOM_BAR = "floating_bottom_bar"
     const val KEY_PREDICTIVE_BACK = "predictive_back"
     const val KEY_PREDICTIVE_BACK_MAX_PROGRESS = "predictive_back_max_progress"
@@ -356,11 +356,12 @@ object SyncSettings {
 
     fun setAutoCheckUpdate(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
+        UpdateWorker.schedule(context)
     }
 
-    /** 更新下载来源: 0=GitHub Releases (默认), 1=服务端直连加速 */
+    /** 版本始终取自官方签名清单，设置只改变安装包下载顺序。 */
     fun updateSource(context: Context): Int =
-        prefs(context).getInt(KEY_UPDATE_SOURCE, UPDATE_SOURCE_GITHUB)
+        prefs(context).getInt(KEY_UPDATE_SOURCE, UPDATE_SOURCE_DIRECT)
 
     fun setUpdateSource(context: Context, source: Int) {
         prefs(context).edit().putInt(KEY_UPDATE_SOURCE, source).apply()
