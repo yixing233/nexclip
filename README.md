@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版 **2.0.5**，适用于 Windows x64。
-[下载安装包](https://github.com/yixing233/nexclip/releases/download/v2.0.5/NexClip_Tauri_2.0.5_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.5.md)
+当前正式版 **2.0.6**，适用于 Windows x64。
+[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.6_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.6.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -125,8 +125,7 @@ src-tauri/            # Rust 后端
 安装目录默认为 `%LOCALAPPDATA%\NexClip Tauri`，配置目录为 `%APPDATA%\NexClip`，
 默认数据目录为 `%LOCALAPPDATA%\NexClip`（自定义数据目录按已有设置使用）。卸载保留共用的配置与历史。
 
-Tauri 更新只识别 `NexClip_Tauri_*_x64-setup.exe`。直连服务器使用 `version.json` 的
-`windowsTauri` 段；尚未提供该通道时自动检查 GitHub Releases，不使用 WinUI 的 `windows` 段。
+新版客户端只读取官方签名的 `stable-windowsTauri.json`，不依赖剪贴板服务器地址。下载默认优先使用 R2，其次为原站和 GitHub。
 
 ### 发布直连通道
 
@@ -136,13 +135,15 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.5
+node scripts/publish-direct.mjs --publish 2.0.6
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换
 `version.json` 的 `windowsTauri` 段，保留 WinUI、Android 和其他字段，最后通过公网重新下载验证。
 默认 SSH 入口为 `root@47.116.39.247`，可用最后一个参数指定其他 SSH 主机。
 服务器发布目录为 `/var/www/nexclip-server/releases`，由现有静态路由提供，无需重启服务。
+
+以上只更新旧版通道。还需在 `server` 分支按 `scripts/UPDATES.md` 完成签名并发布到 R2，平台参数用 `windowsTauri`。
 
 四段热修订版本在 Cargo、npm 和 Tauri 配置中使用 SemVer 数字构建元数据（例如 `2.0.3+1`）。
 Windows 数字文件版本、应用界面、设备上报和更新渠道使用 `2.0.3.1`；安装器的卸载注册项保留

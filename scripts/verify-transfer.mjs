@@ -181,6 +181,7 @@ async function openPage(browser) {
           state.listeners.delete(args.eventId);
           return;
         }
+        if (cmd === "history_thumbnail" || cmd === "history_image_path") return imageDataUrl;
         if (cmd === "chat_query") {
           state.chatQueries += 1;
           return structuredClone(state.messages);
@@ -564,6 +565,7 @@ async function runChecks(browser) {
   const chatScroll = page.locator(".chat-scroll");
 
   await chatScroll.getByText("缓存文本消息", { exact: true }).waitFor();
+  await chatScroll.locator('img[alt="互传图片"]').waitFor();
   assert.equal(await chatScroll.locator('img[alt="互传图片"]').count(), 1);
   assert.equal(await chatScroll.locator(".chat-file-bubble").count(), 0);
   const initialChatText = await chatScroll.innerText();

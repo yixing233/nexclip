@@ -67,6 +67,10 @@ export function historyThumbnail(id: number): Promise<string> {
   return invoke("history_thumbnail", { id });
 }
 
+export function historyImagePath(id: number): Promise<string> {
+  return invoke("history_image_path", { id });
+}
+
 export async function historyCount(): Promise<number> {
   return invoke<number>("history_count");
 }

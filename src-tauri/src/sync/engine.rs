@@ -3,7 +3,7 @@
 //! 与旧版 SyncEngine 对齐的语义:
 //! - 上传:并发 4,失败重试 1/4/16s;文件条目不上传;凭证类失败 → 停止并标离线;
 //! - 远端条目:hash 命中 → TouchByHash 置顶(带 server_id);未命中 → 插入(origin=1),
-//!   图片先下载到本地缓存;手动推送/开启自动粘贴时写回剪贴板并注入当前前台应用;
+//!   历史补齐只存图片引用，实时推送可按设置写回剪贴板。
 //! - DevicesChanged → GET /api/devices 刷新 devices_cache.json(与旧版同格式)。
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,8 +29,6 @@ const UPLOAD_RETRY_MS: [u64; 3] = [1000, 4000, 16000];
 /// 引擎收件箱消息。
 #[derive(Debug)]
 pub enum EngineMsg {
-    /// 本地新捕获条目待上传(文件条目在入队前已被过滤)
-    LocalUpload,
     /// 远端推送:剪贴板条目
     RemoteEntry(serde_json::Value),
     /// 远端推送:文件互传
@@ -251,9 +249,7 @@ pub fn remove_pending_file_offer(offer_id: &str) {
 
 /// 本地捕获后调用(文件条目跳过)。
 pub fn submit_upload(_id: i64) {
-    if let Some(tx) = ENGINE_TX.get() {
-        let _ = tx.try_send(EngineMsg::LocalUpload);
-    }
+    // The durable outbox already contains the item. Wake its consumer directly.
     UPLOAD_WAKE.notify_one();
 }
 
@@ -379,7 +375,6 @@ async fn run_engine(
                     let _ = push_commands.send(PushCommand::Stop).await;
                 }
             }
-            EngineMsg::LocalUpload => { UPLOAD_WAKE.notify_one(); }
             EngineMsg::RemoteEntry(v) => {
                 if let Err(e) = handle_remote_entry(&app, &state, &v).await {
                     log::warn!("远端条目处理失败: {e}");
@@ -602,7 +597,7 @@ async fn run_upload_queue(app: AppHandle, state: Arc<Mutex<AppState>>) {
                     None => {}
                 }
             }
-            _ = UPLOAD_WAKE.notified() => { tokio::time::sleep(Duration::from_millis(150)).await; }
+            _ = UPLOAD_WAKE.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
         }
     }
@@ -616,23 +611,68 @@ async fn handle_remote_entry(
 ) -> Result<(), String> {
     let entry: api::ClipboardEntry = serde_json::from_value(v.clone())
         .map_err(|e| format!("条目解析失败: {e}"))?;
-    store_remote_entry(app, state, entry, true).await.map(|_| ())
+    let change = store_remote_entry(state, entry, true).await?;
+    if matches!(change, RemoteChange::Unchanged) {
+        return Ok(());
+    }
+    let _ = app.emit("clipboard-changed", ());
+    let RemoteChange::Stored { item, touched, created_ticks } = change else { return Ok(()); };
+    let (auto_paste, rich_text) = {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.settings.auto_paste, guard.settings.rich_text_enabled)
+    };
+
+    // 新内容通知(开关控制;自动粘贴的不再弹,避免噪声)
+    if !touched && !auto_paste {
+        let from = item.device_name.clone().unwrap_or_else(|| "其他设备".into());
+        let what = match item.entry_type.as_str() {
+            "Text" => item.text.as_deref().map(|t| {
+                let t = t.trim();
+                let cut: String = t.chars().take(40).collect();
+                if t.chars().count() > 40 { format!("{cut}…") } else { cut }
+            }),
+            "Image" => Some("[图片]".into()),
+            "File" => Some("[文件]".into()),
+            _ => None,
+        };
+        let body = what.unwrap_or_else(|| "新内容".into());
+        crate::notify(app, state, "NexClip 同步", &format!("{from} · {body}"));
+    }
+
+    // Write recent pushes to the clipboard only; receiving content must not type into an app.
+    if should_write_remote(auto_paste, created_ticks, crate::history::now_ticks()) {
+        if let Some(payload) = payload_for_remote(&item, rich_text) {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                // 接收侧已入库并置顶,这次系统剪贴板写入不能再被当成本机外部复制。
+                crate::platform::writer::submit_history(payload, 3000)
+            }).await;
+        }
+    }
+
+    // 智能直达 toast(远端文本)
+    if item.entry_type == "Text" {
+        if let Some(t) = &item.text {
+            crate::show_smart_toast(app, state, t);
+        }
+    }
+    Ok(())
 }
 
-/// 远端条目入库(推送与 REST 补齐共用)。
-///
-/// `apply_side_effects=false` 用于历史补齐:只补本地记录,不重放旧的自动粘贴。
-/// 返回是否新增了本地记录(false = 已存在/本机回显/重复内容置顶)。
+enum RemoteChange {
+    Unchanged,
+    CacheRestored,
+    Stored { item: HistoryItem, touched: bool, created_ticks: i64 },
+}
+
+/// 入库与窗口通知分开，历史补齐不会重放旧的通知或自动粘贴。
 async fn store_remote_entry(
-    app: &AppHandle,
     state: &Arc<Mutex<AppState>>,
     entry: api::ClipboardEntry,
-    apply_side_effects: bool,
-) -> Result<bool, String> {
-
+    live: bool,
+) -> Result<RemoteChange, String> {
     if entry.is_manual && state.lock().unwrap_or_else(|p| p.into_inner())
         .history.is_chat_deleted(entry.id).map_err(|e| e.to_string())? {
-        return Ok(false);
+        return Ok(RemoteChange::Unchanged);
     }
 
     // 自己上传内容的回显:服务端会把本机刚上传的条目再广播回来。
@@ -646,7 +686,7 @@ async fn store_remote_entry(
     };
     if !self_id.is_empty() && entry.device_id.eq_ignore_ascii_case(&self_id) {
         log::debug!("忽略本机上传条目的服务端回显(server_id={})", entry.id);
-        return Ok(false);
+        return Ok(RemoteChange::Unchanged);
     }
 
     // created_at:ISO → .NET Ticks(本地历史统一用 Ticks)
@@ -657,11 +697,18 @@ async fn store_remote_entry(
         .map(|d| millis_to_ticks(d.with_timezone(&chrono::Utc).timestamp_millis()))
         .unwrap_or_else(|| crate::history::now_ticks());
 
-    // 图片条目:先下载字节(命中本地缓存也重新落盘,保持 image_path 有效)
+    // Backfill stores metadata only. Live pushes still need the original for clipboard writeback.
     let mut image_path: Option<String> = None;
     let mut content_hash: Option<String> = None;
-    if entry.entry_type == "Image" {
-        // 已存在的服务端条目直接跳过,补齐旧历史时不重复下载图片。
+    if entry.entry_type == "Image" && !live {
+        if entry.image_ref.as_deref().is_none_or(|r| r.is_empty()) {
+            return Err("图片条目缺少 image_ref".into());
+        }
+        content_hash = entry.content_hash.as_deref()
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
+    } else if entry.entry_type == "Image" {
+        // 实时推送可能重放，已有原图时跳过。
         let known_item = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -670,7 +717,7 @@ async fn store_remote_entry(
                 .map_err(|e| e.to_string())?
         };
         if known_item.as_ref().and_then(|item| item.image_path.as_deref()).is_some_and(|path| std::path::Path::new(path).is_file()) {
-            return Ok(false);
+            return Ok(RemoteChange::Unchanged);
         }
         let Some(r) = entry.image_ref.as_deref().filter(|r| !r.is_empty()) else {
             return Err("图片条目缺少 image_ref".into());
@@ -702,20 +749,9 @@ async fn store_remote_entry(
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
             guard.history.restore_remote_image_cache(entry.id, content_hash.as_deref().unwrap_or_default(), image_path.as_deref().unwrap_or_default())
                 .map_err(|e| e.to_string())?;
-            let _ = app.emit("clipboard-changed", ());
-            return Ok(false);
+            return Ok(RemoteChange::CacheRestored);
         }
     }
-
-    let (auto_paste, device_id_local, _device_name_local, rich_text) = {
-        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            guard.settings.auto_paste,
-            guard.settings.device_id.clone(),
-            guard.settings.device_name.clone(),
-            guard.settings.rich_text_enabled,
-        )
-    };
 
     let is_manual = entry.is_manual;
     let item = HistoryItem {
@@ -728,17 +764,18 @@ async fn store_remote_entry(
         image_ref: entry.image_ref.clone(),
         file_paths_json: None,
         content_hash: content_hash.or_else(|| {
+            if entry.entry_type != "Text" { return None; }
             // 文本条目:内容哈希与本地算法一致(同一段内容跨端去重命中)
             entry.text.as_deref().map(|t| {
                 hash::hash_text(t, entry.html.as_deref().filter(|h| !h.is_empty()))
             })
         }),
-        device_id: if entry.device_id.is_empty() { device_id_local } else { entry.device_id.clone() },
+        device_id: if entry.device_id.is_empty() { self_id } else { entry.device_id.clone() },
         device_name: entry.device_name.clone(),
         source_app_name: if is_manual { Some("即时互传".into()) } else { None },
         source_app_path: None,
         source_app_icon: None,
-        created_at_ticks: if apply_side_effects && !is_manual { crate::history::now_ticks() } else { created_ticks },
+        created_at_ticks: if live && !is_manual { crate::history::now_ticks() } else { created_ticks },
         origin: ORIGIN_REMOTE,
         starred: entry.starred,
         remark: entry.remark.clone(),
@@ -747,11 +784,11 @@ async fn store_remote_entry(
 
     let hash = item.content_hash.clone().unwrap_or_default();
     let mut touched = false;
-    let inserted_new = {
+    {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         // A user can delete/clear while an image download is in flight.
         if is_manual && guard.history.is_chat_deleted(entry.id).map_err(|e| e.to_string())? {
-            return Ok(false);
+            return Ok(RemoteChange::Unchanged);
         }
         if guard
             .history
@@ -760,73 +797,34 @@ async fn store_remote_entry(
             .flatten()
             .is_some()
         {
-            return Ok(false);
+            return Ok(RemoteChange::Unchanged);
         }
         // 旧版铁律:手动互传条目**绝不去重**,必须每次插入新记录,
         // 否则 (a) 对话流会丢消息、(b) touch_by_hash 会把已有条目的
         // device_id/device_name 覆盖成远端设备,导致自己发的消息在互传页
         // 显示成"对方发的"。只有普通剪贴板内容才按 hash 置顶。
         if !is_manual && !hash.is_empty() {
-            touched = guard
-                .history
-                .touch_by_hash(&item)
-                .unwrap_or(false);
+            touched = match guard.history.touch_result(&item).map_err(|e| e.to_string())? {
+                crate::history::TouchResult::Older => return Ok(RemoteChange::Unchanged),
+                crate::history::TouchResult::Updated => true,
+                crate::history::TouchResult::Missing => false,
+            };
             if touched {
                 if let Some(path) = item.image_path.as_deref() {
                     guard.history.repair_image_cache(&hash, path, item.oversized).map_err(|e| e.to_string())?;
-                    let _ = app.emit("clipboard-changed", ());
                 }
             }
         }
-        let mut inserted_new = false;
         if !touched {
             // server_id UNIQUE 冲突返回 0:这是推送重放/历史补齐已存在的条目,
             // 不能再弹通知或重复自动粘贴。
             let inserted = guard.history.insert(&item).map_err(|e| e.to_string())?;
             if inserted == 0 {
-                return Ok(false);
+                return Ok(RemoteChange::Unchanged);
             }
-            inserted_new = true;
-        }
-        inserted_new
-    };
-
-    let _ = app.emit("clipboard-changed", ());
-
-    // 新内容通知(开关控制;自动粘贴的不再弹,避免噪声)
-    if apply_side_effects && !touched && !(auto_paste) {
-        let from = item.device_name.clone().unwrap_or_else(|| "其他设备".into());
-        let what = match item.entry_type.as_str() {
-            "Text" => item.text.as_deref().map(|t| {
-                let t = t.trim();
-                let cut: String = t.chars().take(40).collect();
-                if t.chars().count() > 40 { format!("{cut}…") } else { cut }
-            }),
-            "Image" => Some("[图片]".into()),
-            "File" => Some("[文件]".into()),
-            _ => None,
-        };
-        let body = what.unwrap_or_else(|| "新内容".into());
-        crate::notify(app, state, "NexClip 同步", &format!("{from} · {body}"));
-    }
-
-    // Write recent pushes to the clipboard only; receiving content must not type into an app.
-    if should_write_remote(apply_side_effects, auto_paste, created_ticks, crate::history::now_ticks()) {
-        if let Some(payload) = payload_for_remote(&item, rich_text) {
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                // 接收侧已入库并置顶,这次系统剪贴板写入不能再被当成本机外部复制。
-                crate::platform::writer::submit_history(payload, 3000)
-            }).await;
         }
     }
-
-    // 智能直达 toast(远端文本)
-    if apply_side_effects && item.entry_type == "Text" {
-        if let Some(t) = &item.text {
-            crate::show_smart_toast(app, state, t);
-        }
-    }
-    Ok(inserted_new)
+    Ok(RemoteChange::Stored { item, touched, created_ticks })
 }
 
 /// 连接建立后从服务端历史增量补齐本地缺失条目。
@@ -902,77 +900,152 @@ async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
         if entries.is_empty() {
             return;
         }
-        // 逐条按 server_id 精确判断,不能只看“最大 id”:本地可能有较新的条目
-        // 而中间仍存在空洞(某次推送漏掉),只看最大值会永久跳过缺口。
         let page_len = entries.len();
-        let mut known_in_page = 0usize;
-        let mut added = 0usize;
-        for entry in entries {
-            // 已清空的旧互传消息:跳过,不补回、不对账。
-            if entry.is_manual && entry.id <= chat_cleared_wave {
-                known_in_page += 1;
-                continue;
-            }
-            // 不能按“最大 server_id”提前跳过:本地可能有较新的条目,
-            // 而中间仍存在空洞(某次推送漏掉)。逐条精确判断。
-            let (known_item, deleted) = {
-                let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                (guard.history.find_by_server_id(entry.id).ok().flatten(),
-                    entry.is_manual && guard.history.is_chat_deleted(entry.id).unwrap_or(false))
-            };
-            let known = deleted || known_item.is_some_and(|item|
-                item.entry_type != "Image" || item.image_path.as_deref().is_some_and(|path| std::path::Path::new(path).is_file()));
-            if known {
-                // 对账:本机采集去重可能把远端互传消息的发送方改写成本机,
-                // 以服务端为准恢复,否则互传页会显示成「自己发的」或名字错乱。
-                if entry.is_manual {
-                    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Err(e) = guard.history.set_device_by_server_id(
-                        entry.id,
-                        &entry.device_id,
-                        entry.device_name.as_deref(),
-                    ) {
-                        log::warn!("互传发送方对账失败(server_id={}): {e}", entry.id);
-                    }
-                }
-                known_in_page += 1;
-                continue;
-            }
-            match store_remote_entry(app, state, entry, false).await {
-                Ok(true) => added += 1,
-                Ok(false) => known_in_page += 1,
-                Err(e) => log::warn!("远端历史条目补齐失败: {e}"),
-            }
-        }
-        if added > 0 {
-            log::info!("远端历史补齐完成: {added} 条");
-        }
-        // 整页都已存在 → 已追平,停止翻页;首次对账时继续往后翻,
-        // 让更早的互传消息也能被校正发送方。
-        if known_in_page == page_len && !full_reconcile {
+        let all_known = apply_history_page(state, entries, chat_cleared_wave, || {
+            let _ = app.emit("clipboard-changed", ());
+        }).await;
+        if page_len < PAGE as usize || (all_known && !full_reconcile) {
             return;
         }
-        // 继续翻页只用于覆盖最近的缺口;MAX_PAGES 限制总耗时。
     }
 }
 
-/// 远端条目 → 写入载荷。
-fn should_write_remote(side_effects: bool, enabled: bool, created: i64, now: i64) -> bool {
-    side_effects && enabled && now.abs_diff(created) <= 5 * 60 * 10_000_000
+async fn apply_history_page(
+    state: &Arc<Mutex<AppState>>,
+    entries: Vec<api::ClipboardEntry>,
+    chat_cleared_wave: i64,
+    notify: impl FnOnce(),
+) -> bool {
+    let page_len = entries.len();
+    let mut known_in_page = 0usize;
+    let mut changed = 0usize;
+    for entry in entries {
+        // 已清空的旧互传消息:跳过,不补回、不对账。
+        if entry.is_manual && entry.id <= chat_cleared_wave {
+            known_in_page += 1;
+            continue;
+        }
+        // 不能按“最大 server_id”提前跳过:本地可能有较新的条目,
+        // 而中间仍存在空洞(某次推送漏掉)。逐条精确判断。
+        let (known_item, deleted) = {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.history.find_by_server_id(entry.id).ok().flatten(),
+                entry.is_manual && guard.history.is_chat_deleted(entry.id).unwrap_or(false))
+        };
+        if deleted || known_item.is_some() {
+            // 对账:本机采集去重可能把远端互传消息的发送方改写成本机,
+            // 以服务端为准恢复,否则互传页会显示成「自己发的」或名字错乱。
+            if entry.is_manual && !deleted && known_item.as_ref().is_some_and(|item|
+                item.is_manual() && item.device_id != entry.device_id && !entry.device_id.is_empty()) {
+                let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(e) = guard.history.set_device_by_server_id(
+                    entry.id,
+                    &entry.device_id,
+                    entry.device_name.as_deref(),
+                ) {
+                    log::warn!("互传发送方对账失败(server_id={}): {e}", entry.id);
+                } else {
+                    changed += 1;
+                }
+            }
+            known_in_page += 1;
+            continue;
+        }
+        match store_remote_entry(state, entry, false).await {
+            Ok(RemoteChange::Unchanged) => known_in_page += 1,
+            Ok(_) => changed += 1,
+            Err(e) => log::warn!("远端历史条目补齐失败: {e}"),
+        }
+    }
+    if changed > 0 {
+        notify();
+        log::info!("远端历史补齐完成: {changed} 条");
+    }
+    known_in_page == page_len
+}
+
+/// 仅实时推送会检查自动写回开关和消息时效。
+fn should_write_remote(enabled: bool, created: i64, now: i64) -> bool {
+    enabled && now.abs_diff(created) <= 5 * 60 * 10_000_000
 }
 
 #[cfg(test)]
 mod remote_write_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn backfill_notifies_once_per_changed_page_without_downloading_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(AppState {
+            history: crate::history::HistoryStore::open(dir.path()).unwrap(),
+            settings: crate::settings::Settings { server_url: String::new(), ..Default::default() },
+            sync_status: Mutex::new(String::new()),
+        }));
+        state.lock().unwrap().history.set_max_entries(1000);
+        let mut refreshes = 0;
+        for page in 0..6 {
+            let entries: Vec<_> = (1..=100).map(|n| {
+                let id = 100 * page + n;
+                api::ClipboardEntry {
+                    id, entry_type: "Image".into(), device_id: "phone".into(),
+                    image_ref: Some(format!("{id}.png")),
+                    content_hash: Some(format!("{id:064x}")),
+                    ..Default::default()
+                }
+            }).collect();
+            assert!(!apply_history_page(&state, entries.clone(), 0, || refreshes += 1).await);
+            assert!(apply_history_page(&state, entries, 0, || refreshes += 1).await);
+        }
+        assert_eq!(refreshes, 6);
+        let images = state.lock().unwrap().history.query(None, Some("Image"), false, false, 600, 0).unwrap();
+        assert_eq!(images.len(), 600);
+        assert!(images.iter().all(|row| row.image_path.is_none() && row.image_ref.is_some()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_original_requests_share_the_download_and_restore_the_cache() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(AppState {
+            history: crate::history::HistoryStore::open(dir.path()).unwrap(),
+            settings: crate::settings::Settings {
+                server_url, storage_dir: dir.path().to_string_lossy().into_owned(),
+                is_paired: true, auth_token: "test".into(), device_id: "pc".into(),
+                ..Default::default()
+            },
+            sync_status: Mutex::new(String::new()),
+        }));
+        let entry = api::ClipboardEntry {
+            id: 42, entry_type: "Image".into(), device_id: "phone".into(),
+            image_ref: Some("sample.png".into()), content_hash: Some(hash::hash_bytes(b"original")),
+            ..Default::default()
+        };
+        apply_history_page(&state, vec![entry], 0, || {}).await;
+        let id = state.lock().unwrap().history.find_by_server_id(42).unwrap().unwrap().id;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert_eq!(request.next().unwrap(), "GET /api/images/sample.png HTTP/1.1");
+            for line in request { if line.is_empty() { break; } }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\noriginal").unwrap();
+        });
+        let (a, b) = tokio::join!(crate::commands::ready_item(&state, id), crate::commands::ready_item(&state, id));
+        let path = a.unwrap().image_path.unwrap();
+        assert_eq!(b.unwrap().image_path.as_ref(), Some(&path));
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(state.lock().unwrap().history.find_by_id(id).unwrap().unwrap().image_path, Some(path));
+    }
+
     #[test]
     fn only_recent_enabled_pushes_write_the_clipboard() {
         let now = crate::history::now_ticks();
-        assert!(should_write_remote(true, true, now - 60 * 10_000_000, now));
-        assert!(!should_write_remote(true, true, now - 301 * 10_000_000, now));
-        assert!(!should_write_remote(true, false, now, now));
-        assert!(!should_write_remote(false, true, now, now));
-        assert!(should_write_remote(true, true, now, now));
+        assert!(should_write_remote(true, now - 60 * 10_000_000, now));
+        assert!(!should_write_remote(true, now - 301 * 10_000_000, now));
+        assert!(!should_write_remote(false, now, now));
+        assert!(should_write_remote(true, now, now));
     }
 
     #[test]

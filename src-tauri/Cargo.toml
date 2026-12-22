@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.5"
+version = "2.0.6"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -23,7 +23,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 sha2 = "0.10"
+ring = "0.17.14"
 uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
 log = { version = "0.4", features = ["std"] }
 image = "0.25"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart", "stream"] }

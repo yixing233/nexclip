@@ -159,6 +159,7 @@ export default function Settings() {
             <SyncSection
               s={s}
               patch={patch}
+              applyPatch={applyPatch}
               devices={devices}
               onDevicesChanged={refreshCachedDevices}
               onRefreshSettings={refresh}
@@ -268,10 +269,11 @@ const SYNC_STATUS_LABEL: Record<string, { text: string; color: string }> = {
 };
 
 function SyncSection({
-  s, patch, devices, onDevicesChanged, onRefreshSettings,
+  s, patch, applyPatch, devices, onDevicesChanged, onRefreshSettings,
 }: {
   s: SettingsDto;
   patch: (p: SettingsPatch) => Promise<void>;
+  applyPatch: (p: SettingsPatch) => Promise<boolean>;
   devices: DeviceInfo[] | null;
   onDevicesChanged: () => Promise<void>;
   onRefreshSettings: () => Promise<void>;
@@ -320,6 +322,35 @@ function SyncSection({
   const [codeInput, setCodeInput] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [addressDraft, setAddressDraft] = useState<string | null>(null);
+  const [savingAddress, setSavingAddress] = useState(false);
+  const saving = useRef<Promise<boolean> | null>(null);
+  const commitAddress = (): Promise<boolean> => {
+    if (saving.current) return saving.current;
+    if (addressDraft === null) return Promise.resolve(true);
+    const serverUrl = addressDraft.trim().replace(/\/+$/, "");
+    if (serverUrl === s.serverUrl) {
+      setAddressDraft(null);
+      return Promise.resolve(true);
+    }
+    try {
+      const url = new URL(serverUrl);
+      if (!/^https?:\/\//i.test(serverUrl) || !url.hostname || url.search || url.hash) throw new Error();
+    } catch {
+      void message.error("请输入完整的 HTTP 或 HTTPS 服务器地址");
+      return Promise.resolve(false);
+    }
+    setTestResult(null);
+    setSavingAddress(true);
+    saving.current = applyPatch({ serverUrl }).then((ok) => {
+      if (ok) setAddressDraft((draft) => draft === addressDraft ? null : draft);
+      return ok;
+    }).finally(() => {
+      saving.current = null;
+      setSavingAddress(false);
+    });
+    return saving.current;
+  };
 
   // 实时连接状态(后端 sync-state 事件推送)
   useEffect(() => {
@@ -363,6 +394,7 @@ function SyncSection({
   }, [onDevicesChanged]);
 
   const doTest = async () => {
+    if (!await commitAddress()) return;
     setTesting(true);
     setTestResult(null);
     try {
@@ -378,6 +410,7 @@ function SyncSection({
   };
 
   const startPair = async () => {
+    if (!await commitAddress()) return;
     try {
       const res = await syncPairCreate();
       if (res.code) {
@@ -397,6 +430,7 @@ function SyncSection({
   };
 
   const confirmPair = async () => {
+    if (!await commitAddress()) return;
     if (!/^\d{6}$/.test(codeInput.trim())) {
       void message.error("请输入 6 位数字配对码");
       return;
@@ -422,8 +456,13 @@ function SyncSection({
         <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
           <Input
             style={{ width: 220 }}
-            value={s.serverUrl}
-            onChange={(e) => void patch({ serverUrl: e.target.value })}
+            aria-label="服务器地址"
+            readOnly={savingAddress}
+            value={addressDraft ?? s.serverUrl}
+            onChange={(e) => setAddressDraft(e.target.value)}
+            onBlur={() => void commitAddress()}
+            onPressEnter={(e) => { if (!e.nativeEvent.isComposing) e.currentTarget.blur(); }}
+            onKeyDown={(e) => { if (e.key === "Escape") setAddressDraft(null); }}
             placeholder="http://127.0.0.1:5033"
           />
           <Button size="small" loading={testing} onClick={() => void doTest()}>
@@ -439,6 +478,16 @@ function SyncSection({
           const st = SYNC_STATUS_LABEL[syncState?.status ?? "not_configured"] ?? SYNC_STATUS_LABEL.not_configured;
           return <Tag color={st.color}>{st.text}</Tag>;
         })()}
+      </Row>
+      <Row title="上传队列" desc={!s.isPaired ? "配对后开始上传" :
+        syncState?.failedUploads ? "失败的条目保留在队列中，稍后自动重试" : undefined}>
+        <span role="status" style={{ fontVariantNumeric: "tabular-nums" }}>
+          {syncState?.pendingUploads == null ? "读取中…" :
+            syncState.pendingUploads ? "待上传 " + syncState.pendingUploads + " 条" : "无待上传内容"}
+          {!!syncState?.failedUploads && <Tag color="warning" style={{ marginInlineStart: 8 }}>
+            其中 {syncState.failedUploads} 条失败
+          </Tag>}
+        </span>
       </Row>
 
       </div>
@@ -772,7 +821,7 @@ function GeneralSection({
       </div>
       <SectionTitle>更新</SectionTitle>
       <div className="settings-group">
-      <Row title="自动检查更新" desc="启动时检查新版本">
+      <Row title="自动检查更新" desc="启动时和运行期间每 12 小时检查，下载前提醒">
         <Toggle checked={s.autoCheckUpdate} onChange={(v) => void patch({ autoCheckUpdate: v })} />
       </Row>
       <Row title="更新下载来源">
@@ -782,8 +831,8 @@ function GeneralSection({
           value={s.updateSource}
           onChange={(v) => void patch({ updateSource: v })}
           options={[
+            { value: "direct", label: "官方直连（默认）" },
             { value: "github", label: "GitHub" },
-            { value: "direct", label: "服务器直连" },
           ]}
         />
       </Row>
@@ -1829,7 +1878,7 @@ function AboutSection({
       </Row>
       <Row
         title="检查更新"
-        desc={`来源:${s.updateSource === "direct" ? "服务器直连" : "GitHub Releases"}(在「通用」中切换)`}
+        desc={`官方版本清单 · 首选下载渠道为${s.updateSource === "direct" ? "官方直连" : " GitHub"}`}
       >
         <Button size="small" loading={checking} onClick={() => void doCheck()}>
           检查

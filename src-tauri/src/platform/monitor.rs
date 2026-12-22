@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
-/// 150ms 去抖(与旧版一致:等序列号稳定再捕获)。
-const DEBOUNCE_MS: u64 = 150;
+/// Keep a short settling interval for clipboard owners publishing multiple formats.
+const DEBOUNCE_MS: u64 = 50;
 /// 轮询兜底间隔(序列号短路,零开销检查)。
 const POLL_MS: u64 = 2000;
 /// 进入暂停状态后只做低频健康检查，不重复重放失败的访问请求。
@@ -377,7 +377,7 @@ fn run_capture_worker(
         if BUSY.load(Ordering::SeqCst) || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
             continue;
         }
-        // 去抖:等待 150ms 后序列号未变才捕获(连续复制时只取最后一次)
+        // 序列号稳定后才捕获，连续复制时只取最后一次。
         std::thread::sleep(std::time::Duration::from_millis(DEBOUNCE_MS));
         if unsafe { GetClipboardSequenceNumber() } != seq
             || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst)

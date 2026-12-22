@@ -7,11 +7,12 @@ import type { InputRef, MenuProps, TooltipProps } from "antd";
 import { Icon } from "../icons";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import HistoryComparison from "../components/HistoryComparison";
+import { HistoryImage, renderHistoryPreview } from "../components/HistoryImage";
 import { HistoryVirtualList, type HistoryVirtualListHandle } from "../components/HistoryVirtualList";
 import type { IconName } from "../icons";
 import {
   copyItem, historyDeleteBatch, historyDetail, historyDragOut, historyEntryTags,
-  historyKnownTags, historyOcr, historyQuery, historySetTags, historyThumbnail,
+  historyKnownTags, historyOcr, historyQuery, historySetTags, historyImagePath,
   historyToggleStar, historyUndoDelete, historyUpdateRemark, historyUpdateText,
   imageSrc, pasteItem, pinHistoryItem, setPinned,
   type HistoryItem,
@@ -1091,7 +1092,7 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
           />
         ) : (
           /* PreviewGroup 通过 React context 覆盖当前挂载的图片条目，保留缩放和切图。 */
-          <AntImage.PreviewGroup>
+          <AntImage.PreviewGroup preview={{ imageRender: renderHistoryPreview }}>
             <HistoryVirtualList
               ref={virtualRef}
               items={items}
@@ -1481,7 +1482,8 @@ function EntryCard({
     (id) => item.entryType === "Text" || (id !== "edit" && id !== "remark"),
   );
   const showQuickActions = !batchMode && (selected || hover);
-  const canDragOut = item.entryType === "File" ? item.files.length > 0 : item.entryType === "Image" && !!item.imagePath;
+  const hasImage = item.entryType === "Image" && !!(item.imagePath || item.imageRef);
+  const canDragOut = item.entryType === "File" ? item.files.length > 0 : hasImage;
 
   function runAction(key: string) {
     switch (key) {
@@ -1509,7 +1511,8 @@ function EntryCard({
       case "tags": onEditTags(); break;
       case "ocr": onOcr(); break;
       case "reveal-image":
-        void smartExec({ kind: "locate_path", arg: item.imagePath ?? "" });
+        void historyImagePath(item.id).then(arg => smartExec({ kind: "locate_path", arg }))
+          .catch(error => message.error(`打开失败，${String(error)}`));
         break;
       case "reveal-file":
         void smartExec({ kind: "open_path", arg: item.files[0]?.path ?? "" });
@@ -1554,14 +1557,14 @@ function EntryCard({
       ...(item.entryType === "Image"
         ? ([
             { type: "divider" },
-            ...(item.imagePath
+            ...(hasImage
               ? [{ key: "reveal-image", icon: <Icon name="folderOpen" size={13} />, label: "打开所在位置" }]
               : []),
             {
               key: "ocr",
               icon: <Icon name="type" size={13} />,
               label: "提取文本",
-              disabled: !item.imagePath,
+              disabled: !hasImage,
             },
           ] as NonNullable<MenuProps["items"]>)
         : []),
@@ -1882,7 +1885,7 @@ function EntryBody({
   textError: boolean;
 }) {
   if (item.entryType === "Image") {
-    if (!item.imagePath && item.oversized) {
+    if (!item.imagePath && !item.imageRef && item.oversized) {
       return (
         <div
           style={{
@@ -1902,7 +1905,7 @@ function EntryBody({
         </div>
       );
     }
-    return item.imagePath ? <HistoryImage item={item} /> : (
+    return item.imagePath || item.imageRef ? <HistoryImage key={item.id} item={item} /> : (
       <span style={{ fontSize: 13, color: "var(--ant-color-text-tertiary, #999)" }}>[图片(远端,待下载)]</span>
     );
   }
@@ -1995,66 +1998,6 @@ function EntryBody({
       error={textError}
     />
   );
-}
-
-function HistoryImage({ item }: { item: HistoryItem }) {
-  const container = useRef<HTMLDivElement>(null);
-  const [nearby, setNearby] = useState(false);
-  const [thumbnail, setThumbnail] = useState<string | null>(null);
-  const thumbnailKey = `${item.id}:${item.imagePath ?? ""}`;
-  const requestedThumbnailKey = useRef<string | null>(null);
-  useEffect(() => {
-    const node = container.current;
-    if (!node) return;
-    const observer = new IntersectionObserver(([entry]) => setNearby(entry.isIntersecting), {
-      root: node.closest(".scroll-area"), rootMargin: "160px",
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    setThumbnail(null);
-    requestedThumbnailKey.current = null;
-  }, [thumbnailKey]);
-  useEffect(() => {
-    if (!nearby || requestedThumbnailKey.current === thumbnailKey) return;
-    const requestKey = thumbnailKey;
-    requestedThumbnailKey.current = requestKey;
-    void historyThumbnail(item.id)
-      .then((path) => {
-        if (requestedThumbnailKey.current === requestKey) setThumbnail(path);
-      })
-      .catch((error) => {
-        if (requestedThumbnailKey.current === requestKey) requestedThumbnailKey.current = null;
-        console.error(error);
-      });
-  }, [nearby, item.id, thumbnailKey]);
-  return <div
-    ref={container}
-    style={{
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      // 与 estimateHistoryEntryHeight 的 166px 行高匹配,避免图片加载或离开视口时塌缩。
-      height: 120,
-      minHeight: 120,
-      overflow: "hidden",
-      lineHeight: 0,
-    }}
-  >
-    {thumbnail ? <AntImage
-      src={imageSrc(thumbnail)} alt="剪贴板图片" width="100%"
-      onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
-      style={{
-        width: "100%",
-        height: "100%",
-        borderRadius: 6,
-        objectFit: "contain",
-        display: "block",
-      }}
-      preview={{ src: imageSrc(item.imagePath!), mask: <span style={{ fontSize: 11 }}>点击预览</span> }}
-    /> : <span style={{ color: "var(--ant-color-text-tertiary, #999)", fontSize: 12 }}>图片缩略图</span>}
-  </div>;
 }
 
 const CODE_TOKEN_CLASS: Record<CodeTokenKind, string> = {

@@ -177,7 +177,7 @@ impl Default for Settings {
             start_minimized: true,
             close_to_tray: true,
             auto_check_update: true,
-            update_source: "github".into(),
+            update_source: "direct".into(),
             monitor_enabled: true,
             sensitive_clear_enabled: false,
             sensitive_clear_delay_seconds: SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS,
@@ -329,7 +329,7 @@ pub struct SettingsDto {
     close_to_tray: Option<bool>,
     #[serde(rename = "AutoCheckUpdate")]
     auto_check_update: Option<bool>,
-    #[serde(rename = "UpdateSource")]
+    #[serde(rename = "UpdateDownloadSource")]
     update_source: Option<String>,
     #[serde(rename = "MonitorEnabled")]
     monitor_enabled: Option<bool>,

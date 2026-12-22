@@ -13,6 +13,7 @@ use crate::settings;
 use crate::AppState;
 
 type SharedState = Arc<Mutex<AppState>>;
+mod history_images;
 
 static PIN_CLOSE_REQUESTED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
@@ -378,18 +379,20 @@ pub fn history_detail(state: State<SharedState>, id: i64) -> Result<HistoryItemD
 
 #[tauri::command]
 pub async fn history_thumbnail(state: State<'_, SharedState>, id: i64) -> Result<String, String> {
-    static DECODERS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    let _permit = DECODERS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await.map_err(|e| e.to_string())?;
-    let path = item_by_id(state.inner(), id)?.image_path.ok_or("图片缓存缺失")?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let source = std::path::Path::new(&path);
-        let thumbnail = source.with_extension("thumb.png");
-        if !thumbnail.exists() {
-            let image = image::open(source).map_err(|e| e.to_string())?;
-            image.thumbnail(320, 160).save(&thumbnail).map_err(|e| e.to_string())?;
-        }
-        Ok(thumbnail.to_string_lossy().into_owned())
-    }).await.map_err(|e| e.to_string())?
+    history_images::resolve(state.inner(), id, true).await
+}
+
+#[tauri::command]
+pub async fn history_image_path(state: State<'_, SharedState>, id: i64) -> Result<String, String> {
+    history_images::resolve(state.inner(), id, false).await
+}
+
+pub(crate) async fn ready_item(state: &SharedState, id: i64) -> Result<HistoryItem, String> {
+    let mut item = item_by_id(state, id)?;
+    if item.entry_type == "Image" && !item.image_path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file()) {
+        item.image_path = Some(history_images::resolve(state, id, false).await?);
+    }
+    Ok(item)
 }
 
 #[tauri::command]
@@ -511,8 +514,8 @@ pub fn chat_clear(
 
 /// 把历史图片另存为(系统"另存为"对话框)。返回保存路径,用户取消返回 None。
 #[tauri::command]
-pub fn save_image_as(state: State<SharedState>, id: i64) -> Result<Option<String>, String> {
-    let item = item_by_id(state.inner(), id)?;
+pub async fn save_image_as(state: State<'_, SharedState>, id: i64) -> Result<Option<String>, String> {
+    let item = ready_item(state.inner(), id).await?;
     if item.entry_type != "Image" {
         return Err("该条目不是图片".into());
     }
@@ -1314,20 +1317,11 @@ pub struct UpdateResultDto {
     pub error_message: Option<String>,
 }
 
-/// 检查更新:按设置的来源(github / 服务器直连)。auth_token 不参与本请求。
+/// 只读取官方签名清单，偏好设置决定安装包下载顺序。
 #[tauri::command]
 pub async fn check_update(state: State<'_, SharedState>) -> Result<UpdateResultDto, String> {
-    // 先取设置值再发请求,不跨 await 持锁
-    let (source, server_url) = {
-        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            guard.settings.update_source.clone(),
-            guard.settings.server_url.clone(),
-        )
-    };
-    let current = crate::VERSION.to_string();
-    let r = crate::update::check(&source, &server_url, &current).await;
-    crate::update::cache_result(&r);
+    let source = state.lock().unwrap_or_else(|p| p.into_inner()).settings.update_source.clone();
+    let r = crate::update::check(&source, crate::VERSION).await;
     Ok(UpdateResultDto {
         success: r.success,
         has_update: r.has_update,
@@ -1419,8 +1413,8 @@ fn payload_from_item(item: &HistoryItem, rich_text: bool) -> Result<crate::platf
 #[tauri::command]
 pub async fn copy_item(state: State<'_, SharedState>, id: i64) -> Result<(), String> {
     let state = state.inner().clone();
+    let item = ready_item(&state, id).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        let item = item_by_id(&state, id)?;
         let rich_text = state.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
         crate::platform::writer::submit_history(payload_from_item(&item, rich_text)?, 3000)
     }).await.map_err(|e| e.to_string())?
@@ -1453,8 +1447,8 @@ pub async fn paste_item(
 
     // 写剪贴板(专用线程执行阻塞调用;超时兜底)
     let state2 = state.inner().clone();
+    let item = ready_item(&state2, id).await?;
     let paste = tauri::async_runtime::spawn_blocking(move || {
-        let item = item_by_id(&state2, id)?;
         let rich_text = !plain_text.unwrap_or(false)
             && state2.lock().unwrap_or_else(|p| p.into_inner()).settings.rich_text_enabled;
         crate::platform::paste::prepare(payload_from_item(&item, rich_text)?)
@@ -1500,6 +1494,8 @@ pub fn toggle_main(app: tauri::AppHandle) -> Result<(), String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStateDto {
+    pub pending_uploads: i64,
+    pub failed_uploads: i64,
     /// not_configured / connecting / connected / reconnecting / disconnected / offline
     pub status: String,
     pub is_paired: bool,
@@ -1517,7 +1513,10 @@ pub fn sync_get_state(state: State<SharedState>) -> Result<SyncStateDto, String>
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let s = &guard.settings;
+    let (pending_uploads, failed_uploads) = guard.history.upload_counts().map_err(|e| e.to_string())?;
     Ok(SyncStateDto {
+        pending_uploads,
+        failed_uploads,
         status,
         is_paired: s.is_paired,
         server_url: s.server_url.clone(),
@@ -1840,7 +1839,7 @@ fn is_chat_message(item: &HistoryItem) -> bool {
     (item.is_manual() || item.origin == crate::history::ORIGIN_MANUAL)
         && ((item.entry_type == "Text"
             && item.text.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false))
-            || (item.entry_type == "Image" && item.image_path.is_some()))
+            || (item.entry_type == "Image" && (item.image_path.is_some() || item.image_ref.is_some())))
 }
 
 /// 互传消息视图模型(只含聊天气泡需要的字段 + 明确的发送方判定)。
@@ -2932,7 +2931,7 @@ pub async fn pin_history_item(
     id: i64,
 ) -> Result<(), String> {
     let state = state.inner().clone();
-    let item = item_by_id(&state, id)?;
+    let item = ready_item(&state, id).await?;
     match item.entry_type.as_str() {
         "Text" => create_text_pin(
             &app,
@@ -2947,15 +2946,6 @@ pub async fn pin_history_item(
                 })
                 .await
                 .map_err(|error| error.to_string())??
-            } else if let Some(image_ref) = item.image_ref.as_deref().filter(|image_ref| !image_ref.is_empty()) {
-                let (server_url, device_id, token) = {
-                    let settings = &state.lock().unwrap_or_else(|p| p.into_inner()).settings;
-                    (settings.server_url.clone(), settings.device_id.clone(), settings.auth_token.clone())
-                };
-                crate::sync::api::download_image(&server_url, &device_id, &token, image_ref)
-                    .await
-                    .map_err(|error| format!("远端图片下载失败: {}", error.message))?
-                    .ok_or_else(|| "远端图片已不存在".to_string())?
             } else {
                 return Err("图片缓存缺失".into());
             };
@@ -4466,6 +4456,9 @@ mod tests {
         image.entry_type = "Image".into();
         image.image_path = Some("C:\\cache\\peer.png".into());
         image.source_app_name = Some("即时互传".into());
+        assert!(is_chat_message(&image));
+        image.image_path = None;
+        image.image_ref = Some("remote.png".into());
         assert!(is_chat_message(&image));
     }
 

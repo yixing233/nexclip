@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+use std::time::Duration;
+use super::route;
 
 const TIMEOUT_SECS: u64 = 15;
 
@@ -58,6 +61,8 @@ pub struct ClipboardEntry {
     pub html: Option<String>,
     #[serde(alias = "ImageRef")]
     pub image_ref: Option<String>,
+    #[serde(alias = "ContentHash")]
+    pub content_hash: Option<String>,
     #[serde(alias = "DeviceId")]
     pub device_id: String,
     #[serde(alias = "DeviceName")]
@@ -122,11 +127,61 @@ fn endpoint(server_url: &str, path: &str) -> String {
     format!("{}/{}", server_url.trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-fn client() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
+type Pool = LazyLock<Result<reqwest::Client, ApiError>>;
+
+fn pool(builder: reqwest::ClientBuilder, timeout: u64) -> Result<reqwest::Client, ApiError> {
+    builder.timeout(Duration::from_secs(timeout))
+        .pool_idle_timeout(Duration::from_secs(75))
+        .pool_max_idle_per_host(6)
         .build()
         .map_err(|e| ApiError { message: e.to_string(), status: None, code: None })
+}
+
+pub(super) fn client() -> Result<&'static reqwest::Client, ApiError> {
+    static HTTP: Pool = LazyLock::new(|| pool(reqwest::Client::builder(), TIMEOUT_SECS));
+    HTTP.as_ref().map_err(Clone::clone)
+}
+
+pub(super) fn direct_client() -> Result<&'static reqwest::Client, ApiError> {
+    static DIRECT: Pool = LazyLock::new(|| pool(
+        reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none()),
+        TIMEOUT_SECS,
+    ));
+    DIRECT.as_ref().map_err(Clone::clone)
+}
+
+async fn execute(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+    let (standard, request) = req.build_split();
+    let mut request = request?;
+    let Some(url) = route::direct_url(request.url()) else {
+        return standard.execute(request).await;
+    };
+    let Ok(direct) = direct_client() else { return standard.execute(request).await; };
+    let fallback = request.try_clone();
+    *request.url_mut() = url;
+    match direct.execute(request).await {
+        Err(error) => {
+            route::unavailable();
+            // Only a failed connection is safe to retry for writes. Streaming
+            // bodies are not cloneable and stay in the existing retry queue.
+            if let Some(original) = fallback {
+                if error.is_connect() || *original.method() == reqwest::Method::GET {
+                    return standard.execute(original).await;
+                }
+            }
+            Err(error)
+        }
+        Ok(response) => {
+            if response.status().is_server_error() {
+                route::unavailable();
+                if let Some(original) = fallback.filter(|r| *r.method() == reqwest::Method::GET) {
+                    return standard.execute(original).await;
+                }
+            }
+            Ok(response)
+        }
+    }
 }
 
 /// 解析错误响应 → (给用户看的描述, 机器可读 code)。
@@ -201,7 +256,7 @@ fn with_device_auth(
 async fn send_prepared(
     req: reqwest::RequestBuilder, allowed: &[u16],
 ) -> Result<reqwest::Response, ApiError> {
-    let resp = req.send().await.map_err(|e| ApiError {
+    let resp = execute(req).await.map_err(|e| ApiError {
         message: describe_transport_error(&e),
         status: None,
         code: None,
@@ -380,15 +435,27 @@ pub async fn update_entry_metadata(
 pub async fn download_image(
     server_url: &str, device_id: &str, token: &str, image_ref: &str,
 ) -> Result<Option<Vec<u8>>, ApiError> {
+    Ok(fetch_image(server_url, device_id, token, image_ref, false).await?.map(|(bytes, _)| bytes))
+}
+
+/// Older servers ignore the query parameter and return a reusable original.
+pub async fn fetch_image(
+    server_url: &str, device_id: &str, token: &str, image_ref: &str, thumbnail: bool,
+) -> Result<Option<(Vec<u8>, bool)>, ApiError> {
+    let mut request = client()?.get(endpoint(server_url, &format!("/api/images/{}", image_ref.trim_start_matches('/'))));
+    if thumbnail {
+        request = request.query(&[("thumbnail", "1")]);
+    }
     let resp = send_allowing(
-        client()?.get(endpoint(server_url, &format!("/api/images/{}", image_ref.trim_start_matches('/')))),
+        request,
         device_id, token, &[404],
     ).await?;
     let status = resp.status().as_u16();
     if status == 404 || status == 204 {
         return Ok(None);
     }
-    resp.bytes().await.map(|b| Some(b.to_vec())).map_err(|e| ApiError {
+    let is_thumbnail = resp.headers().get("x-nexclip-thumbnail").is_some_and(|h| h == "1");
+    resp.bytes().await.map(|b| Some((b.to_vec(), is_thumbnail))).map_err(|e| ApiError {
         message: format!("图片下载失败: {e}"),
         status: Some(status),
         code: None,
@@ -399,12 +466,12 @@ pub async fn download_image(
 
 const TRANSFER_TIMEOUT_SECS: u64 = 30 * 60;
 
-fn transfer_client() -> Result<reqwest::Client, ApiError> {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(TIMEOUT_SECS))
-        .timeout(std::time::Duration::from_secs(TRANSFER_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| ApiError { message: e.to_string(), status: None, code: None })
+fn transfer_client() -> Result<&'static reqwest::Client, ApiError> {
+    static TRANSFER: Pool = LazyLock::new(|| pool(
+        reqwest::Client::builder().connect_timeout(Duration::from_secs(TIMEOUT_SECS)),
+        TRANSFER_TIMEOUT_SECS,
+    ));
+    TRANSFER.as_ref().map_err(Clone::clone)
 }
 
 /// 文件传输 offer(`POST /api/file-offers` 返回)。
@@ -1147,7 +1214,7 @@ pub async fn test_connection(server_url: &str) -> Result<(bool, String), ApiErro
         return Ok((false, "请先输入服务器地址。".into()));
     }
     let start = std::time::Instant::now();
-    let resp = client()?.get(endpoint(server_url, "/api/health")).send().await;
+    let resp = execute(client()?.get(endpoint(server_url, "/api/health"))).await;
     let elapsed = start.elapsed().as_millis();
     match resp {
         Ok(r) => {
@@ -1178,6 +1245,35 @@ pub(crate) fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn consecutive_requests_reuse_tcp_without_reusing_credentials() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut input = BufReader::new(socket.try_clone().unwrap());
+            for identity in ["first", "second"] {
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(input.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    headers.push_str(&line.to_ascii_lowercase());
+                }
+                assert!(headers.contains(&format!("x-device-id: {identity}\r\n")));
+                assert!(headers.contains(&format!("x-device-token: test-{identity}\r\n")));
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"items\":[]}").unwrap();
+            }
+        });
+        for id in ["first", "second"] {
+            get_remote_history(&url, id, &format!("test-{id}"), 0, 10, None).await.unwrap();
+        }
+        server.join().unwrap();
+    }
 
     #[test]
     fn mime_guess() {

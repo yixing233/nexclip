@@ -189,6 +189,8 @@ export function lastSeenText(online: boolean | undefined, lastSeenAt: string | n
 }
 
 export interface SyncState {
+  pendingUploads?: number;
+  failedUploads?: number;
   status: string;
   isPaired: boolean;
   serverUrl: string;

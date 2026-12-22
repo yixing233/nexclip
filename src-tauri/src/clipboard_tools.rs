@@ -14,17 +14,6 @@ mod native;
 // 与 commands::SharedState 相同；commands 内的别名当前为模块私有。
 type SharedState = Arc<Mutex<AppState>>;
 
-fn item_by_id(state: &SharedState, id: i64) -> Result<HistoryItem, String> {
-    let guard = state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard
-        .history
-        .find_by_id(id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "条目不存在".to_string())
-}
-
 fn ocr_image_path(item: &HistoryItem) -> Result<String, String> {
     if item.entry_type != TYPE_IMAGE {
         return Err("仅历史图片支持 OCR".to_string());
@@ -67,7 +56,7 @@ fn drag_paths_for_item(item: &HistoryItem) -> Result<Vec<String>, String> {
 #[tauri::command]
 pub async fn history_ocr(state: State<'_, SharedState>, id: i64) -> Result<String, String> {
     let path = {
-        let item = item_by_id(state.inner(), id)?;
+        let item = crate::commands::ready_item(state.inner(), id).await?;
         ocr_image_path(&item)?
     };
     let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
@@ -95,7 +84,7 @@ pub(crate) fn ocr_png(engine: &str, png: &[u8]) -> Result<String, String> {
 #[tauri::command]
 pub async fn history_drag_out(app: tauri::AppHandle, state: State<'_, SharedState>, id: i64) -> Result<(), String> {
     let paths = {
-        let item = item_by_id(state.inner(), id)?;
+        let item = crate::commands::ready_item(state.inner(), id).await?;
         drag_paths_for_item(&item)?
     };
     drop(state);

@@ -5,6 +5,7 @@
 
 pub mod pinyin;
 mod store;
+pub(crate) use store::TouchResult;
 
 pub use store::{
     millis_to_ticks, now_ticks, ticks_to_millis, HistoryItem, HistoryStore, HistoryUndoError,

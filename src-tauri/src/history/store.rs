@@ -208,6 +208,13 @@ pub struct HistoryStore {
     inner: Mutex<Inner>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum TouchResult {
+    Missing,
+    Older,
+    Updated,
+}
+
 impl HistoryStore {
     pub fn open(storage_dir: &Path) -> Result<Self, rusqlite::Error> {
         map_io(storage_dir_creation(storage_dir))?;
@@ -434,6 +441,13 @@ impl HistoryStore {
                         "%{}%",
                         escape_like(s.trim().to_lowercase().as_str())
                     )));
+                    next_idx += 1;
+                }
+                // Trigram MATCH narrows candidates. LIKE retains the exact field, case
+                // and pinyin semantics, including literal % and _.
+                if let Some(phrase) = search_phrase(s) {
+                    conds.push(format!("id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{next_idx})"));
+                    bind_values.push(rusqlite::types::Value::Text(phrase));
                     next_idx += 1;
                 }
                 conds.push(format!("({})", parts.join(" OR ")));
@@ -707,11 +721,15 @@ impl HistoryStore {
     /// 外部复制或远端新内容重复时,置顶普通剪贴板条目并更新本次来源。
     /// 互传消息不参与去重,保留发送方和发送时间;历史内部回写在监听层过滤。
     pub fn touch_by_hash(&self, item: &HistoryItem) -> Result<bool, rusqlite::Error> {
+        Ok(self.touch_result(item)? != TouchResult::Missing)
+    }
+
+    pub(crate) fn touch_result(&self, item: &HistoryItem) -> Result<TouchResult, rusqlite::Error> {
         if item.is_manual() {
-            return Ok(false);
+            return Ok(TouchResult::Missing);
         }
         let Some(content_hash) = item.content_hash.as_deref().filter(|hash| !hash.is_empty()) else {
-            return Ok(false);
+            return Ok(TouchResult::Missing);
         };
         self.with_inner(|inner| {
             let conn = &mut inner.conn;
@@ -731,7 +749,7 @@ impl HistoryStore {
                 Some(v) => Some(v),
                 None if item.entry_type == TYPE_TEXT => {
                     let Some(text) = item.text.as_deref() else {
-                        return Ok(false);
+                        return Ok(TouchResult::Missing);
                     };
                     tx.query_row(
                         "SELECT id, created_at, html FROM entries WHERE type = 'Text'
@@ -747,11 +765,11 @@ impl HistoryStore {
             };
             let (id, old_created_at, existing_html) = match row {
                 Some(v) => v,
-                None => return Ok(false),
+                None => return Ok(TouchResult::Missing),
             };
             // 补齐旧历史和迟到的捕获结果不能覆盖更新的来源或倒退排序。
             if item.created_at_ticks < old_created_at {
-                return Ok(true);
+                return Ok(TouchResult::Older);
             }
 
             let incoming_html = item.html.as_deref().filter(|html| !html.is_empty());
@@ -762,7 +780,8 @@ impl HistoryStore {
                 "UPDATE entries SET
                     created_at = ?1, device_id = ?2, device_name = ?3,
                     source_app_name = ?4, source_app_path = ?5, source_app_icon = ?6,
-                    origin = ?8, content_hash = ?9, html = ?10
+                    origin = ?8, content_hash = ?9, html = ?10,
+                    image_ref = COALESCE(?11, image_ref)
                  WHERE id = ?7",
                 params![
                     item.created_at_ticks,
@@ -775,6 +794,7 @@ impl HistoryStore {
                     item.origin,
                     content_hash,
                     merged_html,
+                    item.image_ref,
                 ],
             )?;
 
@@ -789,7 +809,7 @@ impl HistoryStore {
             }
             refresh_search_blobs(&tx, id)?;
             tx.commit()?;
-            Ok(true)
+            Ok(TouchResult::Updated)
         })
     }
 
@@ -819,6 +839,14 @@ impl HistoryStore {
                 params![id], read_item,
             ).optional()
         })
+    }
+
+    /// A nonzero retry time is set only after the immediate retry budget was exhausted.
+    pub fn upload_counts(&self) -> Result<(i64, i64), rusqlite::Error> {
+        self.with_inner(|inner| inner.conn.query_row(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE available_at > 0) FROM upload_outbox",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ))
     }
 
     pub fn pending_uploads(&self, limit: i64) -> Result<Vec<(i64, i64)>, rusqlite::Error> {
@@ -1582,7 +1610,48 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     ensure_column(conn, "oversized", "INTEGER NOT NULL DEFAULT 0")?;
     backfill_content_hashes(conn)?;
     backfill_search_blobs(conn)?;
+    ensure_search_index(conn)?;
     Ok(())
+}
+
+fn search_phrase(s: &str) -> Option<String> {
+    if s.contains('\0') || s.trim() != s || s.chars().nth(2).is_none() {
+        return None;
+    }
+    Some(format!("\"{}\"", s.replace('"', "\"\"")))
+}
+
+/// Build once on upgrade. Keep the index and its triggers in the same transaction so
+/// an interrupted migration cannot leave a partially indexed history.
+fn ensure_search_index(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='history_fts')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let columns = "text,remark,source_app_name,device_name,file_paths,pinyin_blob,initials_blob";
+    let projection = |prefix: &str| columns.split(',').map(|col| {
+        if col == "file_paths" {
+            format!("replace({prefix}file_paths,char(92)||char(92),char(92))")
+        } else {
+            format!("{prefix}{col}")
+        }
+    }).collect::<Vec<_>>().join(",");
+    let insert = format!("INSERT INTO history_fts(rowid,{columns}) VALUES(new.id,{});", projection("new."));
+    let changed = columns.split(',').map(|col| format!("old.{col} IS NOT new.{col}"))
+        .collect::<Vec<_>>().join(" OR ");
+    tx.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE history_fts USING fts5({columns},content='',contentless_delete=1,tokenize='trigram');
+         INSERT INTO history_fts(rowid,{columns}) SELECT id,{} FROM entries;
+         CREATE TRIGGER history_fts_insert AFTER INSERT ON entries BEGIN {insert} END;
+         CREATE TRIGGER history_fts_delete AFTER DELETE ON entries BEGIN
+             DELETE FROM history_fts WHERE rowid=old.id;
+         END;
+         CREATE TRIGGER history_fts_update AFTER UPDATE OF {columns} ON entries WHEN {changed} BEGIN
+             DELETE FROM history_fts WHERE rowid=old.id;
+             {insert}
+         END;", projection("")
+    ))?;
+    tx.commit()
 }
 
 /// 兼容旧库:按需新增列(PRAGMA table_info 逐列检查)。
@@ -2447,6 +2516,48 @@ mod tests {
         let store = HistoryStore::open(&dir).unwrap();
         assert!(store.is_chat_deleted(42).unwrap());
         assert!(!store.is_chat_deleted(43).unwrap());
+    }
+
+    #[test]
+    fn indexed_search_migrates_and_tracks_edits_deletes_and_undo() {
+        let dir = temp_dir("fts");
+        let db = HistoryStore::open(&dir).unwrap();
+        let mut row = item(TYPE_TEXT, Some("测试剪贴板 xyz%_\"end"), "PC");
+        row.remark = Some("项目记录".into());
+        let id = db.insert(&row).unwrap();
+        db.with_inner(|inner| inner.conn.execute_batch(
+            "DROP TRIGGER history_fts_insert; DROP TRIGGER history_fts_update;
+             DROP TRIGGER history_fts_delete; DROP TABLE history_fts;"
+        )).unwrap();
+        drop(db);
+        let db = HistoryStore::open(&dir).unwrap();
+        let count = |q: &str| db.query(Some(q), Some(TYPE_TEXT), false, false, 20, 0).unwrap().len();
+        for q in ["剪贴板", "项目记", "贴板", "贴", "XYZ%_\"", "jiantieban"] {
+            assert_eq!(count(q), 1, "{q}");
+        }
+        assert_eq!(count("xyzabc"), 0);
+        db.update_text(id, "更新后的文本").unwrap();
+        assert_eq!(count("剪贴板"), 0);
+        assert_eq!(count("更新后"), 1);
+        let token = db.delete_batch(&[id]).unwrap();
+        assert_eq!(count("更新后"), 0);
+        db.undo_delete(&token).unwrap();
+        assert_eq!(count("更新后"), 1);
+        db.clear(false).unwrap();
+        assert_eq!(count("更新后"), 0);
+    }
+
+    #[test]
+    fn upload_counts_track_retry_completion_and_removal() {
+        let db = HistoryStore::open(&temp_dir("queue-counts")).unwrap();
+        let a = db.insert_local(&item(TYPE_TEXT, Some("A"), "PC")).unwrap();
+        let b = db.insert_local(&item(TYPE_TEXT, Some("B"), "PC")).unwrap();
+        assert_eq!(db.upload_counts().unwrap(), (2, 0));
+        db.defer_upload(a, 1).unwrap();
+        assert_eq!(db.upload_counts().unwrap(), (2, 1));
+        db.complete_upload(a, 1).unwrap();
+        db.delete(b).unwrap();
+        assert_eq!(db.upload_counts().unwrap(), (0, 0));
     }
 
     #[test]

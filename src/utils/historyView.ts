@@ -83,7 +83,7 @@ export function restoreBookmark(el: HTMLElement | null, saved: ScrollBookmark) {
 
 export function estimateHistoryEntryHeight(item: HistoryItem): number {
   if (item.entryType === "Image") {
-    return item.imagePath ? 166 : item.oversized ? 84 : 65;
+    return item.imagePath || item.imageRef ? 166 : item.oversized ? 84 : 65;
   }
   if (item.entryType === "File") return 81;
   return 65;

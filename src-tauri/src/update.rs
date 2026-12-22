@@ -1,17 +1,8 @@
-//! 更新检查。
-//!
-//! 移植自 C# `Services/UpdateService.cs`:双通道
-//! - github:遍历 releases 列表找最新一个挂了 Tauri x64 安装包的正式发布
-//!   (直接用 /releases/latest 会被只发 Android 的版本顶走);
-//! - direct:读服务器 /releases/version.json 的 windowsTauri 段,缺失时回落 GitHub。
-//!
-//! 版本比较语义与 C# CompareVersions 一致(按 .-_ 分段,数字段比大小,否则比字符串)。
+//! Signed stable releases, independent of the configured clipboard server.
 
 use serde::Serialize;
 use serde_json::Value;
 
-const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/yixing233/nexclip/releases";
-const GITHUB_RELEASES_PAGE: &str = "https://github.com/yixing233/nexclip/releases";
 const USER_AGENT: &str = "NexClip-Tauri/2.0";
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,18 +45,6 @@ fn failure(current: &str, err: String) -> UpdateCheckResult {
         file_size: None,
         error_message: Some(err),
     }
-}
-
-/// 从 Value 中取第一个非空字符串字段(空串/空白视为缺失,让平台段占位值自动回落)。
-fn read_str(obj: Option<&Value>, keys: &[&str]) -> Option<String> {
-    let obj = obj?;
-    for k in keys {
-        match obj.get(*k) {
-            Some(Value::String(s)) if !s.trim().is_empty() => return Some(s.clone()),
-            _ => continue,
-        }
-    }
-    None
 }
 
 // ---- 内置更新下载 ----
@@ -123,7 +102,7 @@ fn file_name_of(url: &str) -> String {
     }
 }
 
-/// 流式下载安装包 → updates 目录 → SHA256 校验(可选)→ 返回落盘路径。
+/// 流式下载安装包 → updates 目录 → SHA256 校验→ 返回落盘路径。
 /// 进度通过 "update-download-progress" 事件推给前端,同时写入 DOWNLOAD_STATE。
 pub async fn download_installer(
     app: tauri::AppHandle,
@@ -134,20 +113,45 @@ pub async fn download_installer(
     use sha2::Digest;
     use tauri::Emitter;
 
-    // 已有完成的同文件(SHA256 命中)直接复用;无校验值时存在即视为上次完成
+    use std::sync::atomic::Ordering;
+    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ACTIVE.swap(true, Ordering::AcqRel) {
+        return Err("更新正在下载".into());
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset;
+    let release = cached_result()
+        .filter(|r| r.has_update && url == r.download_url && r.sha256 == sha256)
+        .ok_or("请先重新检查更新")?;
+    let expected = release.sha256.ok_or("缺少校验信息")?;
+    let size = release.file_size.ok_or("缺少安装包大小")? as u64;
+    let candidates = urls(
+        &release.latest_version,
+        &file_name_of(&url),
+        &expected,
+        url.starts_with(GH),
+    );
     let dir = updates_dir();
     let _ = std::fs::create_dir_all(&dir);
     let target = dir.join(file_name_of(&url));
     if target.is_file() {
-        let reuse = match &sha256 {
-            Some(expect) => verify_sha256(&target, expect),
-            None => true,
-        };
+        let reuse = verify_sha256(&target, &expected);
         if reuse {
             let p = target.to_string_lossy().into_owned();
             let _ = app.emit(
                 "update-download-progress",
-                DownloadProgress { downloaded: 0, total: None, percent: 100, done: true, error: None },
+                DownloadProgress {
+                    downloaded: 0,
+                    total: None,
+                    percent: 100,
+                    done: true,
+                    error: None,
+                },
             );
             return Ok(p);
         }
@@ -158,77 +162,115 @@ pub async fn download_installer(
     DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     {
         let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-        *st = Some(DownloadProgress { downloaded: 0, total: None, percent: 0, done: false, error: None });
+        *st = Some(DownloadProgress {
+            downloaded: 0,
+            total: None,
+            percent: 0,
+            done: false,
+            error: None,
+        });
     }
 
-    let result = async {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|e| format!("HTTP 客户端创建失败: {e}"))?;
-        let resp = http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(600))
-            .send()
-            .await
-            .map_err(|e| format!("连接失败: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("服务器返回 {}", resp.status()));
-        }
-        let total = resp.content_length();
-
-        let tmp = target.with_extension("part");
-        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败: {e}"))?;
-        let mut hasher = sha2::Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit = std::time::Instant::now();
-
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            if DOWNLOAD_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp);
-                return Err("__cancelled__".into());
+    let mut result = Err("更新下载失败".to_string());
+    for url in candidates {
+        result = async {
+            let http = reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(std::time::Duration::from_secs(6))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|e| format!("HTTP 客户端创建失败: {e}"))?;
+            let resp = http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(600))
+                .send()
+                .await
+                .map_err(|e| format!("连接失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("服务器返回 {}", resp.status()));
             }
-            let chunk = chunk.map_err(|e| format!("下载中断: {e}"))?;
-            hasher.update(&chunk);
-            std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("写入失败: {e}"))?;
-            downloaded += chunk.len() as u64;
+            let total = Some(size);
+            if resp.content_length().is_some_and(|n| n != size) {
+                return Err("安装包大小不符".into());
+            }
 
-            // 100ms 节流的进度推送
-            if last_emit.elapsed() >= std::time::Duration::from_millis(100) {
-                last_emit = std::time::Instant::now();
-                let percent = total
-                    .map(|t| if t > 0 { (downloaded as f64 / t as f64 * 100.0) as i32 } else { -1 })
-                    .unwrap_or(-1);
-                let prog = DownloadProgress { downloaded, total, percent, done: false, error: None };
-                {
-                    let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-                    *st = Some(prog.clone());
+            let tmp = target.with_extension("part");
+            let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败: {e}"))?;
+            let mut hasher = sha2::Sha256::new();
+            let mut downloaded: u64 = 0;
+            let mut last_emit = std::time::Instant::now();
+
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                if DOWNLOAD_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("__cancelled__".into());
                 }
-                let _ = app.emit("update-download-progress", &prog);
-            }
-        }
-        std::io::Write::flush(&mut file).ok();
-        drop(file);
+                let chunk = chunk.map_err(|e| format!("下载中断: {e}"))?;
+                if downloaded + chunk.len() as u64 > size {
+                    return Err("安装包过大".into());
+                }
+                hasher.update(&chunk);
+                std::io::Write::write_all(&mut file, &chunk)
+                    .map_err(|e| format!("写入失败: {e}"))?;
+                downloaded += chunk.len() as u64;
 
-        // 校验
-        if let Some(expect) = &sha256 {
-            let actual = format!("{:x}", hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expect) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("SHA256 校验失败:期望 {expect},实际 {actual}"));
+                // 100ms 节流的进度推送
+                if last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                    last_emit = std::time::Instant::now();
+                    let percent = total
+                        .map(|t| {
+                            if t > 0 {
+                                (downloaded as f64 / t as f64 * 100.0) as i32
+                            } else {
+                                -1
+                            }
+                        })
+                        .unwrap_or(-1);
+                    let prog = DownloadProgress {
+                        downloaded,
+                        total,
+                        percent,
+                        done: false,
+                        error: None,
+                    };
+                    {
+                        let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                        *st = Some(prog.clone());
+                    }
+                    let _ = app.emit("update-download-progress", &prog);
+                }
             }
-        }
-        std::fs::rename(&tmp, &target).map_err(|e| format!("落盘失败: {e}"))?;
+            std::io::Write::flush(&mut file).map_err(|e| format!("写入失败: {e}"))?;
+            drop(file);
 
-        Ok(target.to_string_lossy().into_owned())
+            if downloaded != size || format!("{:x}", hasher.finalize()) != expected {
+                return Err("安装包完整性校验失败".into());
+            }
+            std::fs::rename(&tmp, &target).map_err(|e| format!("落盘失败: {e}"))?;
+
+            Ok(target.to_string_lossy().into_owned())
+        }
+        .await;
+
+        if result.is_ok() {
+            break;
+        }
+        let _ = std::fs::remove_file(target.with_extension("part"));
+        if DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
+            break;
+        }
     }
-    .await;
-
     match result {
         Ok(path) => {
-            let prog = DownloadProgress { downloaded: 0, total: None, percent: 100, done: true, error: None };
+            let prog = DownloadProgress {
+                downloaded: 0,
+                total: None,
+                percent: 100,
+                done: true,
+                error: None,
+            };
             {
                 let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
                 *st = Some(prog.clone());
@@ -237,8 +279,18 @@ pub async fn download_installer(
             Ok(path)
         }
         Err(e) => {
-            let msg = if e == "__cancelled__" { "已取消".to_string() } else { e.clone() };
-            let prog = DownloadProgress { downloaded: 0, total: None, percent: 0, done: true, error: Some(msg) };
+            let msg = if e == "__cancelled__" {
+                "已取消".to_string()
+            } else {
+                e.clone()
+            };
+            let prog = DownloadProgress {
+                downloaded: 0,
+                total: None,
+                percent: 0,
+                done: true,
+                error: Some(msg),
+            };
             {
                 let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
                 *st = Some(prog.clone());
@@ -252,7 +304,9 @@ pub async fn download_installer(
 /// 校验文件 SHA256(小文件一次性读入;安装包 <200MB 可接受)。
 fn verify_sha256(path: &std::path::Path, expect: &str) -> bool {
     use sha2::Digest;
-    let Ok(bytes) = std::fs::read(path) else { return false };
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
     let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
     actual.eq_ignore_ascii_case(expect)
 }
@@ -261,11 +315,27 @@ fn verify_sha256(path: &std::path::Path, expect: &str) -> bool {
 pub fn run_installer(path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let path = std::path::Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+    let path = std::path::Path::new(path)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     let directory = updates_dir().canonicalize().map_err(|e| e.to_string())?;
-    if path.parent() != Some(directory.as_path()) || !path.is_file()
-        || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+    if path.parent() != Some(directory.as_path())
+        || !path.is_file()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
         return Err("安装包不在更新缓存目录".into());
+    }
+    let release = cached_result()
+        .filter(|r| r.has_update)
+        .ok_or("请重新检查更新")?;
+    if path != directory.join(file_name_of(&release.download_url))
+        || !release
+            .sha256
+            .is_some_and(|digest| verify_sha256(&path, &digest))
+    {
+        return Err("安装前校验失败，请重新下载".into());
     }
     std::process::Command::new(path)
         .creation_flags(CREATE_NO_WINDOW)
@@ -279,8 +349,14 @@ pub fn compare_versions(v1: &str, v2: &str) -> i32 {
     if v1.eq_ignore_ascii_case(v2) {
         return 0;
     }
-    let p1: Vec<&str> = v1.split(['.', '-', '_']).filter(|s| !s.is_empty()).collect();
-    let p2: Vec<&str> = v2.split(['.', '-', '_']).filter(|s| !s.is_empty()).collect();
+    let p1: Vec<&str> = v1
+        .split(['.', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let p2: Vec<&str> = v2
+        .split(['.', '-', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
     for i in 0..p1.len().max(p2.len()) {
         let a = p1.get(i).copied().unwrap_or("");
         let b = p2.get(i).copied().unwrap_or("");
@@ -303,7 +379,9 @@ pub fn compare_versions(v1: &str, v2: &str) -> i32 {
 
 /// 按完整的二级标题 `## Windows` 提取更新日志，找不到时显示全文。
 fn read_platform_release_notes(body: &str) -> String {
-    let mut lines = body.lines().skip_while(|line| line.trim_end() != "## Windows");
+    let mut lines = body
+        .lines()
+        .skip_while(|line| line.trim_end() != "## Windows");
     if lines.next().is_none() {
         return body.trim().to_string();
     }
@@ -318,168 +396,189 @@ fn read_platform_release_notes(body: &str) -> String {
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())
 }
 
-/// 服务器直连通道:GET {origin}/releases/version.json
-async fn check_direct(origin: &str, current: &str) -> UpdateCheckResult {
-    let client = match http_client() {
-        Ok(c) => c,
-        Err(e) => return failure(current, e),
-    };
-    let url = format!("{origin}/releases/version.json");
-    let resp = match client.get(&url).send().await {
-        Ok(r) => r,
-        Err(e) => return failure(current, format!("网络请求失败: {e}")),
-    };
-    if !resp.status().is_success() {
-        return failure(current, format!("HTTP {}", resp.status().as_u16()));
-    }
-    let root: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => return failure(current, format!("version.json 解析失败: {e}")),
-    };
-
-    direct_release_result(&root, origin, current)
-        .unwrap_or_else(|| failure(current, "直连服务器尚未提供 Tauri 更新通道".into()))
-}
-
-fn is_tauri_installer(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("nexclip_tauri_") && name.ends_with("_x64-setup.exe")
-}
-
 fn valid_sha256(value: &str) -> Option<String> {
     let value = value.strip_prefix("sha256:").unwrap_or(value);
-    (value.len() == 64 && value.bytes().all(|ch| ch.is_ascii_hexdigit())).then(|| value.to_ascii_lowercase())
+    (value.len() == 64 && value.bytes().all(|ch| ch.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
 }
 
-fn direct_release_result(root: &Value, origin: &str, current: &str) -> Option<UpdateCheckResult> {
-    // Keep the WinUI calendar-version channel separate from Tauri's SemVer channel.
-    let platform = root.get("windowsTauri").filter(|v| v.is_object())?;
-    let tag = read_str(Some(platform), &["tag_name", "version"])?;
-    let clean_latest = tag.trim_start_matches(['v', 'V']).trim().to_string();
-    let clean_current = current.trim_start_matches(['v', 'V']).trim().to_string();
+const CDN: &str = "https://update.157342.xyz/releases";
+const ORIGIN: &str = "https://nexclip.157342.xyz/releases";
+const GH: &str = "https://github.com/yixing233/nexclip/releases";
 
-    let title = read_str(Some(platform), &["name"])
-        .unwrap_or_else(|| format!("NexClip v{clean_latest}"));
-    let body = read_str(Some(platform), &["body"])
-        .unwrap_or_default();
-    let html_url = read_str(Some(platform), &["html_url"])
-        .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_string());
+fn urls(version: &str, name: &str, digest: &str, github: bool) -> Vec<String> {
+    let mut urls = vec![
+        format!("{CDN}/{name}"),
+        format!("{ORIGIN}/{name}?v={}", &digest[..12]),
+        format!("{GH}/download/v{version}/{name}"),
+    ];
+    if github {
+        urls.rotate_right(1);
+    }
+    urls
+}
 
-    let base = format!("{origin}/releases");
-    let download_url = read_str(Some(platform), &["url"])
-        .or_else(|| {
-            read_str(Some(platform), &["filename"]).map(|f| format!("{base}/{f}"))
-        })?;
-    if !is_tauri_installer(&file_name_of(&download_url)) { return None; }
-    let sha256 = read_str(Some(platform), &["sha256"]).and_then(|value| valid_sha256(&value));
-    let file_size = platform
-        .get("size")
-        .and_then(Value::as_i64);
-
+fn signed_release(envelope: &Value, current: &str, github: bool) -> Option<UpdateCheckResult> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let payload = STANDARD.decode(envelope["payload"].as_str()?).ok()?;
+    let signature = STANDARD.decode(envelope["signature"].as_str()?).ok()?;
+    let key = STANDARD
+        .decode(include_str!("update-public.b64").trim())
+        .ok()?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::RSA_PKCS1_2048_8192_SHA256, key)
+        .verify(&payload, &signature)
+        .ok()?;
+    let release: Value = serde_json::from_slice(&payload).ok()?;
+    let version = release["version"].as_str()?;
+    let name = release["filename"].as_str()?;
+    let digest = valid_sha256(release["sha256"].as_str()?)?;
+    let size = release["size"].as_i64()?;
+    if release["platform"] != "windowsTauri"
+        || size <= 0
+        || !(3..=4).contains(&version.split('.').count())
+        || !version
+            .split('.')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || name != format!("NexClip_Tauri_{version}_x64-setup.exe")
+    {
+        return None;
+    }
     Some(UpdateCheckResult {
         success: true,
-        has_update: compare_versions(&clean_latest, &clean_current) > 0,
-        current_version: current.to_string(),
-        latest_version: clean_latest,
-        release_title: title,
-        release_notes: read_platform_release_notes(&body),
-        release_url: html_url,
-        download_url,
-        sha256,
-        file_size,
+        has_update: compare_versions(version, current.trim_start_matches(['v', 'V'])) > 0,
+        current_version: current.into(),
+        latest_version: version.into(),
+        release_title: format!("NexClip v{version}"),
+        release_notes: read_platform_release_notes(release["body"].as_str().unwrap_or_default()),
+        release_url: format!("{GH}/tag/v{version}"),
+        download_url: urls(version, name, &digest, github).remove(0),
+        sha256: Some(digest),
+        file_size: Some(size),
         error_message: None,
     })
 }
 
-fn github_release_result(release: &Value, current: &str) -> Option<UpdateCheckResult> {
-    if release.get("draft").and_then(Value::as_bool) == Some(true)
-        || release.get("prerelease").and_then(Value::as_bool) == Some(true) { return None; }
-    let installer = release.get("assets")?.as_array()?.iter().find(|asset|
-        asset.get("name").and_then(Value::as_str).is_some_and(is_tauri_installer))?;
-    let tag = read_str(Some(release), &["tag_name"])?;
-    let latest = tag.trim_start_matches(['v', 'V']).trim();
-    let clean_current = current.trim_start_matches(['v', 'V']).trim();
-    let body = read_str(Some(release), &["body"]).unwrap_or_default();
-    Some(UpdateCheckResult {
-        success: true,
-        has_update: compare_versions(latest, clean_current) > 0,
-        current_version: current.to_string(),
-        latest_version: latest.to_string(),
-        release_title: read_str(Some(release), &["name"]).unwrap_or_else(|| format!("NexClip Tauri v{latest}")),
-        release_notes: read_platform_release_notes(&body),
-        release_url: read_str(Some(release), &["html_url"]).unwrap_or_else(|| GITHUB_RELEASES_PAGE.into()),
-        download_url: read_str(Some(installer), &["browser_download_url"])?,
-        sha256: read_str(Some(installer), &["digest"]).and_then(|value| valid_sha256(&value)),
-        file_size: installer.get("size").and_then(Value::as_i64),
-        error_message: None,
-    })
-}
-
-/// GitHub channel: stable Tauri x64 installers only, independent of WinUI releases.
-async fn check_github(current: &str) -> UpdateCheckResult {
-    let client = match http_client() {
+// The preference only changes download order. Version checks never use GitHub's API.
+pub async fn check(source: &str, current: &str) -> UpdateCheckResult {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let http = match http_client() {
         Ok(c) => c,
         Err(e) => return failure(current, e),
     };
-    let list: Option<Value> = async {
-        let resp = client
-            .get(format!("{GITHUB_RELEASES_API}?per_page=20"))
-            .header("Accept", "application/vnd.github.v3+json")
+    for base in [CDN, ORIGIN] {
+        let Ok(mut response) = http
+            .get(format!("{base}/stable-windowsTauri.json"))
+            .header("Cache-Control", "no-cache")
             .send()
             .await
-            .ok()?;
-        let resp = resp.error_for_status().ok()?;
-        resp.json::<Value>().await.ok()
-    }
-    .await;
-    if let Some(Value::Array(releases)) = list {
-        for release in &releases {
-            if let Some(result) = github_release_result(release, current) { return result; }
+        else {
+            continue;
+        };
+        if !response.status().is_success() || response.content_length().unwrap_or_default() > 262144
+        {
+            continue;
         }
-        return failure(current, "发布列表中尚无 Tauri 正式版".into());
-    }
-
-    let latest: Option<Value> = async {
-        let resp = client
-            .get(format!("{GITHUB_RELEASES_API}/latest"))
-            .header("Accept", "application/vnd.github.v3+json")
-            .send()
-            .await
-            .ok()?;
-        let resp = resp.error_for_status().ok()?;
-        resp.json::<Value>().await.ok()
-    }
-    .await;
-    match latest {
-        Some(release) => {
-            github_release_result(&release, current)
-                .unwrap_or_else(|| failure(current, "最新发布未包含 Tauri 正式版安装包".into()))
+        let mut bytes = Vec::new();
+        let finished = loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) if bytes.len() + chunk.len() <= 262144 => {
+                    bytes.extend_from_slice(&chunk)
+                }
+                Ok(None) => break true,
+                _ => break false,
+            }
+        };
+        if !finished {
+            continue;
         }
-        None => failure(current, "GitHub 请求失败(限流或网络不可用)".into()),
+        let Ok(envelope) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(result) = signed_release(&envelope, current, source == "github") {
+            cache_result(&result);
+            return result;
+        }
     }
+    failure(current, "官方更新清单不可用或签名无效，请稍后重试".into())
 }
 
-/// 供命令层调用:按来源检查更新。
-pub async fn check(update_source: &str, server_url: &str, current: &str) -> UpdateCheckResult {
-    match update_source {
-        "direct" => {
-            // 服务器根地址(去掉路径),与 C# ServerDirectBaseUrl 一致
-            let origin = if let Some(idx) = server_url.find("://") {
-                let rest = &server_url[idx + 3..];
-                let end = rest.find('/').unwrap_or(rest.len());
-                format!("{}{}", &server_url[..idx + 3], &rest[..end])
-            } else {
-                server_url.to_string()
-            };
-            let result = check_direct(&origin, current).await;
-            if result.success { result } else { check_github(current).await }
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Schedule {
+    last: u64,
+    failed: bool,
+    notified: u64,
+    version: String,
+}
+
+fn due(now: u64, last: u64, interval: u64) -> bool {
+    last == 0 || last > now || now - last >= interval
+}
+
+pub async fn scheduled_checks(
+    app: tauri::AppHandle,
+    state: std::sync::Arc<std::sync::Mutex<crate::AppState>>,
+) {
+    use tauri::Emitter;
+    let path = crate::settings::settings_dir().join("update-schedule.json");
+    let mut s: Schedule = std::fs::read(&path)
+        .ok()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let mut startup = true;
+    loop {
+        let (enabled, source) = {
+            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                guard.settings.auto_check_update,
+                guard.settings.update_source.clone(),
+            )
+        };
+        let now = chrono::Utc::now().timestamp() as u64;
+        let interval = if s.failed {
+            1800
+        } else if startup {
+            21600
+        } else {
+            43200
+        };
+        if enabled && due(now, s.last, interval) {
+            let result = check(&source, crate::VERSION).await;
+            s.last = now;
+            s.failed = !result.success;
+            if result.has_update
+                && state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .settings
+                    .auto_check_update
+            {
+                let _ = app.emit("update-available", &result);
+                if s.version != result.latest_version || due(now, s.notified, 86400) {
+                    crate::notify(
+                        &app,
+                        &state,
+                        "发现新版本",
+                        &format!("NexClip v{} 可用", result.latest_version),
+                    );
+                    s.version = result.latest_version;
+                    s.notified = now;
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec(&s) {
+                let _ = std::fs::write(&path, bytes);
+            }
         }
-        _ => check_github(current).await,
+        startup = false;
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     }
 }
 
@@ -512,21 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn both_channels_recognize_hotfix_without_offering_older_releases() {
-        let mut release = tauri_release();
-        release["tag_name"] = Value::String("v2.0.3.1".into());
-        release["assets"][0]["name"] = Value::String("NexClip_Tauri_2.0.3.1_x64-setup.exe".into());
-        release["assets"][0]["browser_download_url"] = Value::String("https://example.com/NexClip_Tauri_2.0.3.1_x64-setup.exe".into());
-        let manifest = serde_json::json!({ "windowsTauri": {
-            "version": "2.0.3.1", "filename": "NexClip_Tauri_2.0.3.1_x64-setup.exe"
-        }});
-        for (current, expected) in [("2.0.3", true), (crate::VERSION, false), ("2.0.4", false)] {
-            assert_eq!(github_release_result(&release, current).unwrap().has_update, expected);
-            assert_eq!(direct_release_result(&manifest, "https://example.com", current).unwrap().has_update, expected);
-        }
-    }
-
-    #[test]
     fn platform_notes_extraction() {
         let body = "## Windows\r\n### 剪贴板\r\n- 修复粘贴\r\n\r\n### 托盘\r\n- 优化图标\r\n\r\n## Android\r\n- 其他改动";
         assert_eq!(
@@ -540,80 +624,44 @@ mod tests {
     }
 
     #[test]
-    fn read_str_skips_blank() {
-        let v: Value = serde_json::from_str(r#"{"a":"", "b":"ok"}"#).unwrap();
-        assert_eq!(read_str(Some(&v), &["a", "b"]).unwrap(), "ok");
-    }
-
-    fn tauri_release() -> Value {
-        serde_json::json!({
-            "tag_name": "v2.1.0",
-            "name": "NexClip Tauri v2.1.0",
-            "draft": false,
-            "prerelease": false,
-            "body": "## Windows\nTauri changes\n\n## Android\nOther changes",
-            "assets": [{
-                "name": "NexClip_Tauri_2.1.0_x64-setup.exe",
-                "browser_download_url": "https://example.com/NexClip_Tauri_2.1.0_x64-setup.exe",
-                "digest": format!("sha256:{}", "AB".repeat(32)),
-                "size": 1234
-            }]
-        })
+    fn default_download_order_uses_github_only_as_last_resort() {
+        let order = urls("2.0.5", "setup.exe", &"a".repeat(64), false);
+        assert!(order[0].starts_with(CDN));
+        assert!(order[1].starts_with(ORIGIN));
+        assert!(order[2].starts_with(GH));
     }
 
     #[test]
-    fn github_tauri_release_preserves_download_integrity() {
-        let release = tauri_release();
-        let result = github_release_result(&release, "2.0.0").unwrap();
-        assert!(result.success && result.has_update);
-        assert_eq!(result.latest_version, "2.1.0");
-        assert_eq!(result.release_notes, "Tauri changes");
-        assert_eq!(result.sha256, Some("ab".repeat(32)));
-        assert_eq!(result.file_size, Some(1234));
-        assert!(!github_release_result(&release, "2.1.0").unwrap().has_update);
-        assert!(!github_release_result(&release, "2.2.0").unwrap().has_update);
-    }
-
-    #[test]
-    fn github_ignores_other_editions_and_unpublished_releases() {
-        for name in ["NexClip_20261112.01_x64-setup.exe", "NexClip_Tauri_2.1.0_arm64-setup.exe", "NexClip.apk"] {
-            let mut release = tauri_release();
-            release["assets"][0]["name"] = Value::String(name.into());
-            assert!(github_release_result(&release, "2.0.0").is_none());
-        }
-        for field in ["draft", "prerelease"] {
-            let mut release = tauri_release();
-            release[field] = Value::Bool(true);
-            assert!(github_release_result(&release, "2.0.0").is_none());
-        }
-    }
-
-    #[test]
-    fn direct_requires_tauri_manifest_and_installer() {
-        let legacy = serde_json::json!({
-            "version": "20261112.01", "filename": "NexClip-Setup.exe",
-            "windows": {"version": "20261112.01", "filename": "NexClip-Setup.exe"}
-        });
-        assert!(direct_release_result(&legacy, "https://example.com", "2.0.0").is_none());
-        let mut manifest = legacy;
-        manifest["windowsTauri"] = serde_json::json!({
-            "version": "v2.1.0", "filename": "NexClip_Tauri_2.1.0_x64-setup.exe",
-            "sha256": "CD".repeat(32), "size": 5678
-        });
-        let result = direct_release_result(&manifest, "https://example.com", "2.0.0").unwrap();
-        assert!(result.success && result.has_update);
-        assert_eq!(result.download_url, "https://example.com/releases/NexClip_Tauri_2.1.0_x64-setup.exe");
-        assert_eq!(result.sha256, Some("cd".repeat(32)));
-        assert_eq!(result.file_size, Some(5678));
-        manifest["windowsTauri"]["filename"] = Value::String("NexClip-Setup.exe".into());
-        assert!(direct_release_result(&manifest, "https://example.com", "2.0.0").is_none());
+    fn signed_windows_release_and_fallbacks() {
+        let mut v: Value = serde_json::from_str(include_str!("stable-test.json")).unwrap();
+        let r = signed_release(&v, "2.0.4", false).unwrap();
+        assert!(r.has_update && r.download_url.starts_with(CDN));
+        assert!(!signed_release(&v, "2.0.5", true).unwrap().has_update);
+        assert!(signed_release(&v, "2.0.4", true)
+            .unwrap()
+            .download_url
+            .starts_with(GH));
+        v["payload"] = Value::String("e30=".into());
+        assert!(signed_release(&v, "2.0.4", false).is_none());
+        assert!(!due(200, 100, 1800));
+        assert!(due(1900, 100, 1800));
+        assert!(due(100, 200, 1800));
     }
 
     #[test]
     fn sha256_accepts_only_complete_hex_digests() {
         assert_eq!(valid_sha256(&"AB".repeat(32)), Some("ab".repeat(32)));
-        assert_eq!(valid_sha256(&format!("sha256:{}", "ab".repeat(32))), Some("ab".repeat(32)));
-        for value in ["", "sha256:", "not-a-hash", &"g".repeat(64), &"a".repeat(63)] {
+        assert_eq!(
+            valid_sha256(&format!("sha256:{}", "ab".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        for value in [
+            "",
+            "sha256:",
+            "not-a-hash",
+            &"g".repeat(64),
+            &"a".repeat(63),
+        ] {
             assert_eq!(valid_sha256(value), None);
         }
     }

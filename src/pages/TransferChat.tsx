@@ -9,7 +9,8 @@ import {
   syncPendingFileOffers, syncRespondFileOffer, syncCancelFileTransfer,
   type TransferFile, type ChatMessage, type TransferProgress, type FileOffer,
 } from "../ipc/chat";
-import { copyItem, pasteItem, historyDelete, imageSrc } from "../ipc/history";
+import { copyItem, pasteItem, historyDelete, historyImagePath } from "../ipc/history";
+import { HistoryImage } from "../components/HistoryImage";
 import {
   devicesCached, formatBytes, lastSeenText, syncDevicesRefresh, type DeviceInfo,
 } from "../ipc/settings";
@@ -849,9 +850,9 @@ export default function TransferChat() {
     }
   };
 
-  const revealImage = async (path: string) => {
+  const revealImage = async (id: number) => {
     try {
-      await openInExplorer(path);
+      await openInExplorer(await historyImagePath(id));
     } catch (error) {
       void message.error(`打开失败: ${errorText(error)}`);
     }
@@ -878,7 +879,7 @@ export default function TransferChat() {
 
   // 消息右键菜单:与剪贴板条目统一使用 antd Dropdown + MenuProps,样式完全一致
   const msgMenu = (m: ChatMessage): MenuProps => {
-    const isImage = m.entryType === "Image" && !!m.imagePath;
+    const isImage = m.entryType === "Image";
     const items = [
       { key: "copy", icon: <Icon name="copy" size={13} />, label: isImage ? "复制图片" : "复制文本" },
       ...(isImage
@@ -898,7 +899,7 @@ export default function TransferChat() {
         switch (key) {
           case "copy": void copyMessage(m.id); break;
           case "save": void saveImage(m.id); break;
-          case "reveal": if (m.imagePath) void revealImage(m.imagePath); break;
+          case "reveal": void revealImage(m.id); break;
           case "paste": void pasteMessage(m.id); break;
           case "delete": deleteMessage(m); break;
         }
@@ -1692,19 +1693,8 @@ export default function TransferChat() {
                           : "0 1px 2px rgba(0,0,0,0.04)",
                       }}
                     >
-                      {m.entryType === "Image" && m.imagePath ? (
-                        <img
-                          src={imageSrc(m.imagePath)}
-                          alt="互传图片"
-                          onLoad={maybeScrollToBottom}
-                          style={{
-                            display: "block",
-                            maxWidth: "100%",
-                            maxHeight: 220,
-                            borderRadius: 8,
-                            objectFit: "contain",
-                          }}
-                        />
+                      {m.entryType === "Image" ? (
+                        <HistoryImage key={m.id} item={m} chat onLoad={maybeScrollToBottom} />
                       ) : (
                         m.text
                       )}

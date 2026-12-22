@@ -448,13 +448,28 @@ async fn pump_once(
     event_tx: mpsc::Sender<PushEvent>,
     state_tx: mpsc::Sender<PushState>,
 ) -> Result<(), String> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    if super::route::prefer_direct(&params.server_url) {
+        let mut direct = params.clone();
+        direct.server_url = super::route::DIRECT.into();
+        let http = super::api::direct_client().map_err(|e| e.to_string())?;
+        let result = pump_route(http, direct, event_tx.clone(), state_tx.clone()).await;
+        match result {
+            Err(ref e) if !e.starts_with("AUTH:") => super::route::unavailable(),
+            _ => return result,
+        }
+    }
+    let http = super::api::client().map_err(|e| e.to_string())?;
+    pump_route(http, params, event_tx, state_tx).await
+}
 
-    match negotiate(&http, &params).await? {
-        Some(conn_id) => pump_signalr(&http, &conn_id, &params, event_tx, state_tx).await,
+async fn pump_route(
+    http: &reqwest::Client,
+    params: ConnParams,
+    event_tx: mpsc::Sender<PushEvent>,
+    state_tx: mpsc::Sender<PushState>,
+) -> Result<(), String> {
+    match negotiate(http, &params).await? {
+        Some(conn_id) => pump_signalr(http, &conn_id, &params, event_tx, state_tx).await,
         None => pump_native(params, event_tx, state_tx).await,
     }
 }
@@ -492,14 +507,14 @@ async fn supervisor(
             let pump_params = params.clone();
             let pump_tx = event_tx.clone();
             let pump_state_tx = state_tx.clone();
-            let pump = tokio::spawn(pump_once(pump_params, pump_tx, pump_state_tx));
+            let pump = pump_once(pump_params, pump_tx, pump_state_tx);
 
             enum Step {
                 Pump(Result<(), String>),
                 Cmd(Option<PushCommand>),
             }
             let step = tokio::select! {
-                res = pump => Step::Pump(res.unwrap_or_else(|_| Ok(()))),
+                res = pump => Step::Pump(res),
                 cmd = cmd_rx.recv() => Step::Cmd(cmd),
             };
 

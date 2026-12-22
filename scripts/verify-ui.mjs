@@ -101,6 +101,9 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
           });
         }
         if (cmd === "history_detail") return structuredClone(state.history.find((row) => row.id === args.id));
+        if (cmd === "history_thumbnail" || cmd === "history_image_path") {
+          return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=#" + cmd;
+        }
         if (cmd === "history_known_tags") return [...new Set(Object.values(state.tags).flat())];
         if (cmd === "history_entry_tags") return state.tags[args.id] ?? [];
         if (cmd === "history_set_tags") {
@@ -762,7 +765,54 @@ async function verifyGlobalAnnotation() {
   results.push("Global annotation draws on a live overlay, undoes clear, fades laser trails, moves the toolbar and exits");
 }
 
+async function verifySyncPerformance() {
+  const settings = await openPage("settings", 860);
+  await settings.evaluate(() => Object.assign(fixture.settings, { pendingUploads: 5, failedUploads: 2 }));
+  await settings.getByText("同步", { exact: true }).click();
+  await settings.getByText("其中 2 条失败").waitFor();
+  await settings.getByRole("status").filter({ hasText: "待上传 5 条" }).waitFor();
+  const address = settings.getByLabel("服务器地址", { exact: true });
+  const saves = () => settings.evaluate(() => fixture.calls
+    .filter(c => c.cmd === "settings_set" && c.args.patch.serverUrl).map(c => c.args.patch.serverUrl));
+  await address.fill("");
+  await address.pressSequentially("https://example.org/");
+  assert.deepEqual(await saves(), []);
+  await address.press("Enter");
+  await settings.waitForFunction(() => fixture.settings.serverUrl === "https://example.org");
+  await address.fill("http://localhost:5033");
+  await address.blur();
+  await settings.waitForFunction(() => fixture.settings.serverUrl === "http://localhost:5033");
+  await address.fill("https://discard.example");
+  await address.press("Escape");
+  await address.blur();
+  assert.deepEqual(await saves(), ["https://example.org", "http://localhost:5033"]);
+  await settings.close();
+  results.push("Upload counts and server edits saved once on Enter or blur");
+
+  const page = await openPage("main", 420, false);
+  await page.getByText("history-160 sample").waitFor();
+  await page.evaluate(() => {
+    for (const i of [0, 1, 120]) Object.assign(fixture.history[i], {
+      entryType: "Image", text: null, imageRef: "remote-" + i, imagePath: null,
+    });
+    fixture.emit("history-refresh", null);
+  });
+  const thumb = page.locator('img[alt="剪贴板图片"]');
+  await thumb.nth(1).waitFor();
+  const requests = cmd => page.evaluate(name => fixture.calls.filter(c => c.cmd === name).map(c => c.args.id), cmd);
+  assert.deepEqual((await requests("history_thumbnail")).sort(), [159, 160]);
+  assert.deepEqual(await requests("history_image_path"), []);
+  await page.locator(".ant-image").filter({ has: page.locator('img[alt="剪贴板图片"]') }).first().click();
+  await page.locator('.ant-image-preview-img[src$="#history_image_path"]').waitFor();
+  assert.deepEqual(await requests("history_image_path"), [160]);
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "history_image_path" && c.args.id === 159));
+  await page.close();
+  results.push("Remote thumbnails in viewport, originals on preview and gallery navigation");
+}
+
 async function verifyAll() {
+  await verifySyncPerformance();
   await verifyAppIcons();
   await verifyGlobalAnnotation();
   await verifyToastReplacement();
@@ -1172,7 +1222,8 @@ async function verifyAll() {
 }
 
 try {
-  if (process.argv.includes("--remote-clipboard")) await verifyRemoteClipboard();
+  if (process.argv.includes("--sync-performance")) await verifySyncPerformance();
+  else if (process.argv.includes("--remote-clipboard")) await verifyRemoteClipboard();
   else if (process.argv.includes("--app-icons")) await verifyAppIcons();
   else if (process.argv.includes("--annotation")) {
     await verifyGlobalAnnotation();

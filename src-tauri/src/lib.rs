@@ -507,13 +507,9 @@ fn setup_tray(app: &AppHandle) {
                 let _ = app.emit_to("settings", "settings-navigate", "about");
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let (source, server) = {
-                        let state = app.state::<Arc<Mutex<AppState>>>();
-                        let state = state.lock().unwrap_or_else(|p| p.into_inner());
-                        (state.settings.update_source.clone(), state.settings.server_url.clone())
-                    };
-                    let result = update::check(&source, &server, VERSION).await;
-                    update::cache_result(&result);
+                    let source = app.state::<Arc<Mutex<AppState>>>().lock()
+                        .unwrap_or_else(|p| p.into_inner()).settings.update_source.clone();
+                    let result = update::check(&source, VERSION).await;
                     let _ = app.emit("update-available", result);
                 });
             }
@@ -815,38 +811,7 @@ pub fn run() {
             if !start_minimized && !launched_by_autostart {
                 show_main_at_cursor(&handle);
             }
-            // 启动自动检查更新(3 秒后后台执行,不阻塞启动)
-            let (auto_check, update_source, server_url) = {
-                let guard = setup_state.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    guard.settings.auto_check_update,
-                    guard.settings.update_source.clone(),
-                    guard.settings.server_url.clone(),
-                )
-            };
-            if auto_check {
-                let update_app = handle.clone();
-                let update_state = setup_state.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    let result = update::check(
-                        &update_source,
-                        &server_url,
-                        VERSION,
-                    )
-                    .await;
-                    update::cache_result(&result);
-                    if result.success && result.has_update {
-                        let _ = update_app.emit("update-available", &result);
-                        notify(
-                            &update_app,
-                            &update_state,
-                            "发现新版本",
-                            &format!("NexClip v{} 可用", result.latest_version),
-                        );
-                    }
-                });
-            }
+            tauri::async_runtime::spawn(update::scheduled_checks(handle.clone(), setup_state.clone()));
             // 预创建截图覆盖窗(消除首次触发冷启动)
             screenshot::preload_overlays(&handle);
             // 启动时按应用检查缓存版本。程序已经移除或提取失败时保留原图标。
@@ -881,6 +846,7 @@ pub fn run() {
             commands::history_query,
             commands::history_detail,
             commands::history_thumbnail,
+            commands::history_image_path,
             ui_lifecycle::main_ui_state,
             ui_lifecycle::main_ui_save,
             ui_lifecycle::main_ui_ready,
