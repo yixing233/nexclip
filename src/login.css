@@ -1,0 +1,59 @@
+body { margin: 0 }
+.entry-page, .entry-loading {
+  --fg: #1f2937; --muted: #64748b; --panel: white; --border: #d9dce2; --primary: #2563eb;
+  display: grid; place-items: center; min-height: 100vh; min-height: 100dvh; padding: 16px;
+  font: 14px/1.55 system-ui, sans-serif; color: var(--fg);
+  background: radial-gradient(circle at 9% 12%, #bfdbfe, transparent 32%),
+              radial-gradient(circle at 95% 95%, #ddd6fe, transparent 35%), #e0ecff;
+}
+.entry-page, .entry-page *, .entry-loading { box-sizing: border-box }
+html[data-theme=dark] :is(.entry-page,.entry-loading) {
+  --fg: #e6edf3; --muted: #9da9ba; --panel: #161b22; --border: #394456; --primary: #3172d6;
+  color-scheme: dark; background: linear-gradient(120deg,#101a2e,#1a1233);
+}
+.entry-panel {
+  display: grid; grid-template-columns: 400px minmax(0,1fr); grid-template-rows: auto 1fr auto;
+  width: min(100%,960px); color: white; font-size: 12px; border-radius: 20px; overflow: hidden;
+  background: linear-gradient(160deg,var(--primary),#1e40af); box-shadow: 0 12px 36px #0001;
+}
+.entry-panel header { display: flex; gap: 12px; align-items: center; padding: 36px 32px 0 }
+.entry-panel header img { padding: 5px; border-radius: 12px; background: #fff3 }
+.entry-panel header strong { display: block; font-size: 20px }
+.entry-panel aside { padding: 30px 32px 0 }
+.entry-panel aside > div { display: flex; gap: 10px; font-size: 13px; margin-bottom: 10px }
+.entry-panel aside svg { padding: 6px; border-radius: 8px; background: #fff3 }
+.entry-panel aside small { display: block; opacity: .82 }
+.entry-panel ol { border-top: 1px solid #fff3; margin: 26px 0 0; padding: 16px 0 0 16px; line-height: 2.4 }
+.entry-panel footer { display: flex; justify-content: space-between; padding: 10px 32px 34px; color: #fffd }
+.entry-panel footer :is(a,span) { display: inline-flex; align-items: center; gap: 4px; color: inherit }
+.entry-form {
+  grid-area: 1 / 2 / 4 / 3; display: flex; flex-direction: column; justify-content: center;
+  gap: 16px; padding: 32px 30px; background: var(--panel); color: var(--fg); font-size: 14px;
+}
+.entry-user label, .entry-code-label { font-weight: 600 }
+.entry-field,.entry-code input { border: 1px solid var(--border); border-radius: 10px; margin-top: 8px }
+.entry-field { display: flex; align-items: center; padding: 0 12px; gap: 6px; color: #94a3b8 }
+.entry-form input { min-width: 0; width: 100%; color: var(--fg); background: transparent; height: 38px; font: inherit; outline: none }
+.entry-field input { border: 0 }
+.entry-field:focus-within,.entry-code input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px #2563eb22 }
+.entry-form button { display: inline-flex; align-items: center; justify-content: center; border: none; cursor: pointer; font: inherit }
+.entry-eye { background: transparent; padding: 6px; margin-right: -6px; color: inherit }
+.entry-eye[aria-pressed=false] svg:last-child,.entry-eye[aria-pressed=true] svg:first-child { display: none }
+.entry-code,.entry-code-label { display: flex; justify-content: space-between; gap: 8px }
+.entry-code { justify-content: center }
+.entry-code input { max-width: 46px; height: 52px; text-align: center; font: 700 22px monospace }
+.entry-code-label small { color: var(--primary); background: #60a5fa1a; padding: 2px 6px; border-radius: 6px }
+.entry-form button[type=submit] { background: var(--primary); color: white; gap: 6px; margin-top: 6px; height: 44px; border-radius: 10px; font-size: 16px; font-weight: 600 }
+.entry-form button[type=submit]:disabled { opacity: .55; cursor: default }
+.entry-form button[type=submit]:enabled:hover { background: #1d4ed8 }
+.entry-form > small, .entry-form [role=alert] { font-size: 12px; color: var(--muted); text-align: center }
+.entry-form [role=alert] { color: #ef4444 }
+@media(max-width:991px) {
+  .entry-panel { display: flex; flex-direction: column; gap: 14px; max-width: 420px; background: none; box-shadow: none; color: var(--fg); overflow: visible }
+  .entry-panel header { padding: 4px 0; flex-direction: column; gap: 6px; text-align: center }
+  .entry-panel header img { padding: 0 }
+  .entry-form { padding: 22px 20px; border-radius: 20px; box-shadow: 0 12px 36px #0001 }
+  .entry-panel aside { display: none }
+  .entry-panel footer { padding: 0; gap: 14px; justify-content: center; color: var(--muted) }
+  .entry-code { gap: min(2vw,8px) }
+}
