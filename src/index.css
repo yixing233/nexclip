@@ -1188,6 +1188,63 @@ html[color-scheme="light"] .settings-sider .ant-menu-item-selected svg {
   }
 }
 
+.pin-opacity-panel,
+.pin-opacity-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 6px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: calc(100% - 8px);
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: #20242bf5;
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.pin-opacity-hint { pointer-events: none; }
+.pin-opacity-panel {
+  gap: 4px;
+  width: 256px;
+  padding: 4px 5px 4px 10px;
+  cursor: default;
+}
+.pin-opacity-panel input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  accent-color: #639dff;
+  cursor: pointer;
+}
+.pin-opacity-panel output { width: 36px; text-align: center; }
+.pin-opacity-panel button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.pin-opacity-panel button:hover { background: #ffffff20; }
+@media (max-width: 170px) {
+  .pin-opacity-panel { padding: 3px 4px; }
+  .pin-opacity-panel button { display: none; }
+}
+@media (max-width: 110px) {
+  .pin-opacity-panel { flex-direction: column-reverse; gap: 0; }
+  .pin-opacity-panel input { flex: none; width: 100%; }
+}
+
 .pin-region-controls {
   position: absolute;
   bottom: 5px;

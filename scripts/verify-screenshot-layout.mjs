@@ -93,6 +93,7 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
         if (cmd === "screenshot_refresh") return "/fixture-frame-refresh.png";
         if (cmd === "pin_selection") state.emit("pin:selection", args.clear ? [] : ["transform", "other"]);
         if (cmd === "pin_image_path" && label === "pin-transform") return "test.png";
+        if (cmd === "pin_text_get" && label === "pin-text") return "Sample text";
         if (cmd === "plugin:window|scale_factor") return 1;
         if (cmd === "plugin:window|set_size") return null;
         if (cmd === "pin_tools_state") return { ...state.pinTools };
@@ -562,9 +563,115 @@ try {
     await page.close();
   }
   {
+    const page = await openMockPage("pin-transform", { viewport: { width: 640, height: 480 } });
+    await page.locator("img").waitFor();
+    const gestures = () => page.evaluate(() => fixture.calls
+      .filter(c => c.cmd === "plugin:window|start_dragging" || c.cmd === "pin_close")
+      .map(c => c.cmd));
+    await dragMouse(page, 100, 110, 102, 111);
+    assert.deepEqual(await gestures(), [], "a small click movement must not start a native drag");
+    await dragMouse(page, 100, 110, 180, 190);
+    assert.deepEqual(await gestures(), ["plugin:window|start_dragging"], "one drag per gesture");
+    await page.mouse.dblclick(260, 180);
+    assert.deepEqual(await gestures(), ["plugin:window|start_dragging", "pin_close"],
+      "double-click closes once without handing either click to native dragging");
+    passed.push("贴图轻微抖动不触发拖动，拖动只启动一次，双击关闭");
+    await page.close();
+  }
+  {
+    const page = await openMockPage("pin-text", { viewport: { width: 480, height: 320 } });
+    await page.getByText("Sample text").waitFor();
+    const edit = editing => page.evaluate(editing => fixture.emit("pin:edit", { pinId: "text", editing }), editing);
+    await edit(true);
+    await page.locator(".konvajs-content").waitFor({ timeout: 3000 });
+    await page.mouse.dblclick(100, 100);
+    await edit(false);
+    await page.locator(".konvajs-content").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "pin_close")), false);
+    await page.mouse.dblclick(130, 120);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.cmd === "pin_close")
+      .map(c => c.args.pinId)), ["text"]);
+    passed.push("文字贴图编辑时双击不关闭，退出编辑后双击关闭当前贴图");
+    await page.close();
+  }
+  {
+    const page = await openMockPage("pin-text", { viewport: { width: 480, height: 320 } });
+    const text = page.getByText("Sample text");
+    const hint = page.locator(".pin-opacity-hint");
+    const slider = page.getByRole("slider", { name: "贴图透明度" });
+    const action = action => page.evaluate(action => fixture.emit("pin:context-menu-action", { action }), action);
+    const wheel = (deltaY, times = 1) => page.evaluate(({ deltaY, times }) => {
+      for (let i = 0; i < times; i++) {
+        window.dispatchEvent(new WheelEvent("wheel", { ctrlKey: true, deltaY, cancelable: true }));
+      }
+    }, { deltaY, times });
+    await text.waitFor();
+    await page.mouse.move(140, 100);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.up("Control");
+    await hint.waitFor({ timeout: 2500 });
+    assert.equal(await hint.innerText(), "95%");
+    await wheel(120, 3);
+    await settleLayout(page);
+    assert.equal(await text.evaluate(node => node.style.opacity), "0.8");
+    await wheel(120, 20);
+    await settleLayout(page);
+    assert.equal(await hint.innerText(), "10%");
+    await wheel(-120, 20);
+    await settleLayout(page);
+    assert.equal(await hint.innerText(), "100%");
+    await hint.waitFor({ state: "hidden", timeout: 3000 });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c =>
+      c.cmd === "pin_set_scale" || (c.cmd === "plugin:event|emit" && c.args.event === "pin:opacity"))), false);
+    await page.mouse.wheel(0, -120);
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_set_scale" && c.args.scale === 1.08));
+    passed.push("单张文字贴图连续调节、上下限、提示自动隐藏和普通滚轮缩放");
+
+    await action("opacity:adjust");
+    await slider.waitFor();
+    const box = await slider.boundingBox();
+    await dragMouse(page, box.x + box.width - 8, box.y + 10, box.x + box.width / 2, box.y + 10);
+    assert.equal(await slider.inputValue(), "55");
+    await page.getByRole("button", { name: "恢复默认透明度" }).click();
+    assert.equal(await slider.inputValue(), "100");
+    await slider.press("ArrowLeft");
+    assert.equal(await slider.inputValue(), "95");
+    await page.keyboard.press("Escape");
+    await slider.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c =>
+      c.cmd === "pin_close" || c.cmd === "plugin:window|start_dragging")), false);
+    await action("opacity:reset");
+    await settleLayout(page);
+    assert.equal(await text.evaluate(node => node.style.opacity), "1");
+    await page.setViewportSize({ width: 80, height: 60 });
+    await action("opacity:adjust");
+    await slider.waitFor();
+    assertInside(await bounds(page, ".pin-opacity-panel"), 80, 60, "small pin opacity controls");
+    await slider.press("Home");
+    assert.equal(await slider.inputValue(), "10");
+    passed.push("右键滑块、恢复默认、Esc 收起和小尺寸贴图调节");
+    await page.close();
+  }
+  {
     const page=await openMockPage("pin-transform",{viewport:{width:640,height:480}});
     const action=(action)=>page.evaluate(action=>fixture.emit("pin:context-menu-action",{action}),action);
     await page.waitForFunction(()=>document.querySelector("img") && fixture.calls.some(c=>c.args?.event==="pin:context-menu-action"));
+    await page.evaluate(() => fixture.emit("pin:selection", ["other", "another"]));
+    await settleLayout(page);
+    await page.mouse.move(180, 130);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, 120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.querySelector("img").style.opacity === "0.95");
+    await page.mouse.click(180, 130, { button: "right" });
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_show_context_menu" && c.args.opacity === 95));
+    await action("opacity:reset");
+    await page.evaluate(() => fixture.emit("pin:selection", []));
+    await settleLayout(page);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c =>
+      c.cmd === "plugin:event|emit" && c.args.event === "pin:opacity")), false);
+    passed.push("未选中的图片独立调节，右键菜单读取当前值，不影响已有多选");
     await action("crop");
     await page.locator("[data-pin-region]").waitFor();
     await dragMouse(page,480,360,160,120);
@@ -573,6 +680,13 @@ try {
     await page.keyboard.press("Enter");
     await page.waitForFunction(()=>fixture.calls.some(c=>c.cmd==="pin_transform"));
     assert.deepEqual(await page.evaluate(()=>fixture.calls.find(c=>c.cmd==="pin_transform").args.region),[.25,.25,.75,.75]);
+    await action("mini");
+    await dragMouse(page,100,100,400,300);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>document.querySelector("img").style.transform);
+    await page.mouse.dblclick(100, 100);
+    await page.waitForFunction(()=>!document.querySelector("img").style.transform);
+    assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.cmd==="plugin:window|start_dragging")),false);
     await action("mini");
     await dragMouse(page,100,100,400,300);
     await page.keyboard.press("Enter");
@@ -586,6 +700,18 @@ try {
     await page.getByText(/已选 2 张/).waitFor({ timeout: 3000 });
     await page.mouse.wheel(0, 120);
     await page.keyboard.up("Control");
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "plugin:event|emit" && c.args.event === "pin:opacity"));
+    assert.deepEqual(await page.evaluate(() => fixture.calls.find(c => c.cmd === "plugin:event|emit" && c.args.event === "pin:opacity").args.payload),
+      { ids: ["other"], value: 95 });
+    assert.equal(await page.locator("img").evaluate(node => node.style.opacity), "0.95");
+    await page.evaluate(() => fixture.emit("pin:opacity", { ids: ["transform"], value: 65 }));
+    await settleLayout(page);
+    assert.equal(await page.locator("img").evaluate(node => node.style.opacity), "0.65");
+    await action("opacity:reset");
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "plugin:event|emit" && c.args.event === "pin:opacity" && c.args.payload.value === 100));
+    assert.equal(await page.locator("img").evaluate(node => node.style.opacity), "1");
+    passed.push("多选贴图调节与恢复默认只同步给其他选中窗口");
+    await page.mouse.dblclick(160, 140);
     await dragMouse(page, 130, 120, 180, 180);
     await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_move_selection"));
     await page.keyboard.press("Escape");
@@ -1141,6 +1267,7 @@ try {
       y: 48,
       toolsVisible: false,
       shadowEnabled: true,
+      opacity: 100,
       editing: false,
       canUndo: false,
       currentWidth: 640,

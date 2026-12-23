@@ -3963,6 +3963,7 @@ pub fn pin_show_context_menu(
     y: f64,
     tools_visible: bool,
     shadow_enabled: bool,
+    opacity: u8,
     editing: bool,
     can_undo: bool,
     current_width: f64,
@@ -4032,6 +4033,18 @@ pub fn pin_show_context_menu(
     )
     .map_err(|error| format!("创建缩放子菜单失败: {error}"))?;
     append(&scale_submenu)?;
+
+    let opacity_submenu = Submenu::with_items(
+        &app,
+        format!("透明度 ({}%)", opacity.clamp(10, 100)),
+        !editing,
+        &[
+            &item("opacity:adjust", "调节透明度…    Ctrl + 滚轮", true, None)?,
+            &item("opacity:reset", "恢复默认 (100%)", true, None)?,
+        ],
+    )
+    .map_err(|error| format!("创建透明度子菜单失败: {error}"))?;
+    append(&opacity_submenu)?;
 
     let image_submenu = Submenu::with_items(
         &app,

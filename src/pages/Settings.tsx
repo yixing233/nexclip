@@ -1634,7 +1634,7 @@ function ScreenshotSection({
         <Row title="智能选区" desc="指向按钮、面板或窗口自动框选，单击确认。滚轮向上扩大一级，向下缩小一级，也可以直接拖动框选">
           <span className="settings-shortcut-hint">滚轮</span>
         </Row>
-        <Row title="多选贴图" desc="按住 Ctrl 单击贴图，拖动可一起移动。Ctrl + 滚轮调节多张贴图透明度，Delete 关闭所选，Esc 取消选择">
+        <Row title="贴图操作" desc="滚轮缩放，Ctrl + 滚轮调节透明度。Ctrl + 单击多选后可一起移动或调节透明度，Delete 关闭所选，Esc 取消选择。">
           <span className="settings-shortcut-hint">Ctrl + 单击</span>
         </Row>
       </div>

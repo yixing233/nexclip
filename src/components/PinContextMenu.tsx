@@ -13,6 +13,7 @@ type PinContextMenuProps = {
   pinId: string;
   toolsVisible: boolean;
   shadowEnabled: boolean;
+  opacity: number;
   editing: boolean;
   canUndo: boolean;
   currentSize: { width: number; height: number };
@@ -30,6 +31,7 @@ export default function PinContextMenu({
   pinId,
   toolsVisible,
   shadowEnabled,
+  opacity,
   editing,
   canUndo,
   currentSize,
@@ -93,6 +95,7 @@ export default function PinContextMenu({
       y: event.clientY,
       toolsVisible,
       shadowEnabled,
+      opacity,
       editing,
       canUndo,
       currentWidth: currentSize.width,

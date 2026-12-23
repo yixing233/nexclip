@@ -1,7 +1,7 @@
 // 贴图窗口(图片 + 可选标注编辑层),label = pin-{id}。
 // 编辑态由工具条窗口 pin-tools-{id} 通过 pin:edit 事件切换。
 import { useEffect, useRef, useState } from "react";
-import { emit, listen } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import { subscribeEvent } from "../ipc/events";
 import { pinDropData } from "../utils/pinDrop";
 import { invoke } from "@tauri-apps/api/core";
@@ -12,8 +12,11 @@ import { pinIdFromLabel, pinImageUrl } from "../ipc/screenshot";
 import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
 import PinContextMenu from "../components/PinContextMenu";
 import { removePinFromGroup } from "../utils/pinGroups";
+import { PIN_OPACITY_MIN, PIN_OPACITY_STEP, usePinOpacity } from "../utils/usePinOpacity";
+import { Icon } from "../icons";
 
 type PinCommand = "commit" | "cancel" | "undo" | "redo";
+const PIN_DRAG_THRESHOLD = 4;
 
 function isEditableTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement
@@ -33,21 +36,31 @@ export default function ScreenPin() {
   const [problem, setProblem] = useState("");
   const [dropping, setDropping] = useState(false);
   const [selection, setSelection] = useState<string[]>([]);
-  const [opacity, setOpacity] = useState(100);
+  const { opacity, showHint, changeOpacity } = usePinOpacity(pinId, selection);
+  const [opacityOpen, setOpacityOpen] = useState(false);
   const selected = !!pinId && selection.includes(pinId);
-  const moving = useRef<{ x: number; y: number } | null>(null);
+  const moving = useRef<{ pointerId: number; x: number; y: number; group: boolean } | null>(null);
   const pendingMove = useRef({ dx: 0, dy: 0, sending: false });
   useEffect(() => subscribeEvent<string[]>("pin:selection", e => setSelection(e.payload)), []);
-  useEffect(() => subscribeEvent<{ ids: string[]; value: number }>("pin:opacity", e => {
-    if (pinId && e.payload.ids.includes(pinId)) setOpacity(e.payload.value);
-  }), [pinId]);
-  const moveSelected = async (e: React.PointerEvent) => {
+  const movePin = async (e: React.PointerEvent<HTMLDivElement>) => {
     const origin = moving.current;
-    if (!origin) return;
+    if (!origin || origin.pointerId !== e.pointerId || !(e.buttons & 1)) return;
+    const deltaX = e.screenX - origin.x;
+    const deltaY = e.screenY - origin.y;
+    if (!origin.group) {
+      // Windows 原生拖动会接管鼠标，等指针移出点击容差后再启动，保留双击事件。
+      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) < PIN_DRAG_THRESHOLD) return;
+      moving.current = null;
+      e.currentTarget.releasePointerCapture(e.pointerId);
+      try { await getCurrentWindow().startDragging(); }
+      catch (error) { setProblem(String(error)); }
+      return;
+    }
     const pending = pendingMove.current;
-    pending.dx += (e.screenX - origin.x) * devicePixelRatio;
-    pending.dy += (e.screenY - origin.y) * devicePixelRatio;
-    moving.current = { x: e.screenX, y: e.screenY };
+    pending.dx += deltaX * devicePixelRatio;
+    pending.dy += deltaY * devicePixelRatio;
+    origin.x = e.screenX;
+    origin.y = e.screenY;
     if (pending.sending) return;
     pending.sending = true;
     try {
@@ -137,6 +150,7 @@ export default function ScreenPin() {
     if (!pinId) return;
     const un = listen<{ pinId: string; editing: boolean }>("pin:edit", ({ payload }) => {
       if (payload.pinId !== pinId) return;
+      setOpacityOpen(false);
       setEditing(payload.editing);
       if (payload.editing) setToolsVisible(true);
     });
@@ -154,21 +168,29 @@ export default function ScreenPin() {
     const onWheel = (e: WheelEvent) => {
       if (editing || region || mini) return;
       e.preventDefault();
-      if (selected && selection.length > 1 && e.ctrlKey) {
-        const value = Math.max(10, Math.min(100, opacity + (e.deltaY < 0 ? 5 : -5)));
-        void emit("pin:opacity", { ids: selection, value });
+      if (!e.deltaY) return;
+      if (e.ctrlKey) {
+        changeOpacity(value => value - Math.sign(e.deltaY) * PIN_OPACITY_STEP);
         return;
       }
+      if (e.target instanceof Element && e.target.closest(".pin-opacity-panel")) return;
       void invoke("pin_set_scale", { pinId, scale: e.deltaY < 0 ? 1.08 : 1 / 1.08 }).catch(() => {});
     };
     window.addEventListener("wheel", onWheel, { passive: false });
     return () => window.removeEventListener("wheel", onWheel);
-  }, [pinId, editing, region, mini, selected, selection, opacity]);
+  }, [pinId, editing, region, mini, changeOpacity]);
 
   // 快捷键
   useEffect(() => {
     if (!pinId) return;
     const onKey = (e: KeyboardEvent) => {
+      if (opacityOpen) {
+        if (e.key === "Escape" || (e.key === "Enter" && e.target instanceof HTMLInputElement)) {
+          e.preventDefault();
+          setOpacityOpen(false);
+        }
+        return;
+      }
       if (isEditableTarget(e.target)) return;
       if (region) return;
       if (mini) {
@@ -216,7 +238,7 @@ export default function ScreenPin() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pinId, editing, editor, region, mini, selected, selection]);
+  }, [pinId, editing, editor, region, mini, selected, selection, opacityOpen]);
 
   // 进入编辑:等图片就绪后创建 Konva 画布(尺寸=窗口 CSS 尺寸)
   useEffect(() => {
@@ -378,6 +400,12 @@ export default function ScreenPin() {
   const runPinMenuAction = (key: string) => {
     if (!pinId) return;
     switch (key) {
+      case "opacity:adjust":
+        if (!editing && !region && !mini) setOpacityOpen(true);
+        break;
+      case "opacity:reset":
+        changeOpacity(100);
+        break;
       case "topmost": {
         const win = getCurrentWindow();
         void win.isAlwaysOnTop().then((on) => win.setAlwaysOnTop(!on)).catch((e) => setProblem(String(e)));
@@ -479,6 +507,7 @@ export default function ScreenPin() {
       pinId={pinId}
       toolsVisible={toolsVisible}
       shadowEnabled={shadowEnabled}
+      opacity={opacity}
       editing={editing}
       canUndo={annotationCanUndo}
       currentSize={pinSize}
@@ -492,19 +521,20 @@ export default function ScreenPin() {
           cursor: editing ? "default" : "move",
         }}
         onPointerDown={e => {
-          if (editing || region || e.button !== 0) return;
+          if (opacityOpen) setOpacityOpen(false);
+          if (editing || region || !e.isPrimary || e.button !== 0) return;
           if (e.ctrlKey && !mini) {
             e.preventDefault();
             void invoke("pin_selection", { clear: false });
-          } else if (selected && !mini) {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            moving.current = { x: e.screenX, y: e.screenY };
-          } else if (e.detail < 2) {
-            void getCurrentWindow().startDragging().catch(error => setProblem(String(error)));
+            return;
           }
+          e.currentTarget.setPointerCapture(e.pointerId);
+          moving.current = { pointerId: e.pointerId, x: e.screenX, y: e.screenY, group: selected && !mini };
         }}
-        onPointerMove={moveSelected}
-        onLostPointerCapture={() => { moving.current = null; }}
+        onPointerMove={movePin}
+        onLostPointerCapture={e => {
+          if (moving.current?.pointerId === e.pointerId) moving.current = null;
+        }}
         onDragOver={e => {
           e.preventDefault();
           e.dataTransfer.dropEffect = editing || region || mini ? "none" : "copy";
@@ -565,9 +595,36 @@ export default function ScreenPin() {
       {selected && !editing && !region && !mini && (
         <div style={{ position: "absolute", inset: 0, pointerEvents: "none", border: "2px solid #4685ff" }}>
           <span style={{ background: "#2866d7", color: "white", padding: "2px 6px", fontSize: 12 }}>
-            已选 {selection.length} 张{selection.length > 1 ? " · " + opacity + "%" : ""}
+            已选 {selection.length} 张
           </span>
         </div>
+      )}
+      {opacityOpen ? (
+        <div
+          className="pin-opacity-panel"
+          role="group" aria-label="调节透明度"
+          onPointerDown={e => e.stopPropagation()}
+          onDoubleClick={e => e.stopPropagation()}
+          onContextMenu={e => e.preventDefault()}
+          onBlur={e => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setOpacityOpen(false);
+          }}
+        >
+          <input
+            autoFocus type="range" aria-label="贴图透明度" aria-valuetext={opacity + "%"}
+            min={PIN_OPACITY_MIN} max={100} step={PIN_OPACITY_STEP} value={opacity}
+            onChange={e => changeOpacity(e.currentTarget.valueAsNumber)}
+          />
+          <output>{opacity}%</output>
+          <button type="button" title="恢复默认 (100%)" aria-label="恢复默认透明度" onClick={() => changeOpacity(100)}>
+            <Icon name="refresh" size={15} />
+          </button>
+          <button type="button" title="关闭 (Esc)" aria-label="关闭透明度调节" onClick={() => setOpacityOpen(false)}>
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+      ) : showHint && !editing && !region && !mini && (
+        <output className="pin-opacity-hint" aria-label="贴图透明度">{opacity}%</output>
       )}
       {dropping && <div style={{ position: "absolute", inset: 0, background: "#17191e99", color: "white", display: "grid", placeItems: "center" }}>加载图片中…</div>}
       {region && <PinRegion mode={region} cancel={() => setRegion(null)} apply={applyRegion} />}
