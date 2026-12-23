@@ -1129,6 +1129,7 @@ export default function ScreenOverlay() {
             overflowMode={screenshotLayout.annotation.mode}
             settingsAbove={settingsAbove}
             tooltipPlacement={settingsAbove ? "top" : "bottom"}
+            onCancel={() => void screenshotCancel()}
             onToolChange={setTool}
             config={annConfig}
             onConfigChange={(p) => setAnnConfig((prev) => ({ ...prev, ...p }))}
@@ -1136,7 +1137,7 @@ export default function ScreenOverlay() {
         </div>
       )}
 
-      {/* 操作条(选区右侧竖排,flashot 顺序:圆角/取色/OCR ┃ 复制/贴图/保存/长图 ┃ 关闭) */}
+      {/* 竖排操作条底部依次为保存、贴图、复制 */}
       {committed && screenshotLayout && (
         <ActionBar
           barRef={(node) => { actionBarRef.current = node; }}
@@ -1163,7 +1164,6 @@ export default function ScreenOverlay() {
           ocrLoading={ocrState?.status === "loading"}
           onPick={startPicking}
           picking={picking}
-          onCancel={() => void screenshotCancel()}
         />
       )}
 
@@ -1344,7 +1344,7 @@ export default function ScreenOverlay() {
   );
 }
 
-/** 选区右侧竖排操作条:圆角/取色/OCR ┃ 复制/贴图/保存/长图 ┃ 关闭(侧面板弹在左侧) */
+/** 选区侧面的竖排操作条 */
 function ActionBar(props: {
   barRef: (node: HTMLDivElement | null) => void;
   x: number; y: number; side: "right" | "left";
@@ -1357,7 +1357,7 @@ function ActionBar(props: {
   onCopy: () => void; onPin: () => void; onSave: () => void; onScroll: () => void;
   onOcr: () => void; ocrLoading: boolean;
   onBarcode: () => void;
-  onPick: () => void; picking: boolean; onCancel: () => void;
+  onPick: () => void; picking: boolean;
 }) {
   const { x, y, side } = props;
   return (
@@ -1389,11 +1389,9 @@ function ActionBar(props: {
         <FloatingToolButton tooltipPlacement={side} icon="qrCode" label="识别二维码和条形码" onClick={props.onBarcode} />
         <FloatingToolButton tooltipPlacement={side} icon="refresh" label="刷新截图" onClick={props.onRefresh} />
         <FloatingToolDivider />
-        <FloatingToolButton tooltipPlacement={side} icon="copy" label="复制 (Enter / Ctrl+C)" tone="primary" onClick={props.onCopy} />
-        <FloatingToolButton tooltipPlacement={side} icon="pin" label="贴图置顶" onClick={props.onPin} />
         <FloatingToolButton tooltipPlacement={side} icon="save" label="另存为 (Ctrl+S)" tone="success" onClick={props.onSave} />
-        <FloatingToolDivider />
-        <FloatingToolButton tooltipPlacement={side} icon="x" label="取消 (Esc)" tone="danger" onClick={props.onCancel} />
+        <FloatingToolButton tooltipPlacement={side} icon="pin" label="贴图置顶" onClick={props.onPin} />
+        <FloatingToolButton tooltipPlacement={side} icon="copy" label="复制 (Enter / Ctrl+C)" tone="primary" onClick={props.onCopy} />
       </FloatingToolRail>
       {props.radiusOpen && (
         <RadiusPanel

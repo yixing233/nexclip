@@ -70,6 +70,7 @@ export default function AnnotationToolbar({
   const safeMaxWidth = Math.max(0, maxWidth);
   const layoutMode = overflowMode
     ?? (safeMaxWidth < SCREENSHOT_LAYOUT.annotationScrollBreakpoint ? "scroll" : "wrap");
+  const pinClose = layoutMode === "scroll" && !drawingOnly && !onCommit && !!onCancel;
 
   useEffect(() => {
     editor?.setTool(tool);
@@ -118,6 +119,7 @@ export default function AnnotationToolbar({
           ...surfaceStyle,
           ...barStyle,
           maxWidth: "100%",
+          scrollPaddingRight: pinClose ? 46 : undefined,
           boxSizing: "border-box",
           ...(layoutMode === "scroll"
             ? { width: "100%", flexWrap: "nowrap", overflowX: "auto", overflowY: "hidden" }
@@ -156,7 +158,10 @@ export default function AnnotationToolbar({
           </div>
         </div>
         {(onCommit || onCancel) && (
-          <div style={{ ...toolGroupWrapperStyle, marginLeft: "auto" }}>
+          <div style={{
+            ...toolGroupWrapperStyle, marginLeft: "auto",
+            ...(pinClose ? { position: "sticky", right: 0, background: "#232529", zIndex: 1 } as const : {}),
+          }}>
             <Divider />
             <div style={actionGroupStyle}>
               {onCommit && (

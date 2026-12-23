@@ -29,11 +29,11 @@ export const SCREENSHOT_LAYOUT = {
   margin: 8,
   minSelection: 4,
   actionRailWidth: 44,
-  actionRailHeight: 386, // 10 个按钮、2 个分隔条，加间距和边框内边距
+  actionRailHeight: 341, // 9 个按钮、1 个分隔条，加间距和边框内边距
   actionPanelGap: 6,
   actionPanelMaxWidth: 260,
   annotationMaxWidth: 560,
-  annotationNaturalWidth: 476,
+  annotationNaturalWidth: 524, // 15 个按钮（含关闭）、4 个分隔条及间距
   annotationHeight: 40,
   annotationScrollBreakpoint: 489,
 } as const;
@@ -297,7 +297,7 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
   const maxWidth = placementResult.maxWidth;
   const occupiedWidth = maxWidth;
   const annotationX = placementResult.x;
-  const mode: "wrap" | "scroll" = maxWidth < SCREENSHOT_LAYOUT.annotationScrollBreakpoint ? "scroll" : "wrap";
+  const mode: "wrap" | "scroll" = maxWidth < input.annotationSize.width ? "scroll" : "wrap";
   const annotation: ScreenshotLayout["annotation"] = {
     x: annotationX,
     y: annotationY,

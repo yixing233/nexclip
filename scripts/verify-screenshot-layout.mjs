@@ -358,6 +358,11 @@ try {
     await card.waitFor();
     assert.equal(await card.getByRole("textbox").count(), 0, "color selection must not require a hex field");
     await settleLayout(page);
+    // Read slider coordinates after the popover's entrance scale animation finishes.
+    await card.evaluate(async node => {
+      const popup = node.closest(".ant-popover");
+      if (popup) await Promise.allSettled(popup.getAnimations().map(animation => animation.finished));
+    });
     assertInside(await bounds(page, ".annotation-style-card"), viewport.width, viewport.height, mode);
     if (mode === "截图") {
       const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
@@ -956,6 +961,15 @@ try {
     assertNoOverlap(action, toolbar, "small selection toolbars");
     await assertNormalButtons(page, '[data-screenshot-part="action-rail"]', 32, "small action rail");
     await assertNormalButtons(page, '[data-screenshot-part="annotation-toolbar"]', 30, "small annotation toolbar");
+    const actions = await page.locator('[data-screenshot-part="action-rail"] button')
+      .evaluateAll(buttons => buttons.map(button => button.dataset.action));
+    assert.deepEqual(actions.slice(-3), ["save", "pin", "copy"]);
+    assert.ok(!actions.includes("x"));
+    const lastTool = page.locator('[data-screenshot-part="annotation-toolbar-row"] button').last();
+    assert.equal(await lastTool.getAttribute("aria-label"), "取消 (Esc)");
+    await lastTool.click();
+    await page.waitForFunction(() => fixture.calls.some(call => call.cmd === "screenshot_cancel"));
+    passed.push("竖栏底部依次为保存、贴图、复制，编辑栏末尾关闭截图");
     passed.push("800x600 (40,15)-(190,75): 竖栏靠右、横栏左锚且无重叠");
     await page.close();
   }
@@ -1042,6 +1056,13 @@ try {
     assert.equal(overflow, "auto");
     assertInside(toolbar, 220, 600, "narrow annotation toolbar");
     await assertNormalButtons(page, '[data-screenshot-part="annotation-toolbar"]', 30, "narrow annotation toolbar");
+    const closeSelector = '[data-screenshot-part="annotation-toolbar-row"] button[aria-label="取消 (Esc)"]';
+    const close = await bounds(page, closeSelector);
+    assert.ok(Math.abs(toolbar.right - close.right - 6) < 1, "close stays at the right edge");
+    await page.locator('[data-screenshot-part="annotation-toolbar-row"]').evaluate(row => {
+      row.scrollLeft = row.scrollWidth;
+    });
+    assert.deepEqual(await bounds(page, closeSelector), close, "scrolling tools keeps close in place");
     passed.push("极窄宽度使用单行滚动且按钮不缩小");
     await page.close();
   }
