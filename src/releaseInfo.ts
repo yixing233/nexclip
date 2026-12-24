@@ -20,5 +20,14 @@ export function item(platform: Platform, version: string, size: number, sha256: 
 // Verified release pins keep both buttons usable while the manifests load.
 export const defaultReleaseInfo = {
   windows: item('windowsTauri', '2.0.7.1', 6231243, '00e7e30b1ed62e738a6ae2453d16d64628581c2140eb71cf8cd9ffd907d9691d'),
-  android: item('android', '20261222.02', 16601784, '0f11cc494802db54fb2d37b089cf1a6325381896e1cbb9de03720dba306eebcb'),
+  android: item('android', '20261224.01', 16618172, '42fe6e5af06c26e8ceeb901b4e3c214953347e10071239f29b110f95d41dc0cb'),
+}
+
+// Display names switch from dates to 1.0.0. Only the signed versionCode is monotonic.
+const androidPinCode = 16
+export function acceptsAndroidRelease(version: string, code: number, hash: string) {
+  if (!Number.isSafeInteger(code) || code < androidPinCode || code > 2147483647) return false
+  const pin = defaultReleaseInfo.android
+  if (code === androidPinCode) return 'v' + version === pin.version && hash === pin.sha256
+  return /^\d{8}\.\d{2}$/.test(version) || /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(version)
 }
