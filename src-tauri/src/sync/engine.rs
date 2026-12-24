@@ -511,13 +511,15 @@ async fn upload_entry(
             return false;
         }
 
+        // Stable across retries and restarts, fresh after a new capture of the same row.
+        let copy_id = format!("{}-{}", item.id, item.created_at_ticks);
         let result = match item.entry_type.as_str() {
             "Text" => {
                 api::put_text(
                     &server_url, &token,
                     item.text.as_deref().unwrap_or(""),
                     &device_id, &device_name, &platform, &version,
-                    item.is_manual(), item.html.as_deref().filter(|_| rich_text),
+                    item.is_manual(), item.html.as_deref().filter(|_| rich_text), &copy_id,
                 )
                 .await
             }
@@ -536,7 +538,7 @@ async fn upload_entry(
                 }
                 api::upload_image(
                     &server_url, &token, png, &device_id, &device_name,
-                    &platform, &version, item.is_manual(),
+                    &platform, &version, item.is_manual(), &copy_id,
                 )
                 .await
             }
@@ -806,7 +808,7 @@ async fn store_remote_entry(
         if !is_manual && !hash.is_empty() {
             touched = match guard.history.touch_result(&item).map_err(|e| e.to_string())? {
                 crate::history::TouchResult::Older => return Ok(RemoteChange::Unchanged),
-                crate::history::TouchResult::Updated => true,
+                crate::history::TouchResult::Updated(_) => true,
                 crate::history::TouchResult::Missing => false,
             };
             if touched {
@@ -972,6 +974,32 @@ fn should_write_remote(enabled: bool, created: i64, now: i64) -> bool {
 #[cfg(test)]
 mod remote_write_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_remote_copy_refreshes_once_without_echoing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(AppState {
+            history: crate::history::HistoryStore::open(dir.path()).unwrap(),
+            settings: crate::settings::Settings { device_id: "pc".into(), ..Default::default() },
+            sync_status: Mutex::new(String::new()),
+        }));
+        let push = |id, device: &str| api::ClipboardEntry {
+            id, entry_type: "Text".into(), device_id: device.into(), text: Some("repeat".into()),
+            ..Default::default()
+        };
+        for (id, touched) in [(1, false), (2, true)] {
+            let change = store_remote_entry(&state, push(id, "phone"), true).await.unwrap();
+            assert!(matches!(change, RemoteChange::Stored { touched: actual, .. } if actual == touched));
+        }
+        for entry in [push(2, "phone"), push(3, "pc")] {
+            assert!(matches!(store_remote_entry(&state, entry, true).await.unwrap(), RemoteChange::Unchanged));
+        }
+        let guard = state.lock().unwrap();
+        let rows = guard.history.query(None, None, false, false, 10, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].server_id, Some(2));
+        assert_eq!(guard.history.upload_counts().unwrap(), (0, 0));
+    }
 
     #[tokio::test]
     async fn backfill_notifies_once_per_changed_page_without_downloading_images() {

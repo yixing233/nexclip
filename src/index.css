@@ -588,6 +588,13 @@ html[color-scheme="dark"] .chat-composer {
 .release-notes h4:first-child {
   margin-top: 0;
 }
+.release-notes h2 {
+  color: var(--ant-color-primary, #2563eb);
+}
+.release-notes h2:not(:first-child) {
+  border-top: 1px solid var(--ant-color-border-secondary, rgba(128, 128, 128, 0.18));
+  padding-top: 10px;
+}
 .release-notes p {
   margin: 4px 0;
 }

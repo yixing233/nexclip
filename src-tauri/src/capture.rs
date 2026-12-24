@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::clipboard::files_meta as file_meta;
 use crate::clipboard::hash;
-use crate::history::{now_ticks, HistoryItem, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
+use crate::history::{now_ticks, HistoryItem, TouchResult, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
 use crate::platform::{monitor, writer};
 use crate::AppState;
 
@@ -234,43 +234,31 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     }
     monitor::capture_stage(seq, "store-history");
 
-    let hash = item.content_hash.clone().unwrap_or_default();
-    // 重复内容 → TouchByHash 置顶;否则插入(插入内部会自动裁剪超限条目)
-    let (touched, inserted_id) = {
+    let (touched, entry_id) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        let touched = !hash.is_empty()
-            && guard
-                .history
-                .touch_by_hash(&item)
-                .unwrap_or(false);
-        if touched && item.entry_type == TYPE_IMAGE {
-            if let Some(path) = item.image_path.as_deref() {
-                if let Err(e) = guard.history.repair_image_cache(&hash, path, item.oversized) {
-                    log::error!("图片缓存记录修复失败: {e}");
-                    return;
-                }
+        let stored = guard.history.touch_result(&item).and_then(|result| match result {
+            TouchResult::Updated(id) => Ok((true, id)),
+            TouchResult::Older => Ok((true, 0)),
+            TouchResult::Missing => {
+                let id = guard.history.insert_local(&item)?;
+                guard.history.set_max_entries(max_entries);
+                Ok((false, id))
+            }
+        });
+        match stored {
+            Ok(result) => result,
+            Err(e) => {
+                log::error!("历史入库失败: {e}");
+                return;
             }
         }
-        let mut inserted_id = 0i64;
-        if !touched {
-            match guard.history.insert_local(&item) {
-                Ok(id) => inserted_id = id,
-                Err(e) => {
-                    log::error!("历史入库失败: {e}");
-                    return;
-                }
-            }
-            guard.history.set_max_entries(max_entries);
-        }
-        (touched, inserted_id)
     };
     // 入库成功(含去重置顶)后才确认序列号;读取/入库失败留给轮询重试。
     monitor::mark_captured(seq);
     let changed_kind = if touched { "touch" } else { "insert" };
 
-    // 本地新内容(非置顶、非文件)→ 提交同步引擎上传(未配对时引擎静默丢弃)
-    if !touched && inserted_id > 0 && item.entry_type != "File" && !item.oversized {
-        crate::sync::engine::submit_upload(inserted_id);
+    if entry_id > 0 && item.should_sync_capture() {
+        crate::sync::engine::submit_upload(entry_id);
     }
 
     // 智能直达 toast(仅文本;命中规则才弹)

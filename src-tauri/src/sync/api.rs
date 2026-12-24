@@ -327,12 +327,12 @@ pub fn guess_content_type(file_name: &str) -> &'static str {
 pub async fn put_text(
     server_url: &str, token: &str, text: &str,
     device_id: &str, device_name: &str,
-    platform: &str, version: &str, is_manual: bool, html: Option<&str>,
+    platform: &str, version: &str, is_manual: bool, html: Option<&str>, copy_id: &str,
 ) -> Result<Option<ClipboardEntry>, ApiError> {
     let payload = serde_json::json!({
         "type": "Text", "text": text, "html": html,
         "deviceId": device_id, "deviceName": device_name,
-        "platform": platform, "version": version, "isManual": is_manual,
+        "platform": platform, "version": version, "isManual": is_manual, "copyId": copy_id,
     });
     let json: serde_json::Value = send_json(
         client()?.put(endpoint(server_url, "/api/clipboard")).json(&payload),
@@ -364,7 +364,7 @@ pub async fn send_to_devices(
 pub async fn upload_image(
     server_url: &str, token: &str, png_bytes: Vec<u8>,
     device_id: &str, device_name: &str,
-    platform: &str, version: &str, is_manual: bool,
+    platform: &str, version: &str, is_manual: bool, copy_id: &str,
 ) -> Result<Option<ClipboardEntry>, ApiError> {
     if png_bytes.len() > crate::capture::MAX_IMAGE_BYTES {
         return Err(ApiError { message: "图片超过 10MB 同步上限".into(), status: Some(413), code: None });
@@ -375,6 +375,7 @@ pub async fn upload_image(
         .map_err(|e| ApiError { message: e.to_string(), status: None, code: None })?;
     let mut form = reqwest::multipart::Form::new()
         .part("file", part)
+        .text("copyId", copy_id.to_string())
         .text("deviceId", device_id.to_string())
         .text("deviceName", device_name.to_string());
     if is_manual {

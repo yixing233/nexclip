@@ -149,6 +149,10 @@ impl HistoryItem {
         self.entry_type == TYPE_FILE
     }
 
+    pub(crate) fn should_sync_capture(&self) -> bool {
+        self.origin == ORIGIN_LOCAL && !self.is_file() && !self.oversized
+    }
+
     /// IsManual:Origin==2 或来源应用为互传/手动推送。
     pub fn is_manual(&self) -> bool {
         self.origin == ORIGIN_MANUAL
@@ -212,7 +216,17 @@ pub struct HistoryStore {
 pub(crate) enum TouchResult {
     Missing,
     Older,
-    Updated,
+    Updated(i64),
+}
+
+fn queue_capture(tx: &rusqlite::Transaction<'_>, id: i64) -> rusqlite::Result<()> {
+    // A later copy supersedes backoff and must survive completion of an in-flight upload.
+    tx.execute(
+        "INSERT INTO upload_outbox (entry_id, revision, available_at) VALUES (?1, 1, 0)
+         ON CONFLICT(entry_id) DO UPDATE SET revision = revision + 1, available_at = 0",
+        params![id],
+    )?;
+    Ok(())
 }
 
 impl HistoryStore {
@@ -699,8 +713,8 @@ impl HistoryStore {
             )?;
             let id = if tx.changes() > 0 { tx.last_insert_rowid() } else { 0 };
             let cleanup = if id > 0 {
-                if enqueue && !item.is_file() && !item.oversized && item.origin == ORIGIN_LOCAL {
-                    tx.execute("INSERT INTO upload_outbox (entry_id, revision, available_at) VALUES (?1, 1, 0)", params![id])?;
+                if enqueue && item.should_sync_capture() {
+                    queue_capture(&tx, id)?;
                 }
                 Some(trim_to_limit_tx(&tx, *max_entries)?)
             } else {
@@ -718,12 +732,12 @@ impl HistoryStore {
         })
     }
 
-    /// 外部复制或远端新内容重复时,置顶普通剪贴板条目并更新本次来源。
-    /// 互传消息不参与去重,保留发送方和发送时间;历史内部回写在监听层过滤。
+    /// Compatibility helper for callers that only need to know whether the row existed.
     pub fn touch_by_hash(&self, item: &HistoryItem) -> Result<bool, rusqlite::Error> {
         Ok(self.touch_result(item)? != TouchResult::Missing)
     }
 
+    /// 本机外部复制和远端推送都可置顶，只有前者重新入队。历史回写由监听层过滤。
     pub(crate) fn touch_result(&self, item: &HistoryItem) -> Result<TouchResult, rusqlite::Error> {
         if item.is_manual() {
             return Ok(TouchResult::Missing);
@@ -798,6 +812,15 @@ impl HistoryStore {
                 ],
             )?;
 
+            if item.origin == ORIGIN_LOCAL && item.entry_type == TYPE_IMAGE {
+                tx.execute(
+                    "UPDATE entries SET image_path = COALESCE(?1, image_path), oversized = ?2 WHERE id = ?3",
+                    params![item.image_path, item.oversized, id],
+                )?;
+            }
+            if item.should_sync_capture() {
+                queue_capture(&tx, id)?;
+            }
             // server_id 单独更新:若与其它行 UNIQUE 冲突(极端情况)则保留原值
             if let Some(sid) = item.server_id {
                 if tx
@@ -809,7 +832,7 @@ impl HistoryStore {
             }
             refresh_search_blobs(&tx, id)?;
             tx.commit()?;
-            Ok(TouchResult::Updated)
+            Ok(TouchResult::Updated(id))
         })
     }
 
@@ -2130,6 +2153,57 @@ mod tests {
         let rows = store.query_chat(50).unwrap();
         assert!(rows.iter().any(|r| r.entry_type == TYPE_IMAGE));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recopy_requeues_one_row_and_protects_it_from_stale_uploads() {
+        let store = HistoryStore::open(&temp_dir("recopy")).unwrap();
+        let mut copy = item(TYPE_TEXT, Some("again"), "PC");
+        copy.content_hash = Some(hash::hash_text("again", None));
+        let id = store.insert_local(&copy).unwrap();
+        store.complete_upload(id, 1).unwrap();
+        let mut remote = copy.clone();
+        remote.origin = ORIGIN_REMOTE;
+        remote.server_id = Some(42);
+        remote.created_at_ticks += 1;
+        assert!(store.touch_by_hash(&remote).unwrap());
+        assert!(store.touch_by_hash(&copy).unwrap()); // stale
+        assert_eq!(store.upload_counts().unwrap(), (0, 0));
+
+        copy.created_at_ticks += 2;
+        assert!(store.touch_by_hash(&copy).unwrap());
+        assert_eq!(store.pending_uploads(10).unwrap(), vec![(id, 1)]);
+        store.defer_upload(id, 1).unwrap();
+        copy.created_at_ticks += 1;
+        assert!(store.touch_by_hash(&copy).unwrap());
+        store.complete_upload(id, 1).unwrap();
+        store.defer_upload(id, 1).unwrap();
+        assert_eq!(store.pending_uploads(10).unwrap(), vec![(id, 2)]);
+        assert_eq!(store.query(None, None, false, false, 10, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recopy_only_queues_eligible_images_and_never_files() {
+        let store = HistoryStore::open(&temp_dir("recopy-image")).unwrap();
+        for kind in [TYPE_FILE, TYPE_IMAGE] {
+            let mut copy = item(kind, None, "PC");
+            copy.content_hash = Some(kind.into());
+            copy.oversized = kind == TYPE_IMAGE;
+            let id = store.insert_local(&copy).unwrap();
+            copy.created_at_ticks += 1;
+            assert!(store.touch_by_hash(&copy).unwrap());
+            assert_eq!(store.upload_counts().unwrap(), (0, 0));
+            if kind == TYPE_IMAGE {
+                copy.image_path = Some("restored.png".into());
+                copy.oversized = false;
+                copy.created_at_ticks += 1;
+                assert!(store.touch_by_hash(&copy).unwrap());
+                assert_eq!(store.pending_uploads(10).unwrap(), vec![(id, 1)]);
+                let row = store.find_by_id(id).unwrap().unwrap();
+                assert!(!row.oversized);
+                assert_eq!(row.image_path, copy.image_path);
+            }
+        }
     }
 
     #[test]

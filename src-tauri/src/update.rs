@@ -383,7 +383,14 @@ fn read_platform_release_notes(body: &str) -> String {
         .lines()
         .skip_while(|line| line.trim_end() != "## Windows");
     if lines.next().is_none() {
-        return body.trim().to_string();
+        let body = body.trim();
+        if body.lines().any(|line| line.trim_end() == "## Android") {
+            return String::new();
+        }
+        if body.starts_with("# NexClip ") {
+            return body.split_once('\n').map_or("", |(_, notes)| notes.trim()).to_string();
+        }
+        return body.to_string();
     }
     lines
         .take_while(|line| !line.starts_with("## "))
@@ -391,6 +398,46 @@ fn read_platform_release_notes(body: &str) -> String {
         .join("\n")
         .trim()
         .to_string()
+}
+
+fn windows_version(version: &str) -> bool {
+    (3..=4).contains(&version.split('.').count())
+        && version.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<i64>().is_ok()
+        })
+}
+
+/// Merge notes only after signature verification. Historical entries never select the installer.
+fn pending_notes(release: &Value, current: &str, latest: &str) -> (usize, String) {
+    let current = current.trim_start_matches(['v', 'V']);
+    let mut notes = Vec::new();
+    let mut append = |version, entry: &Value| {
+        let body = read_platform_release_notes(entry["body"].as_str().unwrap_or_default());
+        if !body.is_empty() {
+            notes.push((version, body));
+        }
+    };
+    append(latest, release);
+    if let Some(history) = release["history"].as_array() {
+        for entry in history {
+            let Some(version) = entry["version"].as_str() else { continue };
+            if windows_version(version)
+                && compare_versions(version, current) > 0
+                && compare_versions(version, latest) < 0
+            {
+                append(version, entry);
+            }
+        }
+    }
+    notes.sort_by(|a, b| compare_versions(b.0, a.0).cmp(&0));
+    notes.dedup_by(|a, b| compare_versions(a.0, b.0) == 0);
+    let count = notes.len();
+    if count == 1 && notes[0].0 == latest {
+        return (1, notes.remove(0).1);
+    }
+    let markdown = notes.into_iter().map(|(v, body)| format!("## v{v}\n\n{body}"))
+        .collect::<Vec<_>>().join("\n\n");
+    (count, markdown)
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -441,21 +488,23 @@ fn signed_release(envelope: &Value, current: &str, github: bool) -> Option<Updat
     let size = release["size"].as_i64()?;
     if release["platform"] != "windowsTauri"
         || size <= 0
-        || !(3..=4).contains(&version.split('.').count())
-        || !version
-            .split('.')
-            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || !windows_version(version)
         || name != format!("NexClip_Tauri_{version}_x64-setup.exe")
     {
         return None;
+    }
+    let (count, release_notes) = pending_notes(&release, current, version);
+    let mut release_title = format!("NexClip v{version}");
+    if count > 1 {
+        release_title.push_str(&format!(" · 共 {count} 个版本"));
     }
     Some(UpdateCheckResult {
         success: true,
         has_update: compare_versions(version, current.trim_start_matches(['v', 'V'])) > 0,
         current_version: current.into(),
         latest_version: version.into(),
-        release_title: format!("NexClip v{version}"),
-        release_notes: read_platform_release_notes(release["body"].as_str().unwrap_or_default()),
+        release_title,
+        release_notes,
         release_url: format!("{GH}/tag/v{version}"),
         download_url: urls(version, name, &digest, github).remove(0),
         sha256: Some(digest),
@@ -621,6 +670,27 @@ mod tests {
         assert_eq!(read_platform_release_notes(body), body);
         assert_eq!(read_platform_release_notes("全文更新日志"), "全文更新日志");
         assert_eq!(read_platform_release_notes(""), "");
+    }
+
+    #[test]
+    fn pending_notes_only_show_skipped_windows_releases_in_numeric_order() {
+        let release = serde_json::json!({
+            "body": "# NexClip v2.0.8\n\nLatest",
+            "history": [
+                {"version":"2.0.7.2","body":"Already installed"},
+                {"version":"2.0.7.3","body":"## Windows\nThird\n## Android\nOther"},
+                {"version":"2.0.7.10","body":"Tenth"},
+                {"version":"2.0.7.3","body":"Duplicate"},
+                {"version":"2.0.8","body":"Duplicate latest"},
+                {"version":"2.0.9","body":"Future"},
+                {"version":"20261222.02","body":"Other"},
+                {"version":"2.0.7.4","body":null}
+            ]
+        });
+        assert_eq!(pending_notes(&release, "v2.0.7.2", "2.0.8"),
+            (3, "## v2.0.8\n\nLatest\n\n## v2.0.7.10\n\nTenth\n\n## v2.0.7.3\n\nThird".into()));
+        assert_eq!(pending_notes(&release, "2.0.7.10", "2.0.8"), (1, "Latest".into()));
+        assert_eq!(pending_notes(&serde_json::json!({"body":"Legacy"}), "2.0.0", "2.0.8"), (1, "Legacy".into()));
     }
 
     #[test]
