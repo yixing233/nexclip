@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteHistoryTest {
+    @Test fun repeatedImageWithNewServerPathKeepsOneFavorite() {
+        val old = entry(1).copy(type = "Image", imageRef = "old.png", contentHash = "abc").remote()
+            .copy(time = 1, isFavorite = true)
+        val newer = entry(2).copy(type = "Image", imageRef = "new.png", contentHash = "abc").remote()
+        val result = mergeRemoteClips(listOf(old), listOf(newer)).single()
+        assertEquals(old.id, result.id)
+        assertTrue(result.isFavorite)
+        assertEquals("new.png", result.imageRef)
+        assertEquals("server:2", result.remoteKey)
+    }
+
     private fun entry(id: Long, text: String = "row $id") =
         ClipboardEntry(id, "Text", text, null, "pc", "PC", "2026-01-01T00:00:00.123Z")
 

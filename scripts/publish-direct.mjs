@@ -10,8 +10,15 @@ const repository = "yixing233/nexclip";
 const remoteDirectory = "/var/www/nexclip-server/releases";
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+function channelFor(version) {
+  if (typeof version !== "string") return null;
+  if (/^\d{8}\.\d{2}$/.test(version)) return "android";
+  if (/^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(version)) return "androidV2";
+  return null;
+}
+
 function validateRelease(release) {
-  if (!/^\d{8}\.\d{2}$/.test(release.version)
+  if (!channelFor(release.version)
     || release.tag_name !== `v${release.version}`
     || release.filename !== `NexClip_v${release.version}_Android.apk`
     || release.url !== `${origin}/releases/${release.filename}`
@@ -47,7 +54,24 @@ export function activateRelease({ directory, stagedName, release }) {
   const operation = randomUUID();
   const backup = `${manifestPath}.bak-android-${operation}`;
   const temporary = `${manifestPath}.${operation}.tmp`;
-  const nextManifest = { ...manifest, android: release };
+  // Keep the last date-based bridge reachable by pre-migration clients.
+  const channel = channelFor(release.version);
+  if (channel === "android" && manifest.androidV2) throw new Error("Legacy Android channel is frozen");
+  if (channel === "androidV2" && !manifest.androidV2) {
+    // Both signed origin files must still point to the same deployed bridge before freezing android.
+    const legacy = join(root, "stable-android.json");
+    const v2 = join(root, "stable-android-v2.json");
+    if (!existsSync(v2) || !existsSync(legacy) || !readFileSync(v2).equals(readFileSync(legacy))) {
+      throw new Error("Publish the date-based bridge on both channels first");
+    }
+    const envelope = JSON.parse(readFileSync(v2, "utf8"));
+    const bridge = JSON.parse(Buffer.from(envelope.payload, "base64").toString("utf8"));
+    if (bridge.platform !== "android" || channelFor(bridge.version) !== "android"
+      || bridge.version !== manifest.android?.version || bridge.sha256 !== manifest.android.sha256) {
+      throw new Error("Android bridge metadata mismatch");
+    }
+  }
+  const nextManifest = { ...manifest, [channel]: release };
   copyFileSync(manifestPath, backup);
   writeFileSync(temporary, `${JSON.stringify(nextManifest, null, 2)}\n`, { flag: "wx", mode: 0o644 });
   if (readFileSync(manifestPath, "utf8") !== original) {
@@ -69,8 +93,9 @@ async function publicManifest() {
 }
 
 async function publish(version, host = "root@47.116.39.247") {
-  if (!/^\d{8}\.\d{2}$/.test(version) || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(host)) {
-    throw new Error("Usage: node scripts/publish-direct.mjs --publish YYYYMMDD.NN [SSH_HOST]");
+  const channel = channelFor(version);
+  if (!channel || !/^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$/.test(host)) {
+    throw new Error("Usage: node scripts/publish-direct.mjs --publish YYYYMMDD.NN|MAJOR.MINOR.PATCH [SSH_HOST]");
   }
   const filename = `NexClip_v${version}_Android.apk`;
   const apk = fileURLToPath(new URL("../app/build/outputs/apk/release/app-release.apk", import.meta.url));
@@ -103,8 +128,8 @@ async function publish(version, host = "root@47.116.39.247") {
   });
   console.log(result.trim());
   const after = await publicManifest();
-  const { android: previousAndroid, ...previousChannels } = before;
-  const { android: publishedAndroid, ...currentChannels } = after;
+  const { [channel]: previousAndroid, ...previousChannels } = before;
+  const { [channel]: publishedAndroid, ...currentChannels } = after;
   if (!isDeepStrictEqual(previousChannels, currentChannels) || !isDeepStrictEqual(publishedAndroid, release)) {
     throw new Error("Public manifest verification failed");
   }

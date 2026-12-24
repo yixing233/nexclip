@@ -17,6 +17,7 @@ data class ClipboardEntry(
     val deviceName: String?,
     val createdAt: String,
     val isManual: Boolean = false,
+    val contentHash: String? = null,
 ) {
     val isImage: Boolean get() = type == "Image"
 }
@@ -122,6 +123,7 @@ class SyncApi(
         deviceName = if (o.isNull("deviceName")) null else o.optString("deviceName"),
         createdAt = o.optString("createdAt"),
         isManual = o.optBoolean("isManual", false),
+        contentHash = o.optString("contentHash").takeIf { it.isNotBlank() },
     )
 
     private fun parseFileTransferInfo(o: JSONObject?) = o?.let {
@@ -207,6 +209,7 @@ class SyncApi(
             put("deviceId", deviceId); put("deviceName", deviceName)
             put("platform", platform); put("version", version)
             put("isManual", isManual)
+            if (!isManual) put("copyId", java.util.UUID.randomUUID().toString())
         }.toString()
         val req = builder("PUT", "/api/clipboard")
             .header("Content-Type", "application/json")
@@ -373,6 +376,8 @@ class SyncApi(
             .addFormDataPart("version", android.os.Build.VERSION.RELEASE)
         if (isManual) {
             builder.addFormDataPart("isManual", "true")
+        } else {
+            builder.addFormDataPart("copyId", java.util.UUID.randomUUID().toString())
         }
         val req = builder("POST", "/api/clipboard/image").post(builder.build()).build()
         val resp = execute(req)

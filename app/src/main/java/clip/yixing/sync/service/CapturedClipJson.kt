@@ -12,6 +12,7 @@ internal object CapturedClipJson {
                 put("m", clip.time)
                 put("fav", clip.isFavorite)
                 put("img", clip.imageRef)
+                put("imageHash", clip.imageHash)
                 put("src", clip.sourceDevice)
                 put("pkg", clip.sourcePackage)
                 put("app", clip.sourceApp)
@@ -30,6 +31,7 @@ internal object CapturedClipJson {
             time = time,
             isFavorite = item.optBoolean("fav", false),
             imageRef = item.optionalString("img"),
+            imageHash = item.optionalString("imageHash"),
             sourceDevice = item.optionalString("src"),
             sourcePackage = item.optionalString("pkg"),
             sourceApp = item.optionalString("app"),

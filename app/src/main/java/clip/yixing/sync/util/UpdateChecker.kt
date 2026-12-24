@@ -18,12 +18,14 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+data class VersionNotes(val version: String, val body: String)
+
 data class UpdateInfo(
     val hasUpdate: Boolean,
     val currentVersion: String,
     val latestVersion: String,
     val releaseTitle: String,
-    val releaseNotes: String,
+    val releaseNotes: List<VersionNotes>,
     val releaseUrl: String,
     val downloadUrl: String?,
     val isDirectSource: Boolean = false,
@@ -49,6 +51,58 @@ object UpdateChecker {
         return if (direct) official + github else listOf(github) + official
     }
 
+    private val dateVersion = Regex("""[0-9]{8}\.[0-9]{2}""")
+    private val stableVersion = Regex("""(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}""")
+    private fun validVersion(value: String) = dateVersion.matches(value) || stableVersion.matches(value)
+
+    // History has no versionCode. All date releases precede the first three-part release.
+    private fun compareNames(a: String, b: String): Int {
+        val era = stableVersion.matches(a).compareTo(stableVersion.matches(b))
+        if (era != 0) return era
+        if (dateVersion.matches(a)) return a.compareTo(b)
+        val left = a.split('.')
+        val right = b.split('.')
+        for (index in left.indices) {
+            val order = left[index].toInt().compareTo(right[index].toInt())
+            if (order != 0) return order
+        }
+        return 0
+    }
+
+    private fun androidNotes(body: String): String {
+        val lines = body.trim().lines()
+        val start = lines.indexOfFirst { it.trimEnd() == "## Android" }
+        val notes = when {
+            start >= 0 -> lines.drop(start + 1).takeWhile { !it.startsWith("## ") }
+            lines.any { it.trimEnd() == "## Windows" } -> return ""
+            lines.first().startsWith("# NexClip ") -> lines.drop(1)
+            else -> lines
+        }
+        return notes.joinToString("\n") { line ->
+            line.removePrefix("### ").replace("**", "").replace("`", "")
+        }.trim()
+    }
+
+    internal fun pendingNotes(release: JSONObject, current: String, latest: String): List<VersionNotes> {
+        val installed = current.trimStart('v', 'V')
+        val notes = mutableListOf<VersionNotes>()
+        fun append(version: String, entry: JSONObject) {
+            val body = androidNotes(entry.opt("body") as? String ?: return)
+            if (body.isNotBlank()) notes.add(VersionNotes(version, body))
+        }
+        append(latest, release)
+        if (!validVersion(installed) || !validVersion(latest)) return notes
+        val history = release.optJSONArray("history") ?: return notes
+        for (i in 0 until history.length()) {
+            val entry = history.optJSONObject(i) ?: continue
+            val version = entry.opt("version") as? String ?: continue
+            if (validVersion(version) && compareNames(version, installed) > 0 && compareNames(version, latest) < 0) {
+                append(version, entry)
+            }
+        }
+        return notes.distinctBy { it.version }.sortedWith { a, b -> compareNames(b.version, a.version) }
+    }
+
     internal fun parseRelease(json: String, current: String, currentCode: Long, direct: Boolean): UpdateInfo {
         val envelope = JSONObject(json)
         val decoder = java.util.Base64.getDecoder()
@@ -59,18 +113,26 @@ object UpdateChecker {
         verifier.initVerify(key)
         verifier.update(bytes)
         require(verifier.verify(decoder.decode(envelope.getString("signature")))) { "更新清单签名无效" }
-        val release = JSONObject(String(bytes, Charsets.UTF_8))
+        return readVerifiedRelease(JSONObject(String(bytes, Charsets.UTF_8)), current, currentCode, direct)
+    }
+
+    internal fun readVerifiedRelease(release: JSONObject, current: String, currentCode: Long, direct: Boolean): UpdateInfo {
         val version = release.getString("version")
-        val code = release.getLong("versionCode")
+        val code = when (val value = release.get("versionCode")) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> throw IllegalArgumentException("无效的版本代码")
+        }
         val hash = release.getString("sha256")
         val size = release.getLong("size")
-        require(release.getString("platform") == "android" && version.matches(Regex("""\d{8}\.\d{2}""")) &&
+        require(release.getString("platform") == "android" && validVersion(version) &&
             release.getString("filename") == "NexClip_v${version}_Android.apk" &&
-            hash.matches(Regex("[0-9a-f]{64}")) && size > 0 && code > 0) { "更新清单不完整" }
+            hash.matches(Regex("[0-9a-f]{64}")) && size > 0 && code in 1L..Int.MAX_VALUE.toLong()) { "更新清单不完整" }
+        val newer = code > currentCode
         return UpdateInfo(
-            hasUpdate = code > currentCode && compareVersions(version, current.trimStart('v', 'V')) >= 0,
+            hasUpdate = newer,
             currentVersion = current, latestVersion = version, releaseTitle = "NexClip v$version",
-            releaseNotes = release.optString("body"), releaseUrl = "$GITHUB/tag/v$version",
+            releaseNotes = if (newer) pendingNotes(release, current, version) else emptyList(), releaseUrl = "$GITHUB/tag/v$version",
             downloadUrl = urls(version, hash, direct).first(), isDirectSource = direct,
             sha256 = hash, fileSize = size, versionCode = code
         )
@@ -80,21 +142,34 @@ object UpdateChecker {
         @Suppress("DEPRECATION")
         val pkg = context.packageManager.getPackageInfo(context.packageName, 0)
         val direct = SyncSettings.updateSource(context) != SyncSettings.UPDATE_SOURCE_GITHUB
-        for (base in listOf(CDN, ORIGIN)) {
+        lookup(pkg.versionName.orEmpty(), pkg.longVersionCode, direct) { url ->
             ensureActive()
-            try {
-                val request = Request.Builder().url("$base/stable-android.json")
-                    .header("Cache-Control", "no-cache").header("User-Agent", "NexClip-Android/Update").build()
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use
-                    val source = checkNotNull(response.body).source()
-                    require(!source.request(262145))
-                    return@withContext Result.success(parseRelease(source.readUtf8(), pkg.versionName.orEmpty(), pkg.longVersionCode, direct))
-                }
-            } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { /* try the independent official mirror */ }
+            val request = Request.Builder().url(url)
+                .header("Cache-Control", "no-cache").header("User-Agent", "NexClip-Android/Update").build()
+            client.newCall(request).execute().use { response ->
+                if (response.code == 404) return@use null
+                check(response.isSuccessful)
+                val source = checkNotNull(response.body).source()
+                require(!source.request(262145))
+                source.readUtf8()
+            }
         }
-        Result.failure(Exception("官方更新清单不可用或签名无效，请稍后重试"))
+    }
+
+    internal fun lookup(current: String, currentCode: Long, direct: Boolean, fetch: (String) -> String?): Result<UpdateInfo> {
+        // Legacy clients can only read the last date-based bridge. Never mask a bad v2 signature with it.
+        for (file in listOf("stable-android-v2.json", "stable-android.json")) {
+            var allMissing = true
+            for (base in listOf(CDN, ORIGIN)) {
+                try {
+                    val json = fetch("$base/$file") ?: continue
+                    return Result.success(parseRelease(json, current, currentCode, direct))
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) { allMissing = false }
+            }
+            if (!allMissing || !dateVersion.matches(current)) break
+        }
+        return Result.failure(Exception("官方更新清单不可用或签名无效，请稍后重试"))
     }
 
     private val downloads = kotlinx.coroutines.sync.Mutex()
@@ -220,7 +295,10 @@ object UpdateChecker {
     fun installApk(context: Context, apkFile: File, info: UpdateInfo): Result<Unit> = runCatching {
         @Suppress("DEPRECATION")
         val archive = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        @Suppress("DEPRECATION")
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
         if (archive?.packageName != context.packageName || archive.longVersionCode != info.versionCode ||
+            archive.versionName != info.latestVersion || info.versionCode <= installed.longVersionCode ||
             apkFile.length() != info.fileSize || !verifySha256(apkFile, info.sha256)) {
             throw IllegalStateException("安装包不存在或已损坏，请重新下载")
         }
@@ -253,25 +331,4 @@ object UpdateChecker {
         context.startActivity(installIntent)
     }
 
-    fun compareVersions(v1: String, v2: String): Int {
-        if (v1.equals(v2, ignoreCase = true)) return 0
-        val parts1 = v1.split('.', '-', '_').filter { it.isNotEmpty() }
-        val parts2 = v2.split('.', '-', '_').filter { it.isNotEmpty() }
-        val maxLen = maxOf(parts1.size, parts2.size)
-
-        for (i in 0 until maxLen) {
-            val p1 = parts1.getOrNull(i) ?: ""
-            val p2 = parts2.getOrNull(i) ?: ""
-            val num1 = p1.toLongOrNull()
-            val num2 = p2.toLongOrNull()
-
-            if (num1 != null && num2 != null) {
-                if (num1 != num2) return num1.compareTo(num2)
-            } else {
-                val cmp = p1.compareTo(p2, ignoreCase = true)
-                if (cmp != 0) return cmp
-            }
-        }
-        return 0
-    }
 }

@@ -3,7 +3,6 @@ package clip.yixing.sync.paste
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.os.PersistableBundle
 import android.util.Log
 import clip.yixing.sync.service.CapturedClip
 import clip.yixing.sync.service.ClipboardMonitorService
@@ -124,15 +123,8 @@ object PasteEngine {
 
         val text = clip.text
         if (text.isBlank()) return false
-        ClipboardMonitorService.registerInternalCopy(text)
-
         val data = ClipData.newPlainText("NexClip", text)
-        runCatching {
-            val extras = data.description?.extras ?: PersistableBundle()
-            extras.putBoolean("is_nexclip_internal", true)
-            extras.putString("source_pkg", context.packageName)
-            data.description?.extras = extras
-        }
+        ClipboardMonitorService.markInternalCopy(context, data, text)
 
         if (withContext(Dispatchers.IO) { ShizukuClipboardManager.setPrimaryClip(data) }) return true
 

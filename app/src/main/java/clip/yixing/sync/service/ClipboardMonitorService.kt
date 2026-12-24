@@ -81,10 +81,6 @@ class ClipboardMonitorService : Service() {
     private val historyMutex = Mutex()
     private var reconciledServer: String? = null
     private var legacyMigrationJob: Job? = null
-    private var lastUploadHash: String? = null
-    private var lastLocalText: String? = null
-    private var lastLocalImgHash: String? = null
-    private var lastLocalTime: Long = 0L
     private lateinit var clipboard: ClipboardManager
     @Volatile private var push: PushClient? = null
     override fun onBind(intent: Intent?): IBinder? = null
@@ -200,10 +196,9 @@ class ClipboardMonitorService : Service() {
             if (!imgRef.isNullOrBlank()) {
                 notifyPush(entry.deviceName ?: "其他设备", "[图片]", imgRef)
             } else if (!text.isNullOrBlank()) {
-                val hash = sha256(text)
-                lastUploadHash = hash
-                isApplyingRemote = true
                 val newClip = ClipData.newPlainText("NexClip", text)
+                markInternalCopy(ctx, newClip, text)
+                isApplyingRemote = true
                 try {
                     val method = SyncSettings.captureMethod(ctx)
                     val useShizuku = (method == clip.yixing.sync.util.CaptureMethod.AUTO || method == clip.yixing.sync.util.CaptureMethod.SHIZUKU)
@@ -394,10 +389,6 @@ class ClipboardMonitorService : Service() {
     }
 
     private val listener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (isApplyingRemote) {
-            android.util.Log.i("NexClip", "OnPrimaryClipChangedListener ignored (applying remote push)")
-            return@OnPrimaryClipChangedListener
-        }
         val clipData = runCatching { clipboard.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
         processIncomingClip(clipData)
     }
@@ -409,7 +400,7 @@ class ClipboardMonitorService : Service() {
         val isMarkedInternal = clipData.description?.extras?.getBoolean("is_nexclip_internal") == true
         val sourcePkg = overrideSourcePkg?.takeIf { it.isNotBlank() } ?: AppSourceHelper.resolvePackageName(this, clipData)
         // 关键防护 1: 若剪贴板内容由 NexClip 自身在软件内复制，保持原位且不生成新条目、不上报
-        if (isInternalCopy || sourcePkg == packageName || isMarkedInternal) {
+        if (sourcePkg == packageName || isMarkedInternal) {
             android.util.Log.i("NexClip", "Incoming clip ignored (source is self app or marked internal, maintaining original state)")
             return
         }
@@ -436,20 +427,7 @@ class ClipboardMonitorService : Service() {
             // 服务端上限见 ImageLoader.SERVER_IMAGE_LIMIT_BYTES。
             if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_RAW_IMAGE_READ_BYTES) {
                 val hash = sha256Bytes(bytes)
-                // 关键防护 2: 检查是否与近期应用内点击复制的图片 Hash 一致
-                if (isRecentInternalCopy(null, hash)) {
-                    android.util.Log.i("NexClip", "Incoming image ignored (matches recent in-app copied image hash $hash)")
-                    return
-                }
-
-                val now = System.currentTimeMillis()
-                if (hash == lastLocalImgHash && (now - lastLocalTime) < 800L) {
-                    android.util.Log.i("NexClip", "Incoming image ignored (debounced within 800ms)")
-                    return
-                }
-                lastLocalImgHash = hash
-                lastLocalTime = now
-                lastUploadHash = hash
+                if (!copyEvents.accept("image:$hash", clipData.description.timestamp, android.os.SystemClock.elapsedRealtime())) return
 
                 // 关键修复: 1. 持久化缓存图片到本地磁盘
                 ImageLoader.saveBytesToDisk(this, hash, bytes)
@@ -539,21 +517,7 @@ class ClipboardMonitorService : Service() {
         if (text.isNullOrBlank() || text.length > 500_000) return
         if (SyncSettings.isContentFiltered(this, text)) return
 
-        val hash = sha256(text)
-        // 关键防护 2: 检查是否与近期应用内点击复制的文本 Hash 一致
-        if (isRecentInternalCopy(text, null)) {
-            android.util.Log.i("NexClip", "Incoming text ignored (matches recent in-app copied text hash)")
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        if (text == lastLocalText && (now - lastLocalTime) < 800L) {
-            android.util.Log.i("NexClip", "Incoming text ignored (debounced within 800ms)")
-            return
-        }
-        lastLocalText = text
-        lastLocalTime = now
-        lastUploadHash = hash
+        if (!copyEvents.accept("text:${sha256(text)}", clipData.description.timestamp, android.os.SystemClock.elapsedRealtime())) return
 
         addCaptured(this, text, null, sourceDevice = "本机", sourcePackage = sourcePkg, sourceApp = sourceApp)
         refreshForegroundNotification()
@@ -698,10 +662,7 @@ class ClipboardMonitorService : Service() {
             }
         }
 
-        /**
-         * 记录由 App 内部发起复制的内容 Hash (SHA256 文本或 imageRef) 及时间戳
-         */
-        private val internalCopyHashes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val copyEvents = CopyEventGate()
 
         @Volatile
         var isInternalCopy: Boolean = false
@@ -741,32 +702,19 @@ class ClipboardMonitorService : Service() {
             return toHex(md.digest(bytes))
         }
 
-        fun registerInternalCopy(text: String?, imageRef: String? = null) {
-            val hash = if (!imageRef.isNullOrBlank()) {
-                imageRef
-            } else if (!text.isNullOrBlank()) {
-                sha256(text)
-            } else {
-                null
+        internal fun markInternalCopy(context: Context, clipData: ClipData, text: String?, imageRef: String? = null) {
+            val key = when {
+                !imageRef.isNullOrBlank() -> "image:$imageRef"
+                !text.isNullOrBlank() -> "text:${sha256(text)}"
+                else -> null
             }
-            if (hash != null) {
-                val now = System.currentTimeMillis()
-                internalCopyHashes[hash] = now
-                internalCopyHashes.entries.removeIf { now - it.value > 30_000L }
+            if (key != null) copyEvents.internal(key, android.os.SystemClock.elapsedRealtime())
+            runCatching {
+                val extras = clipData.description.extras ?: android.os.PersistableBundle()
+                extras.putBoolean("is_nexclip_internal", true)
+                extras.putString("source_pkg", context.packageName)
+                clipData.description.extras = extras
             }
-        }
-
-        fun isRecentInternalCopy(text: String?, imageRef: String? = null): Boolean {
-            val hash = if (!imageRef.isNullOrBlank()) {
-                imageRef
-            } else if (!text.isNullOrBlank()) {
-                sha256(text)
-            } else {
-                null
-            }
-            if (hash == null) return false
-            val time = internalCopyHashes[hash] ?: return false
-            return (System.currentTimeMillis() - time) <= 30_000L
         }
 
         fun copyToClipboardInternal(
@@ -777,14 +725,7 @@ class ClipboardMonitorService : Service() {
         ) {
             isInternalCopy = true
             val text = rawText ?: runCatching { clipData.getItemAt(0)?.text?.toString() }.getOrNull()
-            registerInternalCopy(text, imageRef)
-
-            runCatching {
-                val extras = clipData.description?.extras ?: android.os.PersistableBundle()
-                extras.putBoolean("is_nexclip_internal", true)
-                extras.putString("source_pkg", context.packageName)
-                clipData.description?.extras = extras
-            }
+            markInternalCopy(context, clipData, text, imageRef)
 
             try {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -792,7 +733,7 @@ class ClipboardMonitorService : Service() {
             } finally {
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     isInternalCopy = false
-                }, 1500L)
+                }, 500L)
             }
         }
 
@@ -812,7 +753,7 @@ class ClipboardMonitorService : Service() {
                 store.update { current ->
                     val existing = if (isManual) null else current.firstOrNull {
                         if (it.isManual) return@firstOrNull false
-                        if (!imageRef.isNullOrBlank()) it.imageRef == imageRef
+                        if (!imageRef.isNullOrBlank()) it.imageRef == imageRef || it.imageHash == imageRef
                         else it.imageRef.isNullOrBlank() && it.text == text
                     }
                     val finalSourceDevice = sourceDevice ?: existing?.sourceDevice
@@ -823,6 +764,8 @@ class ClipboardMonitorService : Service() {
                     val entry = if (existing != null) {
                         existing.copy(
                             time = System.currentTimeMillis(),
+                            imageRef = imageRef,
+                            imageHash = existing.imageHash?.takeIf { imageRef == existing.imageRef },
                             sourceDevice = finalSourceDevice,
                             sourcePackage = finalSourcePackage,
                             sourceApp = if (isFinalRemote) {

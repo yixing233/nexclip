@@ -42,6 +42,27 @@ test("publishes verified APK while preserving every other channel and original m
   assert.deepEqual(JSON.parse(readFileSync(result.backup)), input.manifest);
 });
 
+test("three-part releases keep the date bridge intact and freeze its channel", (t) => {
+  const input = fixture(t);
+  const next = JSON.parse(JSON.stringify(release).replaceAll(release.version, "1.0.0"));
+  assert.throws(() => activateRelease({ ...input, release: next }), /bridge/);
+  input.manifest.android = release;
+  writeFileSync(join(input.directory, "version.json"), JSON.stringify(input.manifest));
+  const payload = Buffer.from(JSON.stringify({ platform: "android", ...release })).toString("base64");
+  for (const file of ["stable-android.json", "stable-android-v2.json"]) {
+    writeFileSync(join(input.directory, file), JSON.stringify({ payload }));
+  }
+  activateRelease({ ...input, release: next });
+  const actual = JSON.parse(readFileSync(join(input.directory, "version.json")));
+  assert.deepEqual(actual, { ...input.manifest, androidV2: next });
+  writeFileSync(join(input.directory, input.stagedName), bytes);
+  assert.throws(() => activateRelease(input), /frozen/);
+  for (const version of ["1.0", "1.00.1", "1.0.0-beta", "1.0.0.1"]) {
+    const invalid = JSON.parse(JSON.stringify(release).replaceAll(release.version, version));
+    assert.throws(() => activateRelease({ ...input, release: invalid }), /metadata/);
+  }
+});
+
 test("rejects changed upload without altering the manifest", (t) => {
   const input = fixture(t);
   writeFileSync(join(input.directory, input.stagedName), "wrong APK");

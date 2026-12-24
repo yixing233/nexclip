@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -145,29 +146,46 @@ fun AppUpdateDialog(
     }
 
     val sourceText = if (info.isDirectSource) "直连加速通道" else "GitHub 官方源"
-    val baseSummary = if (info.releaseTitle.isNotBlank() && info.releaseTitle != "v${info.latestVersion}") info.releaseTitle else "有新的版本可用，建议更新体验"
+    val multiple = info.releaseNotes.size > 1
+    val summary = buildString {
+        append("当前版本 v${info.currentVersion.trimStart('v', 'V')}")
+        if (multiple) append(" · 共 ${info.releaseNotes.size} 个版本")
+        append(" · $sourceText")
+    }
 
     WindowDialog(
         show = true,
         title = "发现新版本 v${info.latestVersion}",
-        summary = "$baseSummary · $sourceText",
+        summary = summary,
         onDismissRequest = {
             if (!isDownloading) onDismiss()
         }
     ) {
-        if (info.releaseNotes.isNotBlank()) {
+        if (info.releaseNotes.isNotEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 180.dp)
+                    .heightIn(max = if (multiple) 240.dp else 180.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(MiuixTheme.colorScheme.surfaceContainerHigh)
                     .padding(12.dp)
             ) {
-                LazyColumn(modifier = Modifier.fillMaxWidth().overScrollVertical()) {
-                    item {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().overScrollVertical(),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    items(info.releaseNotes, key = { it.version }) { notes ->
+                        if (multiple || notes.version != info.latestVersion) {
+                            Text(
+                                text = "v${notes.version}",
+                                modifier = Modifier.padding(bottom = 4.dp),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                        }
                         Text(
-                            text = info.releaseNotes,
+                            text = notes.body,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                             color = MiuixTheme.colorScheme.onSurface

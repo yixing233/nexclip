@@ -2,9 +2,9 @@
 
 NexClip Android 端是基于 Jetpack Compose 与 Miuix 设计风格打造的高性能剪贴板同步工具。
 
-当前正式版 **20261222.01**。
-[下载安装包](https://update.157342.xyz/releases/NexClip_v20261222.01_Android.apk) ·
-[发布说明](docs/releases/v20261222.01.md)
+当前正式版 **20261224.01**。
+[下载安装包](https://update.157342.xyz/releases/NexClip_v20261224.01_Android.apk) ·
+[发布说明](docs/releases/v20261224.01.md)
 
 支持 **Android 12（API 31）及以上**，当前 APK 面向 arm64-v8a 设备。
 Android 12 / 12L 保留普通背景模糊、半透明表面和动画；Android 13 及以上使用玻璃折射与着色器特效。
@@ -49,10 +49,18 @@ Android 12 / 12L 保留普通背景模糊、半透明表面和动画；Android 1
 
 ```powershell
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 20261222.01
+node scripts/publish-direct.mjs --publish 20261224.01
 ```
 
-以上只更新旧版通道。还需在 `server` 分支按 `scripts/UPDATES.md` 完成签名并发布到 R2，平台参数用 `android`。新版客户端只读取官方签名的 `stable-android.json`，默认从 R2 下载，失败后依次使用官方镜像和 GitHub。
+以上只更新原站安装包和 `version.json`。还需在私有 `server` 分支按 `scripts/UPDATES.md` 完成签名并发布到 R2，平台参数用 `android`。安装包默认从 R2 下载，失败后依次使用官方镜像和 GitHub。
+
+### 从日期版本升级到 1.0.0
+
+1. 先发布包含新检测逻辑的日期过渡版，版本名晚于 `20261222.02`，`versionCode` 大于 15。保持应用 ID 和 APK 签名不变。确认 R2 和原站的 `stable-android.json` 与 `stable-android-v2.json` 指向同一过渡版。
+2. 再发布 `1.0.0`，继续递增 `versionCode`。使用 `v1.0.0` 标签和 `NexClip_v1.0.0_Android.apk` 文件名。三段式正式版只更新 `version.json` 的 `androidV2` 和新版签名清单。保留旧版入口和过渡版 APK，错过过渡版的用户仍可分两次升级。
+3. 自动和手动检查均优先读取 R2 的新版签名清单，失败后尝试原站。仅日期版本在两个来源均返回 404 时兼容旧版签名清单。安装新版本后，首次自动检查不受上一版本检查间隔限制，仍遵循用户的自动检查开关。
+
+更新资格只看已验签的 `versionCode` 是否高于本机值。展示名支持 `YYYYMMDD.NN` 和 `MAJOR.MINOR.PATCH`。历史说明按日期版在前、三段式版本在后的顺序筛选，再从新到旧显示。
 
 ---
 

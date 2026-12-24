@@ -38,6 +38,7 @@ internal fun ClipboardEntry.toRemoteClip(server: String, localDevice: String, li
         text = body,
         time = timestamp,
         imageRef = image,
+        imageHash = contentHash?.takeIf { image != null && it.isNotBlank() }?.lowercase(),
         sourceDevice = deviceName?.takeIf { it.isNotBlank() } ?: "其他设备",
         isManual = isManual,
         remoteKey = if (id > 0) "$server:$id" else null,
@@ -45,7 +46,7 @@ internal fun ClipboardEntry.toRemoteClip(server: String, localDevice: String, li
 }
 
 private data class ClipContent(val image: Boolean, val value: String)
-private fun CapturedClip.contentKey() = ClipContent(imageRef != null, imageRef ?: text)
+private fun CapturedClip.contentKey() = ClipContent(imageRef != null, imageHash ?: imageRef ?: text)
 
 /** Ordinary copies collapse by content. Manual messages with different IDs stay distinct. */
 internal fun mergeRemoteClips(current: List<CapturedClip>, incoming: List<CapturedClip>): List<CapturedClip> {
@@ -59,13 +60,15 @@ internal fun mergeRemoteClips(current: List<CapturedClip>, incoming: List<Captur
     }
     for (clip in incoming) {
         val key = clip.contentKey()
-        val index = if (clip.isManual) legacyMessages.remove(clip.sourceDevice to key) else ordinary[key]
+        val index = if (clip.isManual) legacyMessages.remove(clip.sourceDevice to key)
+            else ordinary[key] ?: clip.imageRef?.let { ordinary[ClipContent(true, it)] }
         if (index == null) {
             if (!clip.isManual) ordinary[key] = result.size
             result.add(clip)
             continue
         }
         val existing = result[index]
+        if (!clip.isManual) ordinary[key] = index
         if (clip.isManual || existing.time >= clip.time) {
             // Preserve local edits, attribution and ordering when reconciling pre-upgrade history.
             if (existing.remoteKey == null && existing.sourceDevice == clip.sourceDevice) {

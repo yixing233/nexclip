@@ -192,6 +192,7 @@ class PushClient(
             type = map["type"] as? String ?: "Text",
             text = map["text"] as? String,
             imageRef = map["imageRef"] as? String,
+            contentHash = map["contentHash"] as? String,
             deviceId = map["deviceId"] as? String ?: "",
             deviceName = map["deviceName"] as? String,
             createdAt = map["createdAt"] as? String ?: "",

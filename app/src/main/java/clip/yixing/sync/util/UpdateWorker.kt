@@ -64,10 +64,14 @@ class UpdateWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 val prefs = ctx.getSharedPreferences(CHANNEL, Context.MODE_PRIVATE)
                 val now = System.currentTimeMillis()
                 val gap = if (prefs.getBoolean("failed", false)) 30 * 60_000L else 6 * 3600_000L
-                if (!due(now, prefs.getLong("last", 0), gap)) return
+                // A newly installed bridge must immediately discover the next release.
+                @Suppress("DEPRECATION")
+                val installedCode = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
+                if (prefs.getLong("checkedCode", 0) == installedCode && !due(now, prefs.getLong("last", 0), gap)) return
                 val result = UpdateChecker.check(ctx)
                 if (!SyncSettings.autoCheckUpdate(ctx)) return
-                prefs.edit().putLong("last", now).putBoolean("failed", result.isFailure).apply()
+                prefs.edit().putLong("checkedCode", installedCode).putLong("last", now)
+                    .putBoolean("failed", result.isFailure).apply()
                 val info = result.getOrNull()
                 if (info == null) {
                     val retry = OneTimeWorkRequestBuilder<UpdateWorker>()
