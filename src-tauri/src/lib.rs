@@ -4,6 +4,8 @@ pub mod clipboard_tools;
 pub mod commands;
 pub mod history;
 pub mod ocr_engines;
+pub mod ocr_ort;
+pub mod formula_ort;
 pub mod platform;
 pub mod privacy;
 pub mod screenshot;
@@ -18,7 +20,7 @@ pub const VERSION: &str = env!("NEXCLIP_VERSION");
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, LogicalSize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 
 /// 应用级共享状态:历史库 + 设置。命令层整锁访问(数据量小,锁竞争可忽略)。
 pub struct AppState {
@@ -59,27 +61,80 @@ pub fn set_pinned(pinned: bool, app: &AppHandle) {
     let _ = app.emit("pinned-changed", pinned);
 }
 
-/// 把主窗口移动到光标所在显示器的工作区内(多显示器 + 边缘钳制)。
-fn size_on_cursor_monitor(window: &tauri::WebviewWindow, x: i32, y: i32) -> tauri::PhysicalSize<u32> {
+/// 位置计算统一使用光标所在显示器的物理像素。
+fn size_on_cursor_monitor(window: &tauri::WebviewWindow, x: i32, y: i32) -> (tauri::PhysicalSize<u32>, f64) {
     let size = window.outer_size().unwrap_or_default();
-    if let (Ok(scale), Ok(Some(monitor))) = (window.scale_factor(), window.monitor_from_point(x.into(), y.into())) {
-        return size.to_logical::<f64>(scale).to_physical(monitor.scale_factor());
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if let Ok(Some(monitor)) = window.monitor_from_point(x.into(), y.into()) {
+        let target = monitor.scale_factor();
+        return (size.to_logical::<f64>(scale).to_physical(target), target);
     }
-    size
+    (size, scale)
 }
 
-fn position_main_at_cursor(app: &AppHandle) {
+fn popup_position(
+    wa: &windows::Win32::Foundation::RECT,
+    pt: windows::Win32::Foundation::POINT,
+    size: tauri::PhysicalSize<u32>,
+    center: bool,
+    anchor_y: Option<i32>,
+) -> PhysicalPosition<i32> {
+    let (width, height) = (size.width as i32, size.height as i32);
+    let (x, y) = if center {
+        ((wa.left + wa.right) / 2 - width / 2, (wa.top + wa.bottom) / 2 - height / 2)
+    } else {
+        // 互传页没有历史卡片，继续以鼠标为窗口中心。
+        let offset = anchor_y.filter(|&y| y > 0 && y < height).unwrap_or(height / 2);
+        (pt.x - width / 2, pt.y - offset)
+    };
+    PhysicalPosition::new(
+        x.clamp(wa.left, (wa.right - width).max(wa.left)),
+        y.clamp(wa.top, (wa.bottom - height).max(wa.top)),
+    )
+}
+
+#[cfg(test)]
+mod popup_position_tests {
+    use super::popup_position;
+    use tauri::{PhysicalPosition, PhysicalSize};
+    use windows::Win32::Foundation::{POINT, RECT};
+
+    #[test]
+    fn cursor_aligns_with_first_entry_independent_of_popup_height() {
+        let wa = RECT { left: 0, top: 0, right: 2560, bottom: 1380 };
+        let pt = POINT { x: 1010, y: 490 };
+        for height in [550, 710, 965] {
+            let size = PhysicalSize::new(591, height);
+            let pos = popup_position(&wa, pt, size, false, Some(146));
+            assert_eq!(pos, PhysicalPosition::new(715, 344));
+        }
+        let size = PhysicalSize::new(600, 700);
+        assert_eq!(popup_position(&wa, pt, size, true, Some(146)), PhysicalPosition::new(980, 340));
+        assert_eq!(popup_position(&wa, pt, size, false, None), PhysicalPosition::new(710, 140));
+    }
+
+    #[test]
+    fn cursor_anchor_respects_work_area_on_secondary_monitor() {
+        let wa = RECT { left: -1920, top: -100, right: 0, bottom: 940 };
+        let position = |x, y| popup_position(&wa, POINT { x, y }, PhysicalSize::new(500, 700), false, Some(116));
+        assert_eq!(position(-1919, -99), PhysicalPosition::new(-1920, -100));
+        assert_eq!(position(-10, 939), PhysicalPosition::new(-500, 240));
+        assert_eq!(position(-900, 350), PhysicalPosition::new(-1150, 234));
+    }
+}
+
+fn position_main_at_cursor(window: &tauri::WebviewWindow, first_entry_y: Option<f64>) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-        let mode = {
-            let state = app.state::<Arc<Mutex<AppState>>>();
+        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err() { return; }
+        let center = {
+            let state = window.state::<Arc<Mutex<AppState>>>();
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.settings.window_position_mode.clone()
+            guard.settings.window_position_mode == "center"
         };
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -87,21 +142,16 @@ fn position_main_at_cursor(app: &AppHandle) {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            if let Some(w) = app.get_webview_window("main") {
-                let size = size_on_cursor_monitor(&w, pt.x, pt.y);
-                let wa = &info.rcWork;
-                // cursor:以光标为中心;center:以光标所在显示器工作区中心为中心。
-                let (cx, cy) = if mode == "center" {
-                    ((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2)
-                } else {
-                    (pt.x, pt.y)
+            let (size, target_scale) = size_on_cursor_monitor(window, pt.x, pt.y);
+            let anchor = first_entry_y.filter(|_| !center).map(|y| {
+                // 前端坐标从客户区开始，窗口定位从系统外框开始。
+                let inset = match (window.inner_position(), window.outer_position(), window.scale_factor()) {
+                    (Ok(inner), Ok(outer), Ok(scale)) => (inner.y - outer.y) as f64 / scale,
+                    _ => 0.0,
                 };
-                let mut x = cx - (size.width as i32) / 2;
-                let mut y = cy - (size.height as i32) / 2;
-                x = x.clamp(wa.left, (wa.right - size.width as i32).max(wa.left));
-                y = y.clamp(wa.top, (wa.bottom - size.height as i32).max(wa.top));
-                let _ = w.set_position(PhysicalPosition::new(x, y));
-            }
+                ((y + inset) * target_scale).round() as i32
+            });
+            let _ = window.set_position(popup_position(&info.rcWork, pt, size, center, anchor));
         }
     }
 }
@@ -116,17 +166,24 @@ pub fn hide_main(app: &AppHandle) {
 
 fn save_main_size(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
+        if w.is_minimized().unwrap_or(true) || w.is_maximized().unwrap_or(true) {
+            return;
+        }
+        // 与 WebviewWindowBuilder::inner_size 对称，避免每次重建都叠加系统阴影边框。
+        if let (Ok(size), Ok(scale)) = (w.inner_size(), w.scale_factor()) {
+            if size.width == 0 || size.height == 0 { return; }
             let size = size.to_logical::<f64>(scale);
             let state = app.state::<Arc<Mutex<AppState>>>();
             let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
             let width = size.width;
             let height = size.height;
-            if (guard.settings.window_width - width).abs() > 0.5
+            if !guard.settings.window_size_is_inner
+                || (guard.settings.window_width - width).abs() > 0.5
                 || (guard.settings.window_height - height).abs() > 0.5
             {
                 guard.settings.window_width = width;
                 guard.settings.window_height = height;
+                guard.settings.window_size_is_inner = true;
                 settings::save_settings(&guard.settings);
             }
         }
@@ -180,7 +237,7 @@ fn show_toast_window(app: &AppHandle, action: smart::SmartAction) {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            let size = size_on_cursor_monitor(&w, cursor.x, cursor.y);
+            let (size, _) = size_on_cursor_monitor(&w, cursor.x, cursor.y);
             let wa = &info.rcWork;
             let x = wa.right - size.width as i32 - 12;
             let y = wa.bottom - size.height as i32 - 12;
@@ -295,6 +352,7 @@ pub(crate) fn build_hotkey_specs(s: &settings::Settings) -> Vec<platform::hotkey
         (HotkeyAction::GlobalAnnotation, s.hotkey_annotation.as_str()),
     ]
     .into_iter()
+    .filter(|(action, _)| s.screenshot_enabled || !action.is_capture())
     .filter_map(|(action, value)| match parse_hotkey(value) {
         Some((modifiers, vk)) => Some(HotkeySpec {
             action,
@@ -790,18 +848,6 @@ pub fn run() {
             start_platform(&handle, setup_state.clone());
             // 仅在主实例启动时跟随一次，呼出剪贴板或保存设置时不触发。
             platform::remote_clipboard::start_uu_if_enabled(&handle);
-            // 恢复上次窗口尺寸
-            {
-                let (ww, hh) = {
-                    let guard = setup_state.lock().unwrap_or_else(|p| p.into_inner());
-                    (guard.settings.window_width, guard.settings.window_height)
-                };
-                if ww >= 320.0 && hh >= 420.0 {
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.set_size(LogicalSize::new(ww, hh));
-                    }
-                }
-            }
             // 启动时是否直接显示主窗:startMinimized=false 且不是开机自启时显示一次。
             let start_minimized = {
                 let guard = setup_state.lock().unwrap_or_else(|p| p.into_inner());
@@ -926,6 +972,7 @@ pub fn run() {
             commands::screenshot_copy,
             screenshot::screenshot_refresh,
             commands::screenshot_ocr,
+            commands::screenshot_formula,
             commands::screenshot_save,
             commands::screenshot_pin,
             commands::pin_from_clipboard,

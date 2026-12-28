@@ -14,7 +14,7 @@ import {
   Laptop, ArrowUp, LayoutGrid, MessagesSquare, GripVertical, ExternalLink,
   Pencil, PenLine, StickyNote, FolderOpen, Palette, Send, Loader2, Download, FileUp,
   CloudUpload, SlidersHorizontal, ClipboardList, Keyboard, Info, QrCode,
-  RefreshCw, X, ChevronDown, ScanText,
+  RefreshCw, X, ChevronDown, ScanText, Sigma,
   MousePointer2, Highlighter as LucideHighlighter, Slash, ArrowUpRight,
   Square as LucideSquare, Circle as LucideCircle, Droplet, Lightbulb,
   Eraser, Undo2, Redo2, Check, Camera, Pipette, GalleryVertical,
@@ -29,7 +29,7 @@ import {
   IconExternalLink, IconPencil, IconEdit, IconNote, IconFolderOpen, IconPalette,
   IconSend, IconLoader2, IconDownload, IconFileUpload, IconCloudUpload,
   IconAdjustmentsHorizontal, IconClipboardList, IconKeyboard, IconInfoCircle,
-  IconQrcode, IconRefresh, IconX, IconChevronDown, IconTextRecognition,
+  IconQrcode, IconRefresh, IconX, IconChevronDown, IconTextRecognition, IconMathFunction,
   IconPointer, IconHighlight, IconSlash, IconArrowUpRight, IconSquare,
   IconCircle, IconDroplet, IconBulb, IconEraser,
   IconArrowBackUp, IconArrowForwardUp, IconCheck, IconCamera, IconColorPicker,
@@ -48,7 +48,7 @@ import {
   DownloadSimple as PhDownload, UploadSimple as PhFileUpload,
   CloudArrowUp as PhCloudUpload, SlidersHorizontal as PhSliders,
   Keyboard as PhKeyboard, Info as PhInfo, QrCode as PhQrCode,
-  ArrowsClockwise as PhRefresh, X as PhX, CaretDown as PhCaretDown, Scan as PhScan,
+  ArrowsClockwise as PhRefresh, X as PhX, CaretDown as PhCaretDown, Scan as PhScan, MathOperations as PhFormula,
   CornersOut as PhCornersOut,
   FloppyDisk as PhFloppy,
   DeviceMobile as PhSmartphone, Globe as PhGlobe, Crosshair as PhCrosshair,
@@ -68,7 +68,7 @@ import {
   RiFolderOpenLine, RiPaletteLine, RiSendPlane2Line, RiLoader4Line,
   RiDownloadLine, RiUpload2Line, RiUploadCloud2Line, RiEqualizerLine,
   RiKeyboardLine, RiInformationLine, RiQrCodeLine,
-  RiRefreshLine, RiCloseLine, RiArrowDownSLine, RiCharacterRecognitionLine,
+  RiRefreshLine, RiCloseLine, RiArrowDownSLine, RiCharacterRecognitionLine, RiFormula,
   RiSmartphoneLine, RiGlobalLine, RiFocus2Line,
   RiCursorLine, RiMarkPenLine, RiSubtractLine, RiArrowRightUpLine,
   RiSquareLine, RiCircleLine, RiDropLine, RiFocus3Line,
@@ -89,7 +89,7 @@ export type IconName =
   // 截图工具
   | "select" | "highlight" | "line" | "arrowUpRight" | "square" | "circle"
   | "blur" | "spotlight" | "laser" | "eraser" | "undo" | "redo"
-  | "check" | "camera" | "pipette" | "scrollShot" | "radius" | "ocr"
+  | "check" | "camera" | "pipette" | "scrollShot" | "radius" | "ocr" | "formula"
   | "minus" | "add" | "search";
 
 export type IconLibraryId = "lucide" | "tabler" | "phosphor" | "remix";
@@ -163,6 +163,7 @@ const MAP: Record<IconName, Record<IconLibraryId, IconComponent>> = {
   check: { lucide: Check, tabler: IconCheck, phosphor: PhCheck, remix: RiCheckLine },
   camera: { lucide: Camera, tabler: IconCamera, phosphor: PhCamera, remix: RiCameraLine },
   ocr: { lucide: ScanText, tabler: IconTextRecognition, phosphor: PhScan, remix: RiCharacterRecognitionLine },
+  formula: { lucide: Sigma, tabler: IconMathFunction, phosphor: PhFormula, remix: RiFormula },
   pipette: { lucide: Pipette, tabler: IconColorPicker, phosphor: PhPipette, remix: RiDropperLine },
   scrollShot: { lucide: GalleryVertical, tabler: IconCarouselVertical, phosphor: PhRows, remix: RiLayoutRowLine },
   radius: { lucide: SquareRoundCorner, tabler: IconBorderCornerRounded, phosphor: PhCornersOut, remix: RiRoundedCorner },

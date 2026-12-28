@@ -806,7 +806,11 @@ pub fn settings_set(
     apply_hotkey_setting(&mut next.hotkey_screenshot_window, patch.hotkey_screenshot_window.as_deref(), "截取活动窗口")?;
     apply_hotkey_setting(&mut next.hotkey_pin, patch.hotkey_pin.as_deref(), "剪贴板贴图")?;
     apply_hotkey_setting(&mut next.hotkey_annotation, patch.hotkey_annotation.as_deref(), "全局批注")?;
-    let hotkeys_changed = current.hotkey != next.hotkey
+    if let Some(enabled) = patch.screenshot_enabled {
+        next.screenshot_enabled = enabled;
+    }
+    let hotkeys_changed = current.screenshot_enabled != next.screenshot_enabled
+        || current.hotkey != next.hotkey
         || current.hotkey_settings != next.hotkey_settings
         || current.hotkey_open_url != next.hotkey_open_url
         || current.hotkey_topmost != next.hotkey_topmost
@@ -842,9 +846,6 @@ pub fn settings_set(
         if ["lucide", "tabler", "phosphor", "remix"].contains(&v.as_str()) {
             next.icon_library = v;
         }
-    }
-    if let Some(v) = patch.screenshot_enabled {
-        next.screenshot_enabled = v;
     }
     if let Some(v) = patch.screenshot_save_dir {
         next.screenshot_save_dir = v.trim().to_string();
@@ -2554,8 +2555,15 @@ pub async fn screenshot_ocr(
     state: State<'_, SharedState>,
     monitor_id: u32,
     rect: ScreenshotRect,
-) -> Result<String, String> {
-    let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
+    engine: Option<String>,
+) -> Result<crate::clipboard_tools::OcrResult, String> {
+    let engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(override_engine) => {
+            crate::ocr_engines::validate_selection(override_engine)?;
+            override_engine.to_string()
+        }
+        None => state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone(),
+    };
     drop(state);
     tauri::async_runtime::spawn_blocking(move || {
         let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
@@ -2565,6 +2573,19 @@ pub async fn screenshot_ocr(
     })
     .await
     .map_err(|error| format!("截图 OCR 任务执行失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn screenshot_formula(
+    monitor_id: u32,
+    rect: ScreenshotRect,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
+        crate::ocr_engines::recognize_formula(&img)
+    })
+    .await
+    .map_err(|error| format!("公式识别任务执行失败: {error}"))?
 }
 
 /// 选区确认 → 另存为 PNG(系统保存对话框,记忆最近目录)。

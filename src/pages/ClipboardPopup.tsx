@@ -7,6 +7,9 @@ import type { InputRef, MenuProps, TooltipProps } from "antd";
 import { Icon } from "../icons";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import HistoryComparison from "../components/HistoryComparison";
+import { OcrImage } from "../components/OcrLayer";
+import { OcrEngineSwitcher } from "../components/OcrEngineSwitcher";
+import type { OcrResult } from "../ipc/ocr";
 import { HistoryImage, renderHistoryPreview } from "../components/HistoryImage";
 import { HistoryVirtualList, type HistoryVirtualListHandle } from "../components/HistoryVirtualList";
 import type { IconName } from "../icons";
@@ -94,10 +97,11 @@ interface TagEditorState {
   error: string | null;
 }
 
-interface OcrState {
+interface OcrState extends OcrResult {
   item: HistoryItem;
   loading: boolean;
-  text: string;
+  plain?: boolean;
+  contrast?: boolean;
   error: string | null;
 }
 
@@ -180,7 +184,13 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
     if (scrollBookmarkTimer.current != null) window.clearTimeout(scrollBookmarkTimer.current);
     saveMainView(viewRef.current);
   }, []);
-  useEffect(() => { if (!loading || category === "chat") mainUiReady(); }, [loading, category]);
+  useEffect(() => {
+    if (loading && category !== "chat") return;
+    const list = listRef.current;
+    // 首行正文中心：卡片边框和内边距 9 + 来源行 18 + 间距 4 + 半行文字 9。
+    // 列表起点包含批量操作栏，避开卡片的入场动画和图片加载引起的高度变化。
+    mainUiReady(category !== "chat" && list ? list.offsetTop + 40 : null);
+  }, [loading, category, batchMode]);
 
   const invalidateDetails = useCallback(() => {
     detailEpoch.current += 1;
@@ -840,17 +850,40 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
     }
   }, [tagEditor]);
 
-  const runOcr = useCallback(async (item: HistoryItem) => {
+  const runOcr = useCallback(async (item: HistoryItem, engineOverride?: string) => {
     const request = ++ocrRequest.current;
     setOcrCopying(false);
-    setOcrState({ item, loading: true, text: "", error: null });
+    setOcrState((prev) => ({
+      item,
+      loading: true,
+      text: "",
+      lines: [],
+      error: null,
+      plain: engineOverride ? prev?.plain : false,
+      contrast: engineOverride ? prev?.contrast : false,
+    }));
     try {
-      const text = await historyOcr(item.id);
+      const result = await historyOcr(item.id, engineOverride);
       if (request !== ocrRequest.current) return;
-      setOcrState({ item, loading: false, text, error: null });
+      setOcrState((prev) => ({
+        item,
+        loading: false,
+        ...result,
+        error: null,
+        plain: engineOverride ? prev?.plain : false,
+        contrast: engineOverride ? prev?.contrast : false,
+      }));
     } catch (error) {
       if (request !== ocrRequest.current) return;
-      setOcrState({ item, loading: false, text: "", error: errorText(error) });
+      setOcrState((prev) => ({
+        item,
+        loading: false,
+        text: "",
+        lines: [],
+        error: errorText(error),
+        plain: engineOverride ? prev?.plain : false,
+        contrast: engineOverride ? prev?.contrast : false,
+      }));
     }
   }, []);
 
@@ -860,12 +893,13 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
     setOcrState(null);
   }, []);
 
-  const copyOcrText = useCallback(async () => {
-    if (!ocrState?.text || ocrCopying) return;
+  const copyOcrText = useCallback(async (selected?: string) => {
+    const payload = selected?.trim() ? selected : ocrState?.text;
+    if (!payload || ocrCopying) return;
     setOcrCopying(true);
     try {
-      await smartExec({ kind: "copy_text", arg: ocrState.text });
-      void message.success("已复制 OCR 文本");
+      await smartExec({ kind: "copy_text", arg: payload });
+      void message.success(selected?.trim() ? "已复制选中文字" : "已复制 OCR 文本");
     } catch (error) {
       void message.error(`复制 OCR 文本失败，${errorText(error)}`);
     } finally {
@@ -1278,56 +1312,128 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
       </Modal>
 
       <Modal
-        title="OCR 识别结果"
         open={ocrState != null}
         onCancel={closeOcr}
-        footer={ocrState ? [
-          <Button
-            key="copy"
-            disabled={ocrState.loading || !ocrState.text.trim()}
-            loading={ocrCopying}
-            onClick={() => void copyOcrText()}
-          >
-            复制文本
-          </Button>,
-          ...(ocrState.error ? [
-            <Button key="retry" onClick={() => void runOcr(ocrState.item)}>重试</Button>,
-          ] : []),
-          <Button key="close" onClick={closeOcr}>关闭</Button>,
-        ] : null}
-        width={520}
-      >
-        {ocrState && (
-          ocrState.loading ? (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "28px 0" }}>
-              <Spin size="small" />
-              <span>正在识别图片文字…</span>
-            </div>
-          ) : ocrState.error ? (
-            <div role="alert" style={{ color: "var(--ant-color-error-text, #cf1322)", fontSize: 13 }}>
-              OCR 识别失败：{ocrState.error}
-            </div>
-          ) : (
-            <div
-              className="entry-ocr-result"
-              style={{
-                maxHeight: 360,
-                overflow: "auto",
-                padding: "8px 10px",
-                border: "1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.18))",
-                borderRadius: 8,
-                background: "var(--ant-color-fill-quaternary, rgba(128,128,128,0.04))",
-                fontSize: 13,
-                lineHeight: 1.65,
-                whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-                userSelect: "text",
-              }}
-            >
-              {ocrState.text.trim() ? ocrState.text : "未识别到文字"}
-            </div>
-          )
+        title={null}
+        footer={null}
+        closable={false}
+        width={660}
+        centered
+        modalRender={(node) => (
+          <div role="presentation" style={{ pointerEvents: "auto" }}>{node}</div>
         )}
+        styles={{
+          content: { padding: 0, overflow: "hidden", borderRadius: 14 },
+          body: { padding: 0 },
+        }}
+      >
+        {ocrState && (() => {
+          const hasPositioned = Boolean(ocrState.imagePath && ocrState.lines.length > 0);
+          const lineCount = ocrState.text.trim()
+            ? ocrState.text.split(/\r?\n/).filter((line) => line.trim()).length
+            : 0;
+          const charCount = Array.from(ocrState.text.replace(/\s+/g, "")).length;
+          return (
+            <div className="ocr-modal-shell" role="dialog" aria-label="OCR 识别结果">
+              <div className="ocr-modal-header">
+                <div className="ocr-modal-title-group">
+                  <Icon name="ocr" size={16} color="var(--ant-color-primary, #2563eb)" />
+                  <span className="ocr-modal-title">OCR 识别结果</span>
+                  {!ocrState.loading && !ocrState.error && charCount > 0 && (
+                    <span className="ocr-modal-meta">{lineCount} 行 · {charCount} 字</span>
+                  )}
+                </div>
+                <div className="ocr-modal-controls">
+                  <OcrEngineSwitcher
+                    tone="surface"
+                    disabled={ocrState.loading}
+                    onSelectEngine={(engineId) => void runOcr(ocrState.item, engineId)}
+                  />
+                  {hasPositioned && !ocrState.loading && !ocrState.error && (
+                    <div className="ocr-modal-segment" role="group" aria-label="识别视图">
+                      <button
+                        type="button"
+                        aria-pressed={!ocrState.plain && !ocrState.contrast}
+                        onClick={() => setOcrState({ ...ocrState, plain: false, contrast: false })}
+                      >
+                        原图定位
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={!ocrState.plain && Boolean(ocrState.contrast)}
+                        onClick={() => setOcrState({ ...ocrState, plain: false, contrast: true })}
+                      >
+                        校对
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(ocrState.plain)}
+                        onClick={() => setOcrState({ ...ocrState, plain: true })}
+                      >
+                        纯文本
+                      </button>
+                    </div>
+                  )}
+                  <button type="button" className="ocr-modal-close" aria-label="关闭" onClick={closeOcr}>
+                    <Icon name="x" size={15} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="ocr-modal-body">
+                {ocrState.loading ? (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, padding: "56px 0" }}>
+                    <Spin size="small" />
+                    <span style={{ fontSize: 13, color: "var(--ant-color-text-secondary)" }}>正在识别图片文字…</span>
+                  </div>
+                ) : ocrState.error ? (
+                  <div role="alert" style={{ padding: "36px 24px", color: "var(--ant-color-error-text, #cf1322)", fontSize: 13 }}>
+                    OCR 识别失败：{ocrState.error}
+                  </div>
+                ) : hasPositioned && !ocrState.plain ? (
+                  <OcrImage
+                    key={ocrState.item.id}
+                    src={imageSrc(ocrState.imagePath!)}
+                    lines={ocrState.lines}
+                    contrast={ocrState.contrast}
+                    onError={() => setOcrState(current => current === ocrState ? { ...current, imagePath: undefined } : current)}
+                  />
+                ) : (
+                  <div className="entry-ocr-result ocr-modal-plain">
+                    {ocrState.text.trim() ? ocrState.text : "未识别到文字"}
+                  </div>
+                )}
+              </div>
+
+              <div className="ocr-modal-footer">
+                <span className="ocr-modal-hint">
+                  {ocrState.loading
+                    ? "识别完成后可直接拖选文字"
+                    : ocrState.error
+                      ? "请重试或切换 OCR 引擎"
+                      : hasPositioned && !ocrState.plain
+                        ? "直接在图上拖选文字，按 Ctrl+C 复制选中内容"
+                        : "支持直接选中部分内容或一键复制全文"}
+                </span>
+                <div className="ocr-modal-actions">
+                  {ocrState.error && (
+                    <Button size="small" onClick={() => void runOcr(ocrState.item)}>重试</Button>
+                  )}
+                  <Button
+                    size="small"
+                    type="primary"
+                    disabled={ocrState.loading || !ocrState.text.trim()}
+                    loading={ocrCopying}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void copyOcrText(window.getSelection()?.toString())}
+                  >
+                    复制文本
+                  </Button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
 
       {compareTexts && (

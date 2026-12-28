@@ -1,11 +1,11 @@
-//! 剪贴板监听:AddClipboardFormatListener 消息窗口 + 150ms 去抖 + 轮询兜底。
+//! 剪贴板监听:AddClipboardFormatListener 消息窗口 + 去抖 + 轮询兜底。
 //!
 //! 移植自 C# ClipboardMonitor 的防御工程(裁剪至无 UI 依赖):
-//! - WM_CLIPBOARDUPDATE 触发 → 记录序列号 → 150ms 后序列号未变才捕获(去抖);
+//! - WM_CLIPBOARDUPDATE 触发 → 记录序列号 → 短暂等待后序列号未变才捕获;
 //! - 2s 轮询兜底(GetClipboardSequenceNumber 短路,零开销检查);
 //! - 防回环:跳过历史条目回写的序列号;
 //! - 遇到独占时由看门狗探测，释放后重新检查最新序列号;
-//! - 过滤:远程控制应用 + 用户自定义进程名。
+//! - 过滤:UU 远程 + 用户自定义进程名。
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -22,6 +22,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT, VK_LBUTTON, VK_RETURN, VK_X,
+};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetMessageW, GetWindowThreadProcessId, RegisterClassW, MSG,
@@ -32,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const DEBOUNCE_MS: u64 = 50;
 /// 轮询兜底间隔(序列号短路,零开销检查)。
 const POLL_MS: u64 = 2000;
-/// 进入暂停状态后只做低频健康检查，不重复重放失败的访问请求。
+/// 持续占用时退回低频健康检查。
 const RECOVERY_POLL_MS: u64 = 2_000;
 
 /// 在途捕获数上限:GetClipboardData 是跨进程调用,剪贴板 owner(如远控软件)
@@ -45,9 +48,9 @@ const HELD_BLOCK_THRESHOLD_MS: u128 = 10_000;
 const WATCHDOG_INTERVAL_MS: u64 = 5_000;
 /// 单次捕获超过该时长视为卡死(秒)。
 const CAPTURE_STUCK_SECS: u64 = 15;
-/// 读取 helper 的最长存活时间。超时后杀掉 helper，让 Windows 自动释放它持有的剪贴板句柄。
-const CLIPBOARD_RETRY_DELAY_MS: u64 = 300;
-const MAX_CLIPBOARD_RETRIES: u8 = 5;
+/// 首次快速补读，后续仍覆盖数秒的延迟渲染。
+const CLIPBOARD_RETRY_DELAYS_MS: [u64; 5] = [60, 600, 1200, 2400, 4800];
+const MAX_CLIPBOARD_RETRIES: u8 = CLIPBOARD_RETRY_DELAYS_MS.len() as u8;
 const CLIPBOARD_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const CLIPBOARD_HELPER_ARG: &str = "--nexclip-clipboard-read";
 const CLIPBOARD_HELPER_MAGIC: &[u8; 4] = b"NXC1";
@@ -56,6 +59,28 @@ const MAX_CLIPBOARD_HELPER_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 static MONITOR_TX: OnceLock<SyncSender<()>> = OnceLock::new();
 static LISTENER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LAST_CAPTURED_SEQ: AtomicU32 = AtomicU32::new(0);
+static UNOWNED_UPDATE_SEQ: AtomicU32 = AtomicU32::new(0);
+// Keep metadata only. A history row may be reused after another copy or a storage switch.
+static RECENT_COPY: Mutex<Option<CapturedCopy>> = Mutex::new(None);
+const REPLAY_WINDOW: Duration = Duration::from_secs(2);
+const SCREENSHOT_REPLAY_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub(crate) struct CapturedCopy {
+    pub id: i64,
+    pub ticks: i64,
+    pub hash: String,
+    pub kind: CopyKind,
+    pub captured_at: Instant,
+    pub restores: u8,
+}
+
+#[derive(Clone)]
+pub(crate) enum CopyKind {
+    Text { rich: bool, line_ending: String },
+    Image { screenshot: bool },
+}
+
 /// Only timed-out work may overlap with a newer clipboard sequence.
 static CAPTURES: Mutex<Vec<CaptureTask>> = Mutex::new(Vec::new());
 static CAPTURE_RETRIES: LazyLock<Mutex<std::collections::HashMap<u32, RetryState>>> =
@@ -125,9 +150,13 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) fn note_busy() {
     let was_busy = BUSY.swap(true, Ordering::SeqCst);
     if !was_busy {
-        if let Some(watchdog) = WATCHDOG.get() {
-            watchdog.unpark();
-        }
+        recheck_occupancy();
+    }
+}
+
+pub(super) fn recheck_occupancy() {
+    if let Some(watchdog) = WATCHDOG.get() {
+        watchdog.unpark();
     }
 }
 
@@ -227,16 +256,22 @@ fn notify_alert(alert: ClipboardAlert) {
     }
 }
 
+fn watchdog_delay_ms(held_for: Option<Duration>) -> u64 {
+    match held_for.map(|duration| duration.as_millis()) {
+        None => WATCHDOG_INTERVAL_MS,
+        Some(0..=99) => 50,
+        Some(100..=499) => 150,
+        Some(500..=1999) => 500,
+        Some(_) => RECOVERY_POLL_MS,
+    }
+}
+
 fn run_watchdog() {
     let _ = WATCHDOG.set(std::thread::current());
-    let mut held_since = None;
+    let mut held_since: Option<Instant> = None;
     let mut announced = false;
     loop {
-        let interval = if BUSY.load(Ordering::SeqCst) {
-            RECOVERY_POLL_MS
-        } else {
-            WATCHDOG_INTERVAL_MS
-        };
+        let interval = watchdog_delay_ms(held_since.as_ref().map(Instant::elapsed));
         std::thread::park_timeout(Duration::from_millis(interval));
 
         // 有窗口持锁时只查询句柄。无窗口进程也可以占用，须试开并立即关闭。
@@ -350,10 +385,22 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
+        // Sample here, before the debounce and helper process outlive the keystroke.
+        let down = |key: VIRTUAL_KEY| GetAsyncKeyState(key.0.into()) < 0;
+        let seq = GetClipboardSequenceNumber();
+        if GetClipboardOwner().is_err() {
+            let copying = down(VK_LBUTTON) || down(VK_RETURN)
+                || (down(VK_CONTROL) && (down(VK_C) || down(VK_X) || down(VK_INSERT)));
+            UNOWNED_UPDATE_SEQ.store(if copying { 0 } else { seq }, Ordering::SeqCst);
+        }
         request_capture();
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn needs_follow_up(finished: u32, current: u32, last_captured: u32) -> bool {
+    current != 0 && current != finished && current != last_captured
 }
 
 fn run_capture_worker(
@@ -374,7 +421,7 @@ fn run_capture_worker(
                 }
             }
         }
-        if BUSY.load(Ordering::SeqCst) || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
+        if seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
             continue;
         }
         // 序列号稳定后才捕获，连续复制时只取最后一次。
@@ -386,6 +433,12 @@ fn run_capture_worker(
         }
         if super::writer::is_history_write(seq) {
             mark_captured(seq);
+            continue;
+        }
+        if is_busy() {
+            // A fresh update may be the first sign that a long-held lock was released.
+            // Let the watchdog confirm and requeue immediately, even during backoff.
+            recheck_occupancy();
             continue;
         }
         // 捕获放短命线程执行:GetClipboardData 可能被挂起的延迟渲染 owner
@@ -411,6 +464,16 @@ fn run_capture_worker(
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .retain(|t| t.seq != self.0);
+                        // The worker may have consumed a newer notification while this
+                        // slot was occupied. Recheck after releasing it, without spinning
+                        // on a failed read of the same sequence.
+                        if needs_follow_up(
+                            self.0,
+                            unsafe { GetClipboardSequenceNumber() },
+                            LAST_CAPTURED_SEQ.load(Ordering::SeqCst),
+                        ) {
+                            request_capture();
+                        }
                     }
                 }
                 let _guard = ActiveGuard(seq);
@@ -431,10 +494,39 @@ fn run_capture_worker(
 
 /// 标记序列号已成功处理(含按规则主动忽略的内容)。
 pub fn mark_captured(seq: u32) {
+    mark_captured_with_copy(seq, None);
+}
+
+pub(crate) fn mark_captured_with_copy(seq: u32, copy: Option<CapturedCopy>) {
+    let mut recent = RECENT_COPY.lock().unwrap_or_else(|p| p.into_inner());
     if seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq {
+        *recent = copy;
         LAST_CAPTURED_SEQ.store(seq, Ordering::SeqCst);
         CAPTURE_RETRIES.lock().unwrap_or_else(|p| p.into_inner()).remove(&seq);
     }
+}
+
+pub(crate) fn is_our_screenshot() -> bool {
+    unsafe {
+        GetClipboardOwner().is_ok_and(|owner| owner == listener_window())
+            && IsClipboardFormatAvailable(super::writer::screenshot_format()).is_ok()
+    }
+}
+
+fn is_replay_candidate(seq: u32, unowned_seq: u32, age: Duration, screenshot: bool) -> bool {
+    let window = if screenshot { SCREENSHOT_REPLAY_WINDOW } else { REPLAY_WINDOW };
+    seq != 0 && seq == unowned_seq && age <= window
+}
+
+pub(crate) fn copy_before_unowned_update(seq: u32) -> Option<CapturedCopy> {
+    let recent = RECENT_COPY.lock().unwrap_or_else(|p| p.into_inner());
+    let copy = recent.as_ref()?;
+    let unowned_seq = UNOWNED_UPDATE_SEQ.load(Ordering::SeqCst);
+    let screenshot = matches!(copy.kind, CopyKind::Image { screenshot: true });
+    // A window whose process path cannot be queried is still a legitimate owner.
+    (is_replay_candidate(seq, unowned_seq, copy.captured_at.elapsed(), screenshot)
+        && unsafe { GetClipboardOwner().is_err() && GetClipboardSequenceNumber() == seq })
+        .then(|| copy.clone())
 }
 
 /// Retry a transient read failure while the clipboard sequence stays unchanged.
@@ -451,7 +543,7 @@ pub fn retry_capture(seq: u32) {
         log::warn!("剪贴板读取连续失败 {MAX_CLIPBOARD_RETRIES} 次，30 秒后低频重试(seq={seq})");
         return;
     };
-    let delay_ms = CLIPBOARD_RETRY_DELAY_MS.saturating_mul(1u64 << (attempt - 1));
+    let delay_ms = CLIPBOARD_RETRY_DELAYS_MS[usize::from(attempt - 1)];
     let _ = std::thread::Builder::new()
         .name("clipboard-retry".into())
         .spawn(move || {
@@ -659,6 +751,8 @@ pub(crate) fn read_for_capture(
     let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
     let owner_path = window_process_path(owner);
     if filter.is_some_and(|custom| should_filter_process(owner_path.as_deref(), custom)) {
+        let source = owner_path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next());
+        log::info!("已按来源过滤剪贴板更新(seq={seq}, source={})", source.unwrap_or("unknown"));
         return CaptureRead::Ignored;
     }
     if super::writer::marked_history_playback(owner) {
@@ -854,30 +948,16 @@ fn window_process_path(hwnd: HWND) -> Option<String> {
     super::processes::pid_exe_path(pid)
 }
 
-/// 远程控制应用和剪贴板重定向进程。
+/// UU 远程的主控、被控和辅助进程。内置规则只匹配完整进程名。
 pub const BUILTIN_FILTERED_PROCESSES: &[&str] = &[
-    "anydesk",
-    "teamviewer",
-    "rustdesk",
-    "todesk",
-    "sunloginclient",
-    "向日葵",
-    "mstsc",
-    "mstscax",
-    "rdpclip",
-    "parsec",
     "gameviewer",
+    "gameviewerserver",
+    "gameviewerservice",
+    "gameviewerlauncher",
+    "gameviewerhealthd",
     "uuyc-cli",
     "uuyc-mux",
-    "ultraviewer",
-    "splashtop",
 ];
-
-fn is_wslg(path: &str) -> bool {
-    path.replace('/', "\\")
-        .to_ascii_lowercase()
-        .ends_with(r"\wsl\msrdc.exe")
-}
 
 /// 来源应用是否应被过滤(忽略其写入的剪贴板内容)。
 pub fn should_filter_process(process_path: Option<&str>, custom: &[String]) -> bool {
@@ -889,13 +969,8 @@ pub fn should_filter_process(process_path: Option<&str>, custom: &[String]) -> b
         .next()
         .unwrap_or(path)
         .to_lowercase();
-    let file_name = file_name.trim_end_matches(".exe");
-    // WSLg 也用 msrdc.exe 转发本机 Linux 应用的复制操作。持锁告警和来源过滤分开处理。
-    if (file_name == "msrdc" && !is_wslg(path))
-        || BUILTIN_FILTERED_PROCESSES
-            .iter()
-            .any(|p| file_name.contains(p))
-    {
+    let file_name = file_name.strip_suffix(".exe").unwrap_or(&file_name);
+    if BUILTIN_FILTERED_PROCESSES.contains(&file_name) {
         return true;
     }
     custom.iter().any(|c| {
@@ -922,11 +997,6 @@ pub(crate) fn busy_message(holder: Option<&str>) -> String {
     let label = match name.to_ascii_lowercase().as_str() {
         "gameviewer.exe" => "UU 远程主控端",
         "gameviewerserver.exe" => "UU 远程被控端",
-        "sunloginclient.exe" => "向日葵",
-        "todesk.exe" => "ToDesk",
-        "todesk_service.exe" => "ToDesk 服务",
-        "msrdc.exe" if holder.is_some_and(is_wslg) => "WSLg (msrdc.exe)",
-        "msrdc.exe" | "rdpclip.exe" | "mstsc.exe" => "远程桌面",
         _ => name,
     };
     format!("系统剪贴板正被「{label}」占用")
@@ -939,6 +1009,20 @@ mod contention_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_requires_recent_unowned_notification_without_copy_gesture() {
+        let soon = Duration::from_millis(600);
+        for screenshot in [false, true] {
+            assert!(is_replay_candidate(42, 42, soon, screenshot));
+            assert!(!is_replay_candidate(42, 0, soon, screenshot));
+            assert!(!is_replay_candidate(0, 0, soon, screenshot));
+            assert!(!is_replay_candidate(43, 42, soon, screenshot));
+        }
+        assert!(!is_replay_candidate(42, 42, Duration::from_millis(2001), false));
+        assert!(is_replay_candidate(42, 42, Duration::from_millis(4030), true));
+        assert!(!is_replay_candidate(42, 42, Duration::from_millis(5001), true));
+    }
 
     #[test]
     fn clipboard_helper_protocol_round_trips_text_files_and_image() {
@@ -1017,6 +1101,29 @@ mod tests {
     }
 
     #[test]
+    fn transient_locks_recover_quickly_and_sustained_locks_back_off() {
+        assert_eq!(watchdog_delay_ms(None), WATCHDOG_INTERVAL_MS);
+        assert_eq!(watchdog_delay_ms(Some(Duration::ZERO)), 50);
+        assert_eq!(watchdog_delay_ms(Some(Duration::from_millis(150))), 150);
+        assert_eq!(watchdog_delay_ms(Some(Duration::from_secs(1))), 500);
+        assert_eq!(watchdog_delay_ms(Some(Duration::from_secs(20))), RECOVERY_POLL_MS);
+    }
+
+    #[test]
+    fn newer_copy_is_requeued_when_the_previous_read_releases_its_slot() {
+        let now = Instant::now();
+        let mut tasks = Vec::new();
+        assert!(reserve_capture(&mut tasks, 41, now));
+        assert!(!reserve_capture(&mut tasks, 42, now));
+        tasks.clear();
+        assert!(needs_follow_up(41, 42, 40));
+        assert!(reserve_capture(&mut tasks, 42, now));
+        assert!(!needs_follow_up(41, 42, 42));
+        assert!(!needs_follow_up(41, 41, 40));
+        assert!(!needs_follow_up(41, 0, 40));
+    }
+
+    #[test]
     fn overdue_capture_does_not_block_a_new_sequence() {
         let now = Instant::now();
         let mut tasks = Vec::new();
@@ -1061,20 +1168,17 @@ mod tests {
     }
 
     #[test]
-    fn filter_builtin() {
-        assert!(should_filter_process(
-            Some(r"C:\Program Files\AnyDesk\AnyDesk.exe"),
-            &[]
-        ));
-        assert!(should_filter_process(
-            Some(r"C:\Windows\system32\mstsc.exe"),
-            &[]
-        ));
-        assert!(should_filter_process(
-            Some("C:\\安装\\向日葵\\SunloginClient.exe"),
-            &[]
-        ));
-        assert!(!should_filter_process(Some(r"C:\Windows\notepad.exe"), &[]));
+    fn non_uu_sources_are_allowed_unless_explicitly_filtered() {
+        for path in [
+            r"C:\Program Files\AnyDesk\AnyDesk.exe", r"C:\Windows\system32\mstsc.exe",
+            r"C:\安装\向日葵\SunloginClient.exe", "向日葵.exe", "ToDesk.exe", "ToDesk_Service.exe",
+            "teamviewer.exe", "rustdesk.exe", "mstscax.exe", "rdpclip.exe", "msrdc.exe",
+            "parsec.exe", "ultraviewer.exe", "splashtop.exe", "MyGameViewer.exe",
+            "GameViewerEditor.exe", r"C:\GameViewer\notepad.exe",
+        ] {
+            assert!(!should_filter_process(Some(path), &[]), "{path}");
+        }
+        assert!(should_filter_process(Some("ToDesk.exe"), &["ToDesk".into()]));
         assert!(!should_filter_process(None, &["AnyDesk".into()]));
     }
 
@@ -1095,28 +1199,23 @@ mod tests {
     }
 
     #[test]
-    fn filter_matches_substring_in_path() {
-        assert!(should_filter_process(Some(r"C:\x\Parcecp\parsec.exe"), &[]));
+    fn custom_filter_still_matches_substring_in_path() {
+        assert!(should_filter_process(Some(r"C:\x\private\example.exe"), &["private".into()]));
     }
 
     #[test]
-    fn filter_remote_clipboard_sources_by_executable() {
+    fn filter_uu_clipboard_sources_by_executable() {
         for name in [
-            "GameViewer.exe",
+            r"D:\Netease\GameViewer\bin\GAMEVIEWER.EXE",
             "GameViewerServer.exe",
-            "SunloginClient.exe",
-            "ToDesk.exe",
-            "ToDesk_Service.exe",
+            "GameViewerService.exe",
+            "GameViewerLauncher.exe",
+            "GameViewerHealthd.exe",
+            "uuyc-cli.exe",
             "uuyc-mux.exe",
-            "msrdc.exe",
-            "rdpclip.exe",
         ] {
             assert!(should_filter_process(Some(name), &[]), "{name}");
         }
-        assert!(!should_filter_process(
-            Some(r"C:\GameViewer\notepad.exe"),
-            &[]
-        ));
     }
 
     #[test]
@@ -1124,10 +1223,8 @@ mod tests {
         let wsl = r"C:\Program Files\WSL\msrdc.exe";
         assert!(!should_filter_process(Some(wsl), &[]));
         assert!(should_filter_process(Some(wsl), &["msrdc.exe".into()]));
-        assert!(busy_message(Some(wsl)).contains("WSLg"));
-        assert!(busy_message(Some("SUNLOGINCLIENT.EXE")).contains("向日葵"));
-        assert!(busy_message(Some("todesk.exe")).contains("ToDesk"));
-        assert!(busy_message(Some("ToDesk_Service.exe")).contains("ToDesk 服务"));
+        assert!(busy_message(Some(wsl)).contains("msrdc.exe"));
+        assert!(busy_message(Some("ToDesk_Service.exe")).contains("ToDesk_Service.exe"));
         assert!(
             busy_message(Some(r"C:\Netease\GameViewer\bin\GameViewer.exe")).contains("UU 远程主控端")
         );

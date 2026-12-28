@@ -113,10 +113,12 @@ try {
       fixture.editor.setConfig({ textBackground: "#00000099", outlineWidth: 3, outlineColor: "#00ff00" });
       fixture.editor.setTool("text");
     });
-    await page.mouse.click(150, 390);
+    await draw(page, [150, 390], [430, 460]);
+    await page.locator("[data-annotation-input]").waitFor();
     await page.keyboard.type("NexClip");
     await page.keyboard.press("Enter");
     const text = await latest();
+    assert.equal(text.attrs.text, "NexClip");
     assert.equal(text.attrs.__background, "#00000099");
     assert.equal(text.attrs.stroke, "#00ff00");
     assert.equal(text.attrs.strokeWidth, 3);

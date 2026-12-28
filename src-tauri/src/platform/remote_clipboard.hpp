@@ -19,18 +19,14 @@
 namespace {
 constexpr wchar_t probeArg[] = L"--nexclip-remote-probe";
 
-// Order is shared with RemoteClient in remote_clipboard.rs. Only launch a
-// known controller binary, never a user-supplied command or a service.
-enum Client { Uu, Sunlogin, ToDesk, ClientCount };
+// Only launch the known UU controller, never a user-supplied command or a service.
 struct ClientSpec {
     const wchar_t* executable;
-    const wchar_t* directories[2];
+    const wchar_t* directory;
     const wchar_t* launcherDirectory = nullptr;
 };
-constexpr ClientSpec clients[ClientCount] = {
-    {L"GameViewer.exe", {L"Netease\\GameViewer\\bin"}, L"Netease\\GameViewer"},
-    {L"SunloginClient.exe", {L"Oray\\SunLogin\\SunloginClient", L"SunLogin\\SunloginClient"}},
-    {L"ToDesk.exe", {L"ToDesk"}},
+constexpr ClientSpec uuClient = {
+    L"GameViewer.exe", L"Netease\\GameViewer\\bin", L"Netease\\GameViewer",
 };
 
 struct Failure { const wchar_t* message; DWORD error; };
@@ -70,7 +66,7 @@ public:
 
 enum class LaunchMode { Manual, Probe, UuAutoRun };
 
-enum class Policy { Normal, StationOnly, UuLauncher, UuController };
+enum class Policy { Normal, UuLauncher, UuController };
 
 HANDLE createClientProcess(const wchar_t* path, LaunchMode mode, STARTUPINFOW& startup,
                            Policy policy, wchar_t* handoff = nullptr) {
@@ -175,11 +171,11 @@ int probeChild() {
     return result;
 }
 
-void verifyLaunch(bool strictUu = false) {
+void verifyLaunch() {
     wchar_t self[MAX_PATH];
     DWORD size = GetModuleFileNameW(nullptr, self, MAX_PATH);
     if (!size || size >= MAX_PATH) throw Failure{L"获取自检程序路径失败", GetLastError()};
-    Handle probe{launch(self, LaunchMode::Probe, strictUu ? Policy::UuController : Policy::StationOnly)};
+    Handle probe{launch(self, LaunchMode::Probe, Policy::UuController)};
     DWORD result = 0;
     const DWORD wait = WaitForSingleObject(probe.value, 5000);
     if (wait == WAIT_TIMEOUT) throw Failure{L"剪贴板权限自检超时，已取消启动", WAIT_TIMEOUT};
@@ -205,7 +201,6 @@ Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
     Status result = Ready;
     do {
         DWORD otherSession = 0;
-        // Sunlogin's session-0 service can have the same name as its GUI.
         if (_wcsicmp(entry.szExeFile, spec.executable) ||
             !ProcessIdToSessionId(entry.th32ProcessID, &otherSession) || otherSession != session)
             continue;
@@ -230,20 +225,14 @@ Status runningStatus(const ClientSpec& spec, const wchar_t* expectedPath) {
 }
 
 bool findInRoot(const ClientSpec& spec, const wchar_t* root, wchar_t (&client)[MAX_PATH]) {
-    for (const auto directory : spec.directories) {
-        if (!directory) continue;
-        if (FAILED(StringCchPrintfW(client, ARRAYSIZE(client), L"%ls\\%ls%ls%ls",
-                                    root, directory, *directory ? L"\\" : L"", spec.executable)))
-            throw Failure{L"远控软件安装路径过长", ERROR_FILENAME_EXCED_RANGE};
-        const DWORD attributes = GetFileAttributesW(client);
-        if (attributes != INVALID_FILE_ATTRIBUTES) {
-            if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return true;
-        } else {
-            const auto error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
-                throw Failure{L"读取远控软件安装目录失败", error};
-        }
-    }
+    if (FAILED(StringCchPrintfW(client, ARRAYSIZE(client), L"%ls\\%ls%ls%ls",
+                               root, spec.directory, *spec.directory ? L"\\" : L"", spec.executable)))
+        throw Failure{L"UU 远程安装路径过长", ERROR_FILENAME_EXCED_RANGE};
+    const DWORD attributes = GetFileAttributesW(client);
+    if (attributes != INVALID_FILE_ATTRIBUTES) return !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    const auto error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+        throw Failure{L"读取 UU 远程安装目录失败", error};
     return false;
 }
 
@@ -273,29 +262,27 @@ bool findRegisteredUu(wchar_t (&client)[MAX_PATH], wchar_t* entry) {
     if (RegGetValueW(HKEY_LOCAL_MACHINE, LR"(SYSTEM\CurrentControlSet\Services\GameViewerService)",
                      L"ImagePath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, command, &size)
             != ERROR_SUCCESS || !uuServiceDirectory(command, root)) return false;
-    if (!findInRoot({clients[Uu].executable, {L"bin"}}, root, client)) return false;
+    if (!findInRoot({uuClient.executable, L"bin"}, root, client)) return false;
     if (entry) {
         wchar_t launcher[MAX_PATH];
-        const bool useLauncher = findInRoot({clients[Uu].executable, {L""}}, root, launcher);
+        const bool useLauncher = findInRoot({uuClient.executable, L""}, root, launcher);
         StringCchCopyW(entry, MAX_PATH, useLauncher ? launcher : client);
     }
     return true;
 }
 
-bool findClient(Client id, wchar_t (&client)[MAX_PATH], wchar_t* entry = nullptr) {
-    if (id == Uu && findRegisteredUu(client, entry)) return true;
-    const auto& spec = clients[id];
+bool findClient(wchar_t (&client)[MAX_PATH], wchar_t* entry = nullptr) {
+    if (findRegisteredUu(client, entry)) return true;
     constexpr int folders[] = {CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86};
     for (const int folder : folders) {
         wchar_t root[MAX_PATH];
         if (FAILED(SHGetFolderPathW(nullptr, folder, nullptr, SHGFP_TYPE_CURRENT, root)) ||
-            !findInRoot(spec, root, client)) continue;
+            !findInRoot(uuClient, root, client)) continue;
         if (entry) {
             // Starting UU's bin executable directly causes another relaunch.
             // Use its official launcher from the same installation when present.
             wchar_t launcher[MAX_PATH];
-            const bool useLauncher = spec.launcherDirectory &&
-                findInRoot({spec.executable, {spec.launcherDirectory}}, root, launcher);
+            const bool useLauncher = findInRoot({uuClient.executable, uuClient.launcherDirectory}, root, launcher);
             StringCchCopyW(entry, MAX_PATH, useLauncher ? launcher : client);
         }
         return true;
@@ -312,9 +299,8 @@ struct LockGuard {
 
 // Wait for the GUI to initialize or an early relaunch to finish. Neither the
 // original process's survival nor a matching PID proves a permission grant.
-Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path, bool restricted,
-                     bool strictUu = false) {
-    if (strictUu) {
+Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path, bool restricted) {
+    if (restricted) {
         // Only this handle belongs to our new controller. The startup worker
         // has already exited and the original, untrusted handoff never ran.
         WaitForInputIdle(initial, 5000);
@@ -328,7 +314,7 @@ Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path
         }
         return runningStatus(spec, path);
     }
-    const DWORD wait = WaitForSingleObject(initial, restricted ? 5000 : 1000);
+    const DWORD wait = WaitForSingleObject(initial, 1000);
     if (wait == WAIT_FAILED) throw Failure{L"检查主控端运行状态失败", GetLastError()};
     const auto deadline = GetTickCount64() + 4000;
     for (;;) {
@@ -344,14 +330,9 @@ Status observeLaunch(HANDLE initial, const ClientSpec& spec, const wchar_t* path
     }
 }
 
-Status clientStatus(Client id, bool start, bool restricted, bool autoRun) {
-    struct ClientLocks {
-        SRWLOCK launch = SRWLOCK_INIT;
-        SRWLOCK state = SRWLOCK_INIT;
-    };
-    static ClientLocks locks[ClientCount];
-    auto& [launchLock, stateLock] = locks[id];
-    const auto& spec = clients[id];
+Status clientStatus(bool start, bool restricted, bool autoRun) {
+    static SRWLOCK launchLock = SRWLOCK_INIT;
+    static SRWLOCK stateLock = SRWLOCK_INIT;
     // Coalesce simultaneous launches from startup and settings. A read-only
     // query must never swallow a real launch request.
     if (start && !TryAcquireSRWLockExclusive(&launchLock)) return Starting;
@@ -359,26 +340,24 @@ Status clientStatus(Client id, bool start, bool restricted, bool autoRun) {
     AcquireSRWLockExclusive(&stateLock);
     LockGuard state{&stateLock};
     wchar_t client[MAX_PATH], entry[MAX_PATH];
-    if (!findClient(id, client, start ? entry : nullptr)) return Missing;
-    const Status current = runningStatus(spec, client);
+    if (!findClient(client, start ? entry : nullptr)) return Missing;
+    const Status current = runningStatus(uuClient, client);
     if (!start || current != Ready) return current;
-    const bool strictUu = restricted && id == Uu;
     if (restricted) {
-        verifyLaunch(strictUu);
+        verifyLaunch();
         // The client may have started automatically while the probe was running.
-        const Status rechecked = runningStatus(spec, client);
+        const Status rechecked = runningStatus(uuClient, client);
         if (rechecked != Ready) return rechecked;
     }
-    const auto mode = autoRun && id == Uu ? LaunchMode::UuAutoRun : LaunchMode::Manual;
-    Handle initial{strictUu ? launchIsolatedUu(entry, client, mode)
-                            : launch(entry, mode, restricted ? Policy::StationOnly : Policy::Normal)};
-    return observeLaunch(initial.value, spec, client, restricted, strictUu);
+    const auto mode = autoRun ? LaunchMode::UuAutoRun : LaunchMode::Manual;
+    Handle initial{restricted ? launchIsolatedUu(entry, client, mode) : launch(entry, mode, Policy::Normal)};
+    return observeLaunch(initial.value, uuClient, client, restricted);
 }
 
-int checkedStatus(Client id, bool start, wchar_t* message, size_t capacity, bool restricted = true,
+int checkedStatus(bool start, wchar_t* message, size_t capacity, bool restricted = true,
                   bool autoRun = false) noexcept {
     try {
-        return clientStatus(id, start, restricted, autoRun);
+        return clientStatus(start, restricted, autoRun);
     } catch (const Failure& failure) {
         if (failure.error)
             StringCchPrintfW(message, capacity, L"%ls（错误码 %lu）", failure.message, failure.error);

@@ -1,8 +1,30 @@
 // IPC 封装:OCR 引擎管理相关命令与事件
 import { invoke } from "@tauri-apps/api/core";
 
+/** Fractions of the original image, independent of display scale. */
+export interface OcrLine {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrResult {
+  text: string;
+  lines: OcrLine[];
+  imagePath?: string;
+}
+
+export function ocrResult(value: OcrResult | string): OcrResult {
+  return typeof value === "string" ? { text: value, lines: [] } : value;
+}
+
+export const FORMULA_ENGINE_ID = "pp-formulanet-plus-s";
+
 export interface EngineInfo {
   id: string;
+  category?: "ocr" | "formula";
   name: string;
   description: string;
   version: string;

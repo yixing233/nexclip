@@ -11,6 +11,7 @@ import {
   type EngineInfo,
 } from "../ipc/ocr";
 import { subscribeEvent } from "../ipc/events";
+import { Icon } from "../icons";
 import { formatBytes, openInExplorer } from "../ipc/settings";
 
 interface OcrEnginesProps {
@@ -187,7 +188,7 @@ export default function OcrEngines({ value, onChange }: OcrEnginesProps) {
   };
 
   const removeEngine = async (engine: EngineInfo) => {
-    if (engine.builtIn || engine.id === value || engine.id === removingId) return;
+    if (engine.builtIn || (engine.category !== "formula" && engine.id === value) || engine.id === removingId) return;
     setRemovingId(engine.id);
     try {
       await ocrEngineRemove(engine.id);
@@ -259,7 +260,7 @@ export default function OcrEngines({ value, onChange }: OcrEnginesProps) {
           </Tooltip>
         );
       }
-      if (engine.id === value) {
+      if (engine.category !== "formula" && engine.id === value) {
         return (
           <Tooltip title="请先切换到其他引擎后再删除">
             <span style={{ display: "inline-block" }}>
@@ -370,7 +371,8 @@ export default function OcrEngines({ value, onChange }: OcrEnginesProps) {
         )}
 
         {engines?.map((engine, index) => {
-          const selected = engine.id === value;
+          const isFormula = engine.category === "formula";
+          const selected = !isFormula && engine.id === value;
           const rowProgress = progress?.engineId === engine.id ? progress : null;
           const total = rowProgress?.total ?? null;
           const percent = total && total > 0
@@ -390,13 +392,19 @@ export default function OcrEngines({ value, onChange }: OcrEnginesProps) {
                   : "1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.15))",
               }}
             >
-              <Radio
-                checked={selected}
-                disabled={!engine.installed || !engine.supported || selectingId !== null}
-                aria-label={`使用 ${engine.name}`}
-                style={{ marginTop: 1 }}
-                onChange={() => void selectEngine(engine)}
-              />
+              {isFormula ? (
+                <div style={{ width: 22, paddingTop: 2, display: "flex", justifyContent: "center" }}>
+                  <Icon name="formula" size={16} />
+                </div>
+              ) : (
+                <Radio
+                  checked={selected}
+                  disabled={!engine.installed || !engine.supported || selectingId !== null}
+                  aria-label={`使用 ${engine.name}`}
+                  style={{ marginTop: 1 }}
+                  onChange={() => void selectEngine(engine)}
+                />
+              )}
 
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -416,6 +424,7 @@ export default function OcrEngines({ value, onChange }: OcrEnginesProps) {
                   )}
                   {engine.builtIn && <Tag style={{ marginInlineEnd: 0 }}>系统内置</Tag>}
                   {selected && <Tag color="blue" style={{ marginInlineEnd: 0 }}>当前使用</Tag>}
+                  {isFormula && engine.installed && <Tag color="green" style={{ marginInlineEnd: 0 }}>已就绪</Tag>}
                   {!engine.builtIn && !engine.installed && engine.supported && (
                     <Tag style={{ marginInlineEnd: 0 }}>未安装</Tag>
                   )}

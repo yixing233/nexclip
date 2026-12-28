@@ -51,8 +51,6 @@ pub struct WindowRectDto {
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub title: String,
-    pub app: String,
 }
 
 /// 发给覆盖窗的开始载荷。
@@ -252,7 +250,7 @@ pub fn begin_capture(app: &AppHandle) {
         let visible = overlay_visible(app);
         end_session_internal(app);
         if visible {
-            log::warn!("截图会话进行中,F1 触发强制取消");
+            log::info!("再次触发截图，已取消当前截图会话");
             return;
         }
         // 残留状态(会话标志未复位但窗口已不可见):复位后继续启动新会话
@@ -299,8 +297,8 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     if !capture_is_current(revision) {
         return Ok(());
     }
-    // 悬停命中改为前端实时查询 window_at_point,
-    // 因此这里不再预枚举窗口/元素 —— 截图路径只剩「截屏 + PNG 编码」。
+    // 覆盖窗显示之前冻结顶层边界，控件仍在停留时按需探测。
+    let windows = window_probe::visible_windows();
     ensure_overlays(app, &frames)?;
 
     // 冻结帧 Fast PNG 编码(内存直出,免磁盘 IO)
@@ -349,7 +347,7 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
             monitor_width: f.width,
             monitor_height: f.height,
             scale_factor: f.scale_factor,
-            windows: Vec::new(), // 悬停改用 window_at_point 实时查询,不再预枚举
+            windows: windows.clone(),
         };
         LAST_PAYLOADS
             .lock()
@@ -418,7 +416,7 @@ fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
 
 /// 刷新当前屏幕，保留同一会话，其余显示器不闪烁。
 #[tauri::command]
-pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) -> Result<String, String> {
+pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) -> Result<(String, Vec<WindowRectDto>), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if !capture_is_current(revision) { return Err("截图会话已结束".into()); }
         let mut frame = session_frames().into_iter().find(|f| f.monitor_id == monitor_id).ok_or("屏幕不可用")?;
@@ -431,6 +429,7 @@ pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) 
         let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
         let image = monitor.capture_image();
+        let windows = window_probe::visible_windows();
         if !capture_is_current(revision) { return Err("截图会话已结束".into()); }
         overlay::restore(&window)?;
         overlay::focus_if_unchanged(&window, foreground);
@@ -448,7 +447,7 @@ pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) 
         let s = session.as_mut().filter(|_| capture_is_current(revision)).ok_or("截图会话已结束")?;
         *s.frames.iter_mut().find(|f| f.monitor_id == monitor_id).ok_or("屏幕不可用")? = frame;
         s.pngs.iter_mut().find(|(id, _)| *id == monitor_id).ok_or("屏幕不可用")?.1 = png;
-        Ok(format!("{}&refresh={}", frame_url(monitor_id, revision), uuid::Uuid::new_v4()))
+        Ok((format!("{}&refresh={}", frame_url(monitor_id, revision), uuid::Uuid::new_v4()), windows))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -590,23 +589,13 @@ fn cursor_pos() -> (i32, i32) {
 
 /// 前台窗口物理矩形(DWM 扩展边界优先)。
 fn foreground_window_rect() -> Option<RectI> {
+    let _dpi = window_probe::PhysicalPixels::enter();
     unsafe {
         let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_invalid() {
             return None;
         }
-        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        let ok = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rect as *mut _ as *mut _,
-            std::mem::size_of::<windows::Win32::Foundation::RECT>() as u32,
-        )
-        .is_ok();
-        if !ok {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect);
-        }
+        let rect = window_probe::frame_bounds(hwnd)?;
         Some(RectI {
             x: rect.left,
             y: rect.top,

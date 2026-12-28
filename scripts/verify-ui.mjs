@@ -10,12 +10,12 @@ const results = [];
 const output = new URL("../.zcode/ui-regression/", import.meta.url);
 await mkdir(output, { recursive: true });
 
-async function openPage(label = "main", width = 420, rememberScrollPosition = true) {
-  const page = await browser.newPage({ viewport: { width, height: 560 } });
+async function openPage(label = "main", width = 420, rememberScrollPosition = true, deviceScaleFactor = 1) {
+  const page = await browser.newPage({ viewport: { width, height: 560 }, deviceScaleFactor });
   await page.addInitScript(({ label, rememberScrollPosition }) => {
     const state = window.fixture = { calls: [], listeners: new Map(), callbacks: new Map(), next: 1, delay: {}, label,
       smartActions: {}, smartExecError: null, clipboardError: null,
-      remoteStatus: { uu: "missing", sunlogin: "missing", todesk: "missing" }, remoteError: {}, completeLaunch: {},
+      remoteStatus: { uu: "missing" }, remoteError: {}, completeLaunch: {},
       remoteHandoff: {}, remoteQueryError: {} };
     const now = Date.now();
     state.history = Array.from({ length: 160 }, (_, index) => ({
@@ -35,7 +35,7 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
     state.settings = {
       themeMode: "light", iconLibrary: "lucide", rememberScrollPosition, isPaired: true,
       serverUrl: "http://fixture", deviceId: "self", deviceName: "Desktop", customFilteredProcesses: [],
-      remoteClipboardIsolation: { uu: true, sunlogin: true, todesk: true }, uuFollowStartup: false,
+      remoteClipboardIsolation: { uu: true }, uuFollowStartup: false,
       richTextEnabled: true, hotkeys: {}, maxHistory: 1000, storageDir: "", pasteKey: "CtrlV",
       hotkeyScreenshot: "F1", hotkeyAnnotation: "Ctrl+Alt+D", retentionDays: 0,
     };
@@ -123,7 +123,11 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
           state.deleted.delete(args.token);
           return;
         }
-        if (cmd === "history_ocr") return "OCR fixture result";
+        if (cmd === "history_ocr") return {
+          imagePath: "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="480" height="200"/>'),
+          text: "OCR fixture result",
+          lines: [{ text: "OCR fixture result", x: .1, y: .25, width: .5, height: .15 }],
+        };
         if (cmd === "history_update_text") { state.history.find((row) => row.id === args.id).text = args.text; return; }
         if ((cmd === "copy_item" || cmd === "paste_item") && state.clipboardError) throw state.clipboardError;
         if (cmd === "history_delete") { state.history = state.history.filter((row) => row.id !== args.id); return; }
@@ -179,6 +183,50 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
 const count = (page, name) => page.evaluate((event) => [...fixture.listeners.values()].filter((item) => item.event === event).length, name);
 const chatTab = (page) => page.locator('.ant-segmented-item').nth(6);
 const allTab = (page) => page.locator('.ant-segmented-item').first();
+
+async function verifyPopupAnchor() {
+  for (const [width, entryType, scale] of [[320, "Text", 1], [420, "Image", 1.25], [610, "File", 1.5]]) {
+    const page = await openPage("main", width, true, scale);
+    const card = page.locator('.entry-card[data-id="160"]');
+    await card.waitFor();
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "main_ui_ready"));
+    const y = await page.evaluate(() => fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY);
+    assert.ok(Number.isFinite(y), "main_ui_ready should report a cursor anchor");
+    if (entryType === "Text") {
+      const batch = page.getByRole("button", { name: "批量", exact: true });
+      await batch.click();
+      await page.waitForFunction(y => fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY > y, y);
+      assert.ok(await page.evaluate(() => {
+        const y = fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY;
+        return !!document.elementFromPoint(innerWidth / 2, y)?.closest('.entry-card[data-id="160"] .entry-text');
+      }));
+      await batch.click();
+      await page.waitForFunction(y => fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY === y, y);
+      await chatTab(page).click();
+      await page.waitForFunction(() => fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY === null);
+      await allTab(page).click();
+      await card.waitFor();
+      await page.waitForFunction(y => fixture.calls.filter(c => c.cmd === "main_ui_ready").at(-1).args.firstEntryY === y, y);
+    }
+    if (entryType !== "Text") {
+      await page.evaluate((entryType) => {
+        Object.assign(fixture.history[0], { entryType, text: null, oversized: true,
+          files: [{ name: "test.txt", path: "test.txt" }], sourceAppName: "Updated entry" });
+        fixture.emit("history-refresh", null);
+      }, entryType);
+      await card.getByText("Updated entry").waitFor();
+    }
+    await page.mouse.move(width / 2, y);
+    assert.ok(await card.evaluate((el, y) => {
+      const target = document.elementFromPoint(innerWidth / 2, y);
+      return el.contains(target) && !target.closest(".entry-header, button, .entry-tags");
+    }, y));
+    await page.mouse.dblclick(width / 2, y);
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "paste_item" && c.args.id === 160));
+    await page.close();
+  }
+  results.push("Popup cursor anchor double-clicks the first text, image or file without hitting header actions");
+}
 
 async function verifyQuickActions() {
   const page = await openPage("main", 320);
@@ -345,7 +393,11 @@ async function verifyHistoryTools() {
   await card(158).click({ button: "right" });
   await page.getByRole("menuitem", { name: "提取文本", exact: true }).click();
   const ocr = page.getByRole("dialog", { name: "OCR 识别结果" });
-  await ocr.getByText("OCR fixture result").waitFor();
+  await ocr.locator(".ocr-layer").getByText("OCR fixture result").waitFor();
+  await ocr.getByText("纯文本").click();
+  assert.equal(await ocr.locator(".entry-ocr-result").textContent(), "OCR fixture result");
+  await ocr.getByText("原图定位").click();
+  await ocr.locator(".ocr-layer").waitFor();
   await ocr.getByRole("button", { name: /^关\s*闭$/ }).click();
   await ocr.waitFor({ state: "hidden" });
   await page.evaluate(() => { fixture.searchError = "模拟读取失败"; });
@@ -520,8 +572,6 @@ async function verifyRemoteClipboard() {
   const clientRow = (name) => page.locator(".settings-row").filter({ has: page.getByText(name, { exact: true }) });
   const launch = (name) => page.getByRole("button", { name: "受限启动 " + name, exact: true });
   const uu = clientRow("UU 远程");
-  const sun = clientRow("向日葵");
-  const desk = clientRow("ToDesk");
   const toggle = (name) => page.getByRole("switch", { name: "禁用 " + name + " 的本机剪贴板", exact: true });
   const refresh = (name) => page.getByRole("button", { name: "刷新 " + name + " 客户端状态", exact: true });
   const launches = () => page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "launch_remote_client")
@@ -530,8 +580,10 @@ async function verifyRemoteClipboard() {
   const group = page.locator(".settings-group").filter({ has: uu });
   await group.getByRole("switch", { name: "UU 远程跟随 NexClip 启动", exact: true }).waitFor();
   await group.getByText(/后台受限启动 UU，隔离失败则取消启动/).waitFor();
-  assert.equal(await group.getByText("禁用本机剪贴板", { exact: true }).count(), 3);
-  for (const row of [uu, sun, desk]) await row.getByText(/未找到主控端/).waitFor();
+  assert.equal(await group.getByText("禁用本机剪贴板", { exact: true }).count(), 1);
+  await uu.getByText(/未找到主控端/).waitFor();
+  await page.getByText("过滤剪贴板来源", { exact: true }).waitFor();
+  assert.equal(await page.getByText(/向日葵|ToDesk/).count(), 0);
   assert.equal(await follow.isChecked(), false);
   await follow.click();
   assert.equal(await follow.isChecked(), true);
@@ -539,13 +591,13 @@ async function verifyRemoteClipboard() {
     [{ uuFollowStartup: true }]);
   assert.deepEqual(await launches(), []);
   await page.locator(".settings-group").filter({ has: follow }).screenshot({ path: ".zcode/ui-regression/uu-follow-startup.png" });
-  for (const name of ["UU 远程", "向日葵", "ToDesk"]) assert.ok(await refresh(name).isEnabled());
+  assert.ok(await refresh("UU 远程").isEnabled());
   await page.evaluate(() => { fixture.remoteStatus.uu = "running"; window.dispatchEvent(new Event("focus")); });
   await uu.getByText(/暂时读不到/).waitFor();
   assert.equal(await launch("UU 远程").count(), 0);
   assert.deepEqual(await launches(), []);
   await page.evaluate(() => {
-    fixture.remoteStatus = { uu: "ready", sunlogin: "ready", todesk: "ready" };
+    fixture.remoteStatus.uu = "ready";
     window.dispatchEvent(new Event("focus"));
   });
   await launch("UU 远程").waitFor();
@@ -553,55 +605,47 @@ async function verifyRemoteClipboard() {
   await page.evaluate(() => { fixture.remoteStatus.uu = "running"; });
   await launch("UU 远程").click();
   await uu.getByText(/暂时读不到/).waitFor();
-  await toggle("ToDesk").click();
-  assert.equal(await toggle("ToDesk").isChecked(), false);
   assert.equal(await toggle("UU 远程").isChecked(), true);
-  assert.equal(await toggle("向日葵").isChecked(), true);
   assert.deepEqual(await launches(), [{ client: "uu" }]);
+  await page.evaluate(() => { fixture.remoteStatus.uu = "ready"; });
   await page.getByText("通用", { exact: true }).click();
   await page.getByText("剪贴板", { exact: true }).click();
-  await desk.getByText(/保留剪贴板权限/).waitFor();
+  await launch("UU 远程").waitFor();
   assert.equal(await follow.isChecked(), true);
   await follow.click();
   assert.equal(await page.evaluate(() => fixture.settings.uuFollowStartup), false);
   assert.deepEqual(await launches(), [{ client: "uu" }]);
   results.push("UU follow startup is opt-in, saves independently of clipboard isolation and never launches on toggle");
-  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-switches.png" });
-  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: true, todesk: false });
-  results.push("Remote switches: change just one saved launch preference without starting a process");
-  results.push("Remote clients: missing installations, focus refresh and a UU instance starting just before launch");
-
-  await page.evaluate(() => { fixture.remoteError.sunlogin = "剪贴板权限自检失败，已取消启动"; });
-  await launch("向日葵").click();
-  await sun.getByText(/自检失败/).waitFor();
-  await page.evaluate(() => { fixture.remoteError.sunlogin = null; });
-  await launch("向日葵").click();
-  await sun.getByText(/正在验证剪贴板权限/).waitFor();
-  assert.ok(await launch("向日葵").isDisabled());
-  assert.ok(await refresh("向日葵").isDisabled());
-  assert.ok(await toggle("向日葵").isDisabled());
-  await desk.getByRole("button", { name: "普通启动 ToDesk" }).click();
-  await desk.getByText(/正在启动主控端/).waitFor();
-  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); fixture.completeLaunch.todesk(); });
-  await desk.getByText(/主控端有本机剪贴板访问权限/).waitFor();
-  assert.equal(await desk.getByText(/隔离未生效/).count(), 0);
-  assert.ok(await launch("向日葵").isDisabled());
-  await page.evaluate(() => fixture.completeLaunch.sunlogin());
-  await sun.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
-  await toggle("向日葵").click();
-  await sun.getByText(/本次仍受限/).waitFor();
-  await toggle("ToDesk").click();
-  await desk.getByText(/隔离未生效/).waitFor();
-  await uu.getByText(/暂时读不到/).waitFor();
-  assert.deepEqual(await launches(), ["uu", "sunlogin", "sunlogin", "todesk"].map((client) => ({ client })));
-  results.push("Sunlogin and ToDesk: failed self-test, retry, concurrent launches and independent status");
+  await group.screenshot({ path: ".zcode/ui-regression/remote-switches.png" });
+  await page.evaluate(() => { fixture.remoteError.uu = "剪贴板权限自检失败，已取消启动"; });
+  await launch("UU 远程").click();
+  await uu.getByText(/自检失败/).waitFor();
+  await page.evaluate(() => { fixture.remoteError.uu = null; });
+  await launch("UU 远程").click();
+  await uu.getByText(/正在验证剪贴板权限/).waitFor();
+  assert.ok(await launch("UU 远程").isDisabled());
+  assert.ok(await refresh("UU 远程").isDisabled());
+  assert.ok(await toggle("UU 远程").isDisabled());
+  await page.evaluate(() => { window.dispatchEvent(new Event("focus")); fixture.completeLaunch.uu(); });
+  await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
+  await toggle("UU 远程").click();
+  await uu.getByText(/本次仍受限/).waitFor();
+  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: false });
+  await page.evaluate(() => { fixture.remoteStatus.uu = "ready"; fixture.emit("remote-clipboard-changed", "uu"); });
+  await uu.getByRole("button", { name: "普通启动 UU 远程" }).click();
+  await uu.getByText(/正在启动主控端/).waitFor();
+  await page.evaluate(() => fixture.completeLaunch.uu());
+  await uu.getByText(/主控端有本机剪贴板访问权限/).waitFor();
+  assert.equal(await uu.getByText(/隔离未生效/).count(), 0);
+  await toggle("UU 远程").click();
+  await uu.getByText(/隔离未生效/).waitFor();
+  assert.deepEqual(await launches(), Array.from({ length: 4 }, () => ({ client: "uu" })));
+  results.push("UU only: failed self-test, restricted retry, normal launch and saved preferences");
 
   await page.evaluate(() => {
-    fixture.remoteStatus.todesk = "ready";
     fixture.remoteStatus.uu = "ready";
     fixture.emit("remote-clipboard-changed", "todesk");
   });
-  await launch("ToDesk").waitFor();
   assert.equal(await launch("UU 远程").count(), 0);
   await page.evaluate(() => fixture.emit("remote-clipboard-changed", "uu"));
   await page.evaluate(() => { fixture.remoteHandoff.uu = "unrestricted"; });
@@ -613,7 +657,7 @@ async function verifyRemoteClipboard() {
   assert.equal(await uu.getByText(/已确认/).count(), 0);
   const beforeRefresh = await launches();
   await page.mouse.move(0, 0);
-  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-permissions.png" });
+  await group.screenshot({ path: ".zcode/ui-regression/remote-permissions.png" });
   await page.evaluate(() => { fixture.remoteStatus.uu = "running"; });
   await refresh("UU 远程").click();
   await uu.getByText(/暂时读不到/).waitFor();
@@ -621,7 +665,6 @@ async function verifyRemoteClipboard() {
   results.push("UU distinguishes full access and unknown status after handoff");
   await page.evaluate(() => {
     fixture.remoteQueryError.uu = "检查主控端运行状态失败";
-    fixture.remoteStatus.todesk = "running";
   });
   await refresh("UU 远程").click();
   await uu.getByText(/检查主控端运行状态失败/).waitFor();
@@ -629,9 +672,8 @@ async function verifyRemoteClipboard() {
   await refresh("UU 远程").click();
   await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
   assert.equal(await uu.getByText(/检查主控端运行状态失败/).count(), 0);
-  assert.ok(await launch("ToDesk").isVisible());
   await page.mouse.move(0, 0);
-  await page.locator(".settings-group").filter({ has: sun }).screenshot({ path: ".zcode/ui-regression/remote-refresh.png" });
+  await group.screenshot({ path: ".zcode/ui-regression/remote-refresh.png" });
   await page.evaluate(() => { fixture.remoteStatus.uu = "ready"; delete fixture.remoteHandoff.uu; });
   await refresh("UU 远程").click();
   await launch("UU 远程").waitFor();
@@ -640,10 +682,12 @@ async function verifyRemoteClipboard() {
   await launch("UU 远程").click();
   await page.evaluate(() => fixture.completeLaunch.uu());
   await uu.getByText(/已确认：主控端无本机剪贴板访问权限/).waitFor();
-  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true, sunlogin: false, todesk: true });
-  assert.equal(await page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "settings_set").length), 5);
+  assert.deepEqual(await page.evaluate(() => fixture.settings.remoteClipboardIsolation), { uu: true });
+  assert.equal(await page.evaluate(() => fixture.calls.filter(({ cmd }) => cmd === "settings_set").length), 4);
+  assert.deepEqual(await page.evaluate(() => [...new Set(fixture.calls
+    .filter(({ cmd }) => cmd === "remote_clipboard_status").map(({ args }) => args.client))]), ["uu"]);
   await page.close();
-  results.push("Remote status events preserve the next-launch switches and update only their own client");
+  results.push("Only UU status is queried and retired client events are ignored");
 }
 
 async function verifyHistoryWithoutFilters() {
@@ -891,6 +935,7 @@ async function verifySyncPerformance() {
 }
 
 async function verifyAll() {
+  await verifyPopupAnchor();
   await verifySyncPerformance();
   await verifyAppIcons();
   await verifyGlobalAnnotation();
@@ -1303,7 +1348,8 @@ async function verifyAll() {
 }
 
 try {
-  if (process.argv.includes("--sync-performance")) await verifySyncPerformance();
+  if (process.argv.includes("--popup-anchor")) await verifyPopupAnchor();
+  else if (process.argv.includes("--sync-performance")) await verifySyncPerformance();
   else if (process.argv.includes("--file-actions")) await verifyFileActions();
   else if (process.argv.includes("--link-browsers")) {
     await verifyLinkBrowsers();

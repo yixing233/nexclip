@@ -14,6 +14,7 @@ use serde_json::Value;
 use sevenz_rust2::{ArchiveReader, EntryDecision, Password};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
+use crate::clipboard_tools::{OcrLine, OcrResult};
 
 const DOWNLOAD_EVENT: &str = "ocr-engine-download-progress";
 const CANCELLED_ERROR: &str = "__cancelled__";
@@ -28,14 +29,25 @@ const WINDOWS_OCR_DOCS_URL: &str = "https://learn.microsoft.com/windows/ai/apis/
 const WINDOWS_OCR_LICENSE_URL: &str = "https://www.microsoft.com/useterms";
 const RAPIDOCR_PROJECT_URL: &str = "https://github.com/hiroi-sora/RapidOCR-json";
 const RAPIDOCR_LICENSE_URL: &str = "https://github.com/hiroi-sora/RapidOCR-json/blob/main/LICENSE";
+const RAPIDOCR_V5_PROJECT_URL: &str = "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx";
+const RAPIDOCR_V5_LICENSE_URL: &str = "https://www.apache.org/licenses/LICENSE-2.0";
+const RAPIDOCR_V5_SERVER_PROJECT_URL: &str = "https://huggingface.co/m92/rapidocr-pp-ocrv5-server-onnx";
+const ORT_DML_VERSION: &str = "1.24.4";
+const ORT_DML_URL: &str = "https://files.pythonhosted.org/packages/be/90/99566dc6398028e7691a5b12720fd85f757a0901818b84599d28abb3f085/onnxruntime_directml-1.24.4-cp311-cp311-win_amd64.whl";
+const ORT_DML_SHA256: &str = "96642a787e5a6f33bf043521c0f06eb1eb663f6b830e5862a2026d03f9c90543";
+const ORT_DML_BYTES: u64 = 25_106_000;
 const PADDLEOCR_PROJECT_URL: &str = "https://github.com/hiroi-sora/PaddleOCR-json";
 const PADDLEOCR_LICENSE_URL: &str =
     "https://github.com/hiroi-sora/PaddleOCR-json/blob/main/LICENSE";
+const PP_FORMULANET_PROJECT_URL: &str = "https://huggingface.co/m92/pp-formulanet-plus-s-onnx";
+const PP_FORMULANET_LICENSE_URL: &str = "https://www.apache.org/licenses/LICENSE-2.0";
+pub const FORMULA_ENGINE_ID: &str = "pp-formulanet-plus-s";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
     pub id: String,
+    pub category: String,
     pub name: String,
     pub description: String,
     pub version: String,
@@ -68,6 +80,37 @@ struct EngineAsset {
 }
 
 #[derive(Clone, Copy)]
+struct ModelFile {
+    url: &'static str,
+    sha256: &'static str,
+    bytes: u64,
+    filename: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct ModelPackAsset {
+    files: &'static [ModelFile],
+    kind: ModelKind,
+}
+
+#[derive(Clone, Copy)]
+enum ModelKind {
+    Text {
+        det_filename: &'static str,
+        rec_filename: &'static str,
+        dict_filename: &'static str,
+        max_side_len: u32,
+    },
+    Formula,
+}
+
+impl ModelPackAsset {
+    fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct EngineDefinition {
     id: &'static str,
     name: &'static str,
@@ -77,6 +120,7 @@ struct EngineDefinition {
     license_url: &'static str,
     project_url: &'static str,
     asset: Option<EngineAsset>,
+    model_pack: Option<ModelPackAsset>,
 }
 
 const RAPIDOCR_ASSET: Option<EngineAsset> = Some(EngineAsset {
@@ -115,7 +159,101 @@ const PADDLEOCR_ASSET: Option<EngineAsset> = Some(EngineAsset {
     image_arg_prefix: "-image_path=",
 });
 
-static ENGINES: [EngineDefinition; 3] = [
+const RAPIDOCR_V5_FILES: &[ModelFile] = &[
+    ModelFile {
+        url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/main/ppocrv5_det_infer.onnx",
+        sha256: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+        bytes: 4_826_518,
+        filename: "ppocrv5_det_infer.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/main/ppocrv5_rec_infer.onnx",
+        sha256: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+        bytes: 16_534_782,
+        filename: "ppocrv5_rec_infer.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/main/ppocrv5_dict.txt",
+        sha256: "1ea29636956177e400af712d9782e7693f3fb25f98617bed10479d2965a836fd",
+        bytes: 92_395,
+        filename: "ppocrv5_dict.txt",
+    },
+];
+
+const RAPIDOCR_V5_PACK: Option<ModelPackAsset> = Some(ModelPackAsset {
+    kind: ModelKind::Text {
+        det_filename: "ppocrv5_det_infer.onnx",
+        rec_filename: "ppocrv5_rec_infer.onnx",
+        dict_filename: "ppocrv5_dict.txt",
+        max_side_len: 2048,
+    },
+    files: RAPIDOCR_V5_FILES,
+});
+
+const RAPIDOCR_V5_SERVER_FILES: &[ModelFile] = &[
+    ModelFile {
+        url: "https://huggingface.co/m92/rapidocr-pp-ocrv5-server-onnx/resolve/main/ch_PP-OCRv5_det_server.onnx",
+        sha256: "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+        bytes: 88_118_768,
+        filename: "ch_PP-OCRv5_det_server.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/m92/rapidocr-pp-ocrv5-server-onnx/resolve/main/ch_PP-OCRv5_rec_server.onnx",
+        sha256: "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a",
+        bytes: 84_577_022,
+        filename: "ch_PP-OCRv5_rec_server.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/opticsWolf/rapidocr-ppocrv5-onnx/resolve/main/ppocrv5_dict.txt",
+        sha256: "1ea29636956177e400af712d9782e7693f3fb25f98617bed10479d2965a836fd",
+        bytes: 92_395,
+        filename: "ppocrv5_dict.txt",
+    },
+];
+
+const RAPIDOCR_V5_SERVER_PACK: Option<ModelPackAsset> = Some(ModelPackAsset {
+    kind: ModelKind::Text {
+        det_filename: "ch_PP-OCRv5_det_server.onnx",
+        rec_filename: "ch_PP-OCRv5_rec_server.onnx",
+        dict_filename: "ppocrv5_dict.txt",
+        max_side_len: 1536,
+    },
+    files: RAPIDOCR_V5_SERVER_FILES,
+});
+
+const PP_FORMULANET_FILES: &[ModelFile] = &[
+    ModelFile {
+        url: "https://huggingface.co/m92/pp-formulanet-plus-s-onnx/resolve/main/encoder.onnx",
+        sha256: "a9db4fd392a664bb10632b160d0e9e0e353d483ae128e722c9c48466018a14de",
+        bytes: 59_654_148,
+        filename: "encoder.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/m92/pp-formulanet-plus-s-onnx/resolve/main/decoder.onnx",
+        sha256: "4789c418b60a4d1db39d280d2e55ce9b6995971f8cede29fd235949219b571b3",
+        bytes: 171_763_025,
+        filename: "decoder.onnx",
+    },
+    ModelFile {
+        url: "https://huggingface.co/m92/pp-formulanet-plus-s-onnx/resolve/main/tokenizer.json",
+        sha256: "23d8fa64d068f450b61d6581dac0fe234441770365d64ba39ba74e34079bc022",
+        bytes: 2_240_079,
+        filename: "tokenizer.json",
+    },
+    ModelFile {
+        url: "https://huggingface.co/m92/pp-formulanet-plus-s-onnx/resolve/main/config.json",
+        sha256: "e9a5fbec717c13136f8362b10ccc83f863bdf4b1ff4a26c809f3fb17ec64c11c",
+        bytes: 786,
+        filename: "config.json",
+    },
+];
+
+const PP_FORMULANET_PACK: Option<ModelPackAsset> = Some(ModelPackAsset {
+    files: PP_FORMULANET_FILES,
+    kind: ModelKind::Formula,
+});
+
+static ENGINES: [EngineDefinition; 6] = [
     EngineDefinition {
         id: "windows",
         name: "Windows OCR",
@@ -125,6 +263,7 @@ static ENGINES: [EngineDefinition; 3] = [
         license_url: WINDOWS_OCR_LICENSE_URL,
         project_url: WINDOWS_OCR_DOCS_URL,
         asset: None,
+        model_pack: None,
     },
     EngineDefinition {
         id: "rapidocr",
@@ -135,6 +274,29 @@ static ENGINES: [EngineDefinition; 3] = [
         license_url: RAPIDOCR_LICENSE_URL,
         project_url: RAPIDOCR_PROJECT_URL,
         asset: RAPIDOCR_ASSET,
+        model_pack: None,
+    },
+    EngineDefinition {
+        id: "rapidocr-v5",
+        name: "PP-OCRv5 极速版（DirectML）",
+        description: "内置 DirectML GPU 加速 + 常驻推理，兼顾毫秒级速度与高准确率。",
+        version: "5.0",
+        built_in: false,
+        license_url: RAPIDOCR_V5_LICENSE_URL,
+        project_url: RAPIDOCR_V5_PROJECT_URL,
+        asset: None,
+        model_pack: RAPIDOCR_V5_PACK,
+    },
+    EngineDefinition {
+        id: "rapidocr-v5-server",
+        name: "PP-OCRv5 旗舰版（DirectML）",
+        description: "PP-OCRv5 Server 旗舰模型，DirectML GPU 加速，复杂代码、小字与低对比度最强精度。",
+        version: "5.0-server",
+        built_in: false,
+        license_url: RAPIDOCR_V5_LICENSE_URL,
+        project_url: RAPIDOCR_V5_SERVER_PROJECT_URL,
+        asset: None,
+        model_pack: RAPIDOCR_V5_SERVER_PACK,
     },
     EngineDefinition {
         id: "paddleocr",
@@ -145,6 +307,18 @@ static ENGINES: [EngineDefinition; 3] = [
         license_url: PADDLEOCR_LICENSE_URL,
         project_url: PADDLEOCR_PROJECT_URL,
         asset: PADDLEOCR_ASSET,
+        model_pack: None,
+    },
+    EngineDefinition {
+        id: FORMULA_ENGINE_ID,
+        name: "PP-FormulaNet_plus-S（公式转 LaTeX）",
+        description: "PaddleOCR 新一代数学公式离线识别模型，支持复杂公式、矩阵、分式与多行排版转 LaTeX。",
+        version: "1.0",
+        built_in: false,
+        license_url: PP_FORMULANET_LICENSE_URL,
+        project_url: PP_FORMULANET_PROJECT_URL,
+        asset: None,
+        model_pack: PP_FORMULANET_PACK,
     },
 ];
 
@@ -177,6 +351,9 @@ pub fn list() -> Result<Vec<EngineInfo>, String> {
 
 pub fn validate_selection(id: &str) -> Result<(), String> {
     let definition = find_engine(id).ok_or_else(|| format!("未知的 OCR 引擎: {id}"))?;
+    if definition.id == FORMULA_ENGINE_ID {
+        return Err("该模型仅用于公式提取，不可设为文字 OCR 引擎".to_string());
+    }
     if definition.built_in {
         if cfg!(target_os = "windows") {
             return Ok(());
@@ -185,11 +362,8 @@ pub fn validate_selection(id: &str) -> Result<(), String> {
     }
 
     ensure_platform_supported(definition)?;
-    let asset = definition
-        .asset
-        .ok_or_else(|| "该 OCR 引擎暂未配置可信下载资源".to_string())?;
     let root = engine_root()?;
-    if is_valid_install(&root, definition, &asset) {
+    if is_definition_installed(&root, definition) {
         Ok(())
     } else {
         Err("OCR 引擎尚未安装或文件不完整".to_string())
@@ -202,11 +376,8 @@ pub async fn download(app: AppHandle, id: String) -> Result<(), String> {
         return Err("内置 OCR 引擎无需下载".to_string());
     }
     ensure_platform_supported(definition)?;
-    let asset = definition
-        .asset
-        .ok_or_else(|| "该 OCR 引擎暂未配置可信下载资源".to_string())?;
-    validate_asset_config(&asset)?;
     let root = engine_root()?;
+    let total_bytes = download_total_bytes(&root, definition)?;
 
     let (token, cancel, immediate) = {
         let mut control = lock_download_control();
@@ -214,12 +385,12 @@ pub async fn download(app: AppHandle, id: String) -> Result<(), String> {
             return Err("已有 OCR 引擎下载任务正在进行".to_string());
         }
 
-        if is_valid_install(&root, definition, &asset) {
+        if is_definition_installed(&root, definition) {
             let progress = DownloadProgress {
                 engine_id: definition.id.to_string(),
                 status: "ready".to_string(),
-                downloaded: asset.bytes,
-                total: Some(asset.bytes),
+                downloaded: total_bytes,
+                total: Some(total_bytes),
                 error: None,
             };
             control.progress = Some(progress.clone());
@@ -231,13 +402,13 @@ pub async fn download(app: AppHandle, id: String) -> Result<(), String> {
                 engine_id: definition.id.to_string(),
                 status: "downloading".to_string(),
                 downloaded: 0,
-                total: Some(asset.bytes),
+                total: Some(total_bytes),
                 error: None,
             };
             control.active = Some(ActiveDownload {
                 token,
                 engine_id: definition.id.to_string(),
-                total: asset.bytes,
+                total: total_bytes,
                 cancel: Arc::clone(&cancel),
             });
             control.progress = Some(progress.clone());
@@ -257,7 +428,7 @@ pub async fn download(app: AppHandle, id: String) -> Result<(), String> {
             engine_id: definition.id.to_string(),
             status: "downloading".to_string(),
             downloaded: 0,
-            total: Some(asset.bytes),
+            total: Some(total_bytes),
             error: None,
         },
     );
@@ -267,9 +438,15 @@ pub async fn download(app: AppHandle, id: String) -> Result<(), String> {
         finished: false,
     };
 
-    let result = execute_download(&app, &root, definition, asset, token, Arc::clone(&cancel)).await;
+    let result = if let Some(pack) = definition.model_pack {
+        execute_model_pack_download(&app, &root, definition, pack.files, total_bytes, token, Arc::clone(&cancel)).await
+    } else if let Some(asset) = definition.asset {
+        execute_download(&app, &root, definition, asset, token, Arc::clone(&cancel)).await
+    } else {
+        Err("该 OCR 引擎暂未配置可信下载资源".to_string())
+    };
     let (status, downloaded, error) = match &result {
-        Ok(()) => ("ready", Some(asset.bytes), None),
+        Ok(()) => ("ready", Some(total_bytes), None),
         Err(error) if error == CANCELLED_ERROR => ("cancelled", None, None),
         Err(error) => ("error", None, Some(error.clone())),
     };
@@ -317,6 +494,11 @@ pub fn remove(id: &str) -> Result<(), String> {
             return Err("引擎正在下载，请稍后删除".to_string());
         }
     }
+    if definition.id == FORMULA_ENGINE_ID {
+        crate::formula_ort::invalidate_cache();
+    } else {
+        crate::ocr_ort::invalidate_cache();
+    }
 
     let root = engine_root()?;
     let engine_dir = root.join(definition.id);
@@ -344,7 +526,7 @@ pub fn remove(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn recognize_png(id: &str, png: &[u8]) -> Result<String, String> {
+pub fn recognize_png(id: &str, png: &[u8]) -> Result<OcrResult, String> {
     if png.is_empty() {
         return Err("OCR 图片为空".to_string());
     }
@@ -352,7 +534,20 @@ pub fn recognize_png(id: &str, png: &[u8]) -> Result<String, String> {
     recognize_external_image(id, &temp.path)
 }
 
-pub fn recognize_image(id: &str, path: &str) -> Result<String, String> {
+pub fn recognize_formula(image: &image::RgbaImage) -> Result<String, String> {
+    let definition = find_engine(FORMULA_ENGINE_ID)
+        .ok_or_else(|| "公式识别模型未注册".to_string())?;
+    ensure_platform_supported(definition)?;
+    let root = engine_root()?;
+    let _runtime = lock_runtime();
+    if !is_definition_installed(&root, definition) {
+        return Err("FORMULA_MODEL_NOT_INSTALLED".to_string());
+    }
+    crate::ocr_ort::ensure_ort_initialized(&ort_dml_dir(&root).join("onnxruntime.dll"))?;
+    crate::formula_ort::recognize(&install_dir(&root, definition), image)
+}
+
+pub fn recognize_image(id: &str, path: &str) -> Result<OcrResult, String> {
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         let current =
@@ -362,16 +557,12 @@ pub fn recognize_image(id: &str, path: &str) -> Result<String, String> {
     recognize_external_image(id, &path)
 }
 
-fn recognize_external_image(id: &str, image_path: &Path) -> Result<String, String> {
+fn recognize_external_image(id: &str, image_path: &Path) -> Result<OcrResult, String> {
     let definition = find_engine(id).ok_or_else(|| format!("未知的 OCR 引擎: {id}"))?;
     if definition.built_in {
         return Err("Windows OCR 由系统内置实现处理".to_string());
     }
     ensure_platform_supported(definition)?;
-    let asset = definition
-        .asset
-        .ok_or_else(|| "该 OCR 引擎暂未配置可信下载资源".to_string())?;
-    validate_asset_config(&asset)?;
     let metadata =
         fs::metadata(image_path).map_err(|error| format!("读取 OCR 图片信息失败: {error}"))?;
     if !metadata.is_file() {
@@ -380,16 +571,38 @@ fn recognize_external_image(id: &str, image_path: &Path) -> Result<String, Strin
 
     let root = engine_root()?;
     let _runtime = lock_runtime();
-    if !is_valid_install(&root, definition, &asset) {
+    if !is_definition_installed(&root, definition) {
         return Err("OCR 引擎尚未安装或文件不完整".to_string());
     }
+
+    if let Some(pack) = definition.model_pack {
+        let ModelKind::Text { det_filename, rec_filename, dict_filename, max_side_len } = pack.kind else {
+            return Err("请使用公式提取功能".to_string());
+        };
+        let pack_dir = install_dir(&root, definition);
+        let ort_dll = ort_dml_dir(&root).join("onnxruntime.dll");
+        let paths = crate::ocr_ort::OrtOcrPaths {
+            cache_key: format!("{}:{}", definition.id, definition.version),
+            ort_dll,
+            det_model: pack_dir.join(det_filename),
+            rec_model: pack_dir.join(rec_filename),
+            dict_file: pack_dir.join(dict_filename),
+            max_side_len,
+        };
+        return crate::ocr_ort::recognize_image(&paths, image_path);
+    }
+
+    let asset = definition
+        .asset
+        .ok_or_else(|| "该 OCR 引擎暂未配置可信下载资源".to_string())?;
+    validate_asset_config(&asset)?;
     let engine_dir = install_dir(&root, definition);
     let executable = resolve_installed_path(&engine_dir, asset.executable)?;
     let working_dir = executable.parent().unwrap_or(&engine_dir);
-
     let mut command = Command::new(&executable);
     command
         .current_dir(working_dir)
+        .args(extra_ocr_args(definition.id, working_dir))
         .arg(image_argument(&asset, image_path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -397,31 +610,49 @@ fn recognize_external_image(id: &str, image_path: &Path) -> Result<String, Strin
     configure_no_window(&mut command);
 
     let output = run_process_limited(command, OCR_TIMEOUT)?;
-    parse_ocr_output(&output.stdout)
+    parse_ocr_output(
+        &output.stdout,
+        image::image_dimensions(image_path).unwrap_or_default(),
+    )
 }
 
 fn engine_info(definition: &EngineDefinition, root: Option<&Path>) -> EngineInfo {
     let installed = if definition.built_in {
         true
     } else {
-        definition.asset.is_some_and(|asset| {
-            root.is_some_and(|root| is_valid_install(root, definition, &asset))
-        })
+        root.is_some_and(|root| is_definition_installed(root, definition))
     };
     let supported = if definition.built_in {
         cfg!(target_os = "windows")
     } else {
         is_download_platform_supported()
-            && definition
+            && (definition
                 .asset
                 .is_some_and(|asset| validate_asset_config(&asset).is_ok())
+                || definition
+                    .model_pack
+                    .is_some_and(|pack| validate_model_pack_config(&pack).is_ok()))
+    };
+    let download_bytes = if let Some(asset) = definition.asset {
+        Some(asset.bytes)
+    } else if let Some(pack) = definition.model_pack {
+        let pack_bytes = pack.total_bytes();
+        let extra = if root.is_some_and(|r| !is_ort_dml_installed(r)) {
+            ORT_DML_BYTES
+        } else {
+            0
+        };
+        Some(pack_bytes + extra)
+    } else {
+        None
     };
     EngineInfo {
         id: definition.id.to_string(),
+        category: if definition.id == FORMULA_ENGINE_ID { "formula" } else { "ocr" }.to_string(),
         name: definition.name.to_string(),
         description: definition.description.to_string(),
         version: definition.version.to_string(),
-        download_bytes: definition.asset.map(|asset| asset.bytes),
+        download_bytes,
         installed,
         built_in: definition.built_in,
         supported,
@@ -474,12 +705,382 @@ fn validate_asset_config(asset: &EngineAsset) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_model_pack_config(pack: &ModelPackAsset) -> Result<(), String> {
+    if pack.files.is_empty() {
+        return Err("OCR 模型包文件列表为空".to_string());
+    }
+    if let ModelKind::Text { det_filename, rec_filename, dict_filename, .. } = pack.kind {
+        safe_relative_path(det_filename)?;
+        safe_relative_path(rec_filename)?;
+        safe_relative_path(dict_filename)?;
+    }
+    for file in pack.files {
+        if !file.url.starts_with("https://") || file.bytes == 0 {
+            return Err("OCR 模型包下载配置无效".to_string());
+        }
+        if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("OCR 模型包校验摘要无效".to_string());
+        }
+        safe_relative_path(file.filename)?;
+    }
+    Ok(())
+}
+
+fn download_total_bytes(root: &Path, definition: &EngineDefinition) -> Result<u64, String> {
+    if let Some(asset) = definition.asset {
+        validate_asset_config(&asset)?;
+        return Ok(asset.bytes);
+    }
+    if let Some(pack) = definition.model_pack {
+        validate_model_pack_config(&pack)?;
+        let mut total = pack.total_bytes();
+        if !is_ort_dml_installed(root) {
+            total = total.saturating_add(ORT_DML_BYTES);
+        }
+        return Ok(total);
+    }
+    Err("该 OCR 引擎暂未配置可信下载资源".to_string())
+}
+
+fn ort_dml_dir(root: &Path) -> PathBuf {
+    root.join("ort-directml").join(ORT_DML_VERSION)
+}
+
+fn is_ort_dml_installed(root: &Path) -> bool {
+    let dir = ort_dml_dir(root);
+    dir.join("onnxruntime.dll").is_file() && dir.join("DirectML.dll").is_file()
+}
+
+fn is_definition_installed(root: &Path, definition: &EngineDefinition) -> bool {
+    if definition.built_in {
+        return true;
+    }
+    if let Some(asset) = definition.asset {
+        return is_valid_install(root, definition, &asset);
+    }
+    if let Some(pack) = definition.model_pack {
+        if !is_ort_dml_installed(root) {
+            return false;
+        }
+        let dir = install_dir(root, definition);
+        let Ok(canonical_root) = fs::canonicalize(&dir) else {
+            return false;
+        };
+        return pack.files.iter().all(|file| {
+            let Ok(rel) = safe_relative_path(file.filename) else {
+                return false;
+            };
+            let Ok(target) = fs::canonicalize(dir.join(rel)) else {
+                return false;
+            };
+            target.is_file() && target.starts_with(&canonical_root)
+        });
+    }
+    false
+}
+
+async fn ensure_ort_dml_runtime(
+    app: &AppHandle,
+    root: &Path,
+    client: &reqwest::Client,
+    total_bytes: u64,
+    token: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<u64, String> {
+    if is_ort_dml_installed(root) {
+        return Ok(0);
+    }
+    let runtime_root = root.join("ort-directml");
+    fs::create_dir_all(&runtime_root)
+        .map_err(|error| format!("创建 DirectML 运行时目录失败: {error}"))?;
+    let staging = runtime_root.join(format!(".staging-{token}"));
+    fs::create_dir(&staging).map_err(|error| format!("创建 DirectML 暂存目录失败: {error}"))?;
+    let mut staging_guard = StagingGuard {
+        path: staging.clone(),
+        cleanup: true,
+    };
+    let nupkg_path = staging.join("ort-dml.nupkg");
+
+    let response = client
+        .get(ORT_DML_URL)
+        .send()
+        .await
+        .map_err(|error| format!("下载 ONNX Runtime DirectML 失败: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "下载 ONNX Runtime DirectML 失败，服务器返回 {}",
+            response.status()
+        ));
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&nupkg_path)
+        .map_err(|error| format!("创建 DirectML 临时包失败: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED_ERROR.to_string());
+        }
+        let chunk = chunk.map_err(|error| format!("下载 DirectML 中断: {error}"))?;
+        let next = downloaded
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| "下载大小溢出".to_string())?;
+        if next > ORT_DML_BYTES {
+            return Err("ONNX Runtime DirectML 文件大小超过预期".to_string());
+        }
+        file.write_all(&chunk)
+            .map_err(|error| format!("写入 DirectML 临时包失败: {error}"))?;
+        hasher.update(&chunk);
+        downloaded = next;
+
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            last_emit = Instant::now();
+            if let Some(progress) =
+                update_progress(token, "downloading", downloaded, Some(total_bytes), None)
+            {
+                emit_progress(app, &progress);
+            }
+        }
+    }
+    file.flush()
+        .map_err(|error| format!("刷新 DirectML 临时包失败: {error}"))?;
+    drop(file);
+
+    if downloaded != ORT_DML_BYTES {
+        return Err(format!(
+            "ONNX Runtime DirectML 大小不匹配，期望 {ORT_DML_BYTES}，实际 {downloaded}"
+        ));
+    }
+    let actual_hash = format!("{:x}", hasher.finalize());
+    if !actual_hash.eq_ignore_ascii_case(ORT_DML_SHA256) {
+        return Err("ONNX Runtime DirectML SHA256 校验失败".to_string());
+    }
+
+    let package_dir = staging.join("package");
+    fs::create_dir(&package_dir)
+        .map_err(|error| format!("创建 DirectML 解压目录失败: {error}"))?;
+    let nupkg_for_extract = nupkg_path.clone();
+    let pkg_for_extract = package_dir.clone();
+    let root_for_commit = root.to_path_buf();
+    let cancel_for_commit = Arc::clone(&cancel);
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let reader = fs::File::open(&nupkg_for_extract)
+            .map_err(|error| format!("打开 DirectML 包失败: {error}"))?;
+        let mut archive = zip::ZipArchive::new(reader)
+            .map_err(|error| format!("解析 DirectML 包失败: {error}"))?;
+        for (entry_name, out_name) in [
+            ("onnxruntime/capi/onnxruntime.dll", "onnxruntime.dll"),
+            ("onnxruntime/capi/DirectML.dll", "DirectML.dll"),
+            (
+                "onnxruntime/capi/onnxruntime_providers_shared.dll",
+                "onnxruntime_providers_shared.dll",
+            ),
+        ] {
+            if cancel_for_commit.load(Ordering::SeqCst) {
+                return Err(CANCELLED_ERROR.to_string());
+            }
+            let Ok(mut entry) = archive.by_name(entry_name) else {
+                if out_name == "onnxruntime.dll" || out_name == "DirectML.dll" {
+                    return Err(format!("DirectML 包中缺少 {out_name}"));
+                }
+                continue;
+            };
+            let mut out = fs::File::create(pkg_for_extract.join(out_name))
+                .map_err(|error| format!("写出 {out_name} 失败: {error}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|error| format!("解压 {out_name} 失败: {error}"))?;
+        }
+        let _runtime = lock_runtime();
+        let final_dir = ort_dml_dir(&root_for_commit);
+        if final_dir.exists() {
+            if is_ort_dml_installed(&root_for_commit) {
+                return Ok(());
+            }
+            fs::remove_dir_all(&final_dir)
+                .map_err(|error| format!("清理旧 DirectML 目录失败: {error}"))?;
+        }
+        fs::rename(&pkg_for_extract, &final_dir)
+            .map_err(|error| format!("提交 DirectML 运行时失败: {error}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("解压 DirectML 运行时失败: {error}"))??;
+
+    staging_guard.cleanup = false;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(downloaded)
+}
+
+async fn execute_model_pack_download(
+    app: &AppHandle,
+    root: &Path,
+    definition: &EngineDefinition,
+    files: &'static [ModelFile],
+    total_bytes: u64,
+    token: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent("NexClip-Tauri/2.0")
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|error| format!("创建下载客户端失败: {error}"))?;
+
+    let mut base_downloaded =
+        ensure_ort_dml_runtime(app, root, &client, total_bytes, token, Arc::clone(&cancel)).await?;
+
+    let engine_dir = root.join(definition.id);
+    fs::create_dir_all(&engine_dir).map_err(|error| format!("创建 OCR 模型目录失败: {error}"))?;
+    let staging = engine_dir.join(format!(".staging-{token}"));
+    fs::create_dir(&staging).map_err(|error| format!("创建暂存目录失败: {error}"))?;
+    let mut staging_guard = StagingGuard {
+        path: staging.clone(),
+        cleanup: true,
+    };
+    let package_dir = staging.join("package");
+    fs::create_dir(&package_dir).map_err(|error| format!("创建模型安装目录失败: {error}"))?;
+
+    for model_file in files {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED_ERROR.to_string());
+        }
+        let response = client
+            .get(model_file.url)
+            .send()
+            .await
+            .map_err(|error| format!("下载模型文件 {} 失败: {error}", model_file.filename))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "下载模型文件 {} 失败，服务器返回 {}",
+                model_file.filename,
+                response.status()
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > model_file.bytes)
+        {
+            return Err(format!("模型文件 {} 大小超过预期", model_file.filename));
+        }
+
+        let dst_path = package_dir.join(safe_relative_path(model_file.filename)?);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_path)
+            .map_err(|error| format!("创建模型文件失败: {error}"))?;
+        let mut hasher = Sha256::new();
+        let mut file_downloaded = 0u64;
+        let mut last_emit = Instant::now();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(CANCELLED_ERROR.to_string());
+            }
+            let chunk = chunk.map_err(|error| format!("下载中断: {error}"))?;
+            let next = file_downloaded
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "下载大小溢出".to_string())?;
+            if next > model_file.bytes {
+                return Err(format!("模型文件 {} 大小超过预期", model_file.filename));
+            }
+            file.write_all(&chunk)
+                .map_err(|error| format!("写入模型文件失败: {error}"))?;
+            hasher.update(&chunk);
+            file_downloaded = next;
+
+            if last_emit.elapsed() >= Duration::from_millis(100) {
+                last_emit = Instant::now();
+                let current = base_downloaded.saturating_add(file_downloaded);
+                if let Some(progress) =
+                    update_progress(token, "downloading", current, Some(total_bytes), None)
+                {
+                    emit_progress(app, &progress);
+                }
+            }
+        }
+        file.flush()
+            .map_err(|error| format!("刷新模型文件失败: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步模型文件失败: {error}"))?;
+        drop(file);
+
+        if file_downloaded != model_file.bytes {
+            return Err(format!(
+                "模型文件 {} 大小不匹配，期望 {}，实际 {file_downloaded}",
+                model_file.filename, model_file.bytes
+            ));
+        }
+        let actual_hash = format!("{:x}", hasher.finalize());
+        if !actual_hash.eq_ignore_ascii_case(model_file.sha256) {
+            return Err(format!(
+                "模型文件 {} SHA256 校验失败",
+                model_file.filename
+            ));
+        }
+        base_downloaded = base_downloaded.saturating_add(file_downloaded);
+        if let Some(progress) =
+            update_progress(token, "downloading", base_downloaded, Some(total_bytes), None)
+        {
+            emit_progress(app, &progress);
+        }
+    }
+
+    if let Some(progress) =
+        update_progress(token, "installing", total_bytes, Some(total_bytes), None)
+    {
+        emit_progress(app, &progress);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED_ERROR.to_string());
+    }
+
+    let root_for_commit = root.to_path_buf();
+    let definition_for_commit = *definition;
+    let package_for_commit = package_dir.clone();
+    let cancel_for_commit = Arc::clone(&cancel);
+    let commit_result = tauri::async_runtime::spawn_blocking(move || {
+        commit_model_pack_install(
+            &root_for_commit,
+            &definition_for_commit,
+            &package_for_commit,
+            &cancel_for_commit,
+        )
+    })
+    .await
+    .map_err(|error| format!("提交 OCR 模型包安装失败: {error}"))?;
+    commit_result?;
+
+    staging_guard.cleanup = false;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(())
+}
+
 async fn execute_download(
     app: &AppHandle,
     root: &Path,
     definition: &EngineDefinition,
     asset: EngineAsset,
     token: u64,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    execute_download_with_offset(app, root, definition, asset, token, 0, asset.bytes, cancel).await
+}
+
+async fn execute_download_with_offset(
+    app: &AppHandle,
+    root: &Path,
+    definition: &EngineDefinition,
+    asset: EngineAsset,
+    token: u64,
+    progress_offset: u64,
+    progress_total: u64,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let engine_dir = root.join(definition.id);
@@ -542,7 +1143,7 @@ async fn execute_download(
         if last_emit.elapsed() >= Duration::from_millis(100) {
             last_emit = Instant::now();
             if let Some(progress) =
-                update_progress(token, "downloading", downloaded, Some(asset.bytes), None)
+                update_progress(token, "downloading", progress_offset.saturating_add(downloaded), Some(progress_total), None)
             {
                 emit_progress(app, &progress);
             }
@@ -571,7 +1172,13 @@ async fn execute_download(
         ));
     }
     if let Some(progress) =
-        update_progress(token, "installing", asset.bytes, Some(asset.bytes), None)
+        update_progress(
+            token,
+            if progress_offset + asset.bytes < progress_total { "downloading" } else { "installing" },
+            progress_offset.saturating_add(asset.bytes),
+            Some(progress_total),
+            None,
+        )
     {
         emit_progress(app, &progress);
     }
@@ -650,6 +1257,32 @@ fn commit_install(
     }
     fs::rename(package_dir, &final_dir)
         .map_err(|error| format!("提交 OCR 引擎文件失败: {error}"))?;
+    Ok(())
+}
+
+fn commit_model_pack_install(
+    root: &Path,
+    definition: &EngineDefinition,
+    package_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let _runtime = lock_runtime();
+    if cancel.load(Ordering::SeqCst) {
+        return Err(CANCELLED_ERROR.to_string());
+    }
+    let final_dir = install_dir(root, definition);
+    if final_dir.exists() {
+        if is_definition_installed(root, definition) {
+            return Ok(());
+        }
+        fs::remove_dir_all(&final_dir)
+            .map_err(|error| format!("清理不完整的 OCR 模型目录失败: {error}"))?;
+    }
+    if let Some(parent) = final_dir.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建 OCR 模型目录失败: {error}"))?;
+    }
+    fs::rename(package_dir, &final_dir)
+        .map_err(|error| format!("提交 OCR 模型文件失败: {error}"))?;
     Ok(())
 }
 
@@ -1004,7 +1637,35 @@ fn image_argument(asset: &EngineAsset, image_path: &Path) -> OsString {
     argument
 }
 
-fn parse_ocr_output(stdout: &str) -> Result<String, String> {
+fn extra_ocr_args(engine_id: &str, working_dir: &Path) -> Vec<&'static str> {
+    match engine_id {
+        "rapidocr" => {
+            let mut args = Vec::new();
+            let models_dir = working_dir.join("models");
+            let v4_files = [
+                "ch_PP-OCRv4_det_infer.onnx",
+                "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                "rec_ch_PP-OCRv4_infer.onnx",
+                "dict_chinese.txt",
+            ];
+            if v4_files.iter().all(|name| models_dir.join(name).is_file()) {
+                args.extend([
+                    "--models=models",
+                    "--det=ch_PP-OCRv4_det_infer.onnx",
+                    "--cls=ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                    "--rec=rec_ch_PP-OCRv4_infer.onnx",
+                    "--keys=dict_chinese.txt",
+                ]);
+            }
+            args.push("--maxSideLen=2048");
+            args
+        }
+        "paddleocr" => vec!["-limit_side_len=2048"],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_ocr_output(stdout: &str, size: (u32, u32)) -> Result<OcrResult, String> {
     let value = stdout
         .lines()
         .rev()
@@ -1023,7 +1684,7 @@ fn parse_ocr_output(stdout: &str) -> Result<String, String> {
         .and_then(Value::as_i64)
         .ok_or_else(|| "OCR 引擎输出缺少 code 字段".to_string())?;
     if code == 101 {
-        return Ok(String::new());
+        return Ok(OcrResult::default());
     }
     if code != 100 {
         let message = value
@@ -1037,20 +1698,30 @@ fn parse_ocr_output(stdout: &str) -> Result<String, String> {
         .get("data")
         .ok_or_else(|| "OCR 引擎输出缺少 data 字段".to_string())?;
     if let Some(text) = data.as_str() {
-        return Ok(text.trim().to_string());
+        return Ok(OcrResult::new(text.into(), vec![]));
     }
     let items = data
         .as_array()
         .ok_or_else(|| "OCR 引擎输出格式不受支持".to_string())?;
     let mut lines = Vec::with_capacity(items.len());
+    let mut boxes = Vec::with_capacity(items.len());
     for item in items {
         let text = item
             .as_str()
             .or_else(|| item.get("text").and_then(Value::as_str))
             .ok_or_else(|| "OCR 引擎输出缺少 text 字段".to_string())?;
-        lines.push(text.to_string());
+        if let Some(corners) = item.get("box").and_then(Value::as_array) {
+            let points = corners
+                .iter()
+                .map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
+                .collect::<Option<Vec<_>>>();
+            if let Some(points) = points.filter(|p| p.len() == 4) {
+                boxes.extend(OcrLine::from_points(text, points, size));
+            }
+        }
+        lines.push(text);
     }
-    Ok(lines.join("\n").trim().to_string())
+    Ok(OcrResult::new(lines.join("\n"), boxes))
 }
 
 struct ProcessOutput {
@@ -1332,7 +2003,25 @@ mod tests {
     }
 
     #[test]
+    fn ocr_coordinates_follow_image_size_and_incomplete_boxes_keep_full_text() {
+        let input = r#"{"code":100,"data":[{"text":"第一行","box":[[10,10],[90,10],[90,30],[10,30]]},{"text":"Next","box":[[20,55],[102,50],[102,70],[20,75]]}]}"#;
+        let result = parse_ocr_output(input, (100, 100)).unwrap();
+        assert_eq!(result.text, "第一行\nNext");
+        assert_eq!(result.lines.len(), 2);
+        assert_eq!(result.lines[0].x, 0.1);
+        assert_eq!(result.lines[1].y, 0.5);
+        assert_eq!(result.lines[1].width, 0.8);
+        assert_eq!(result.lines[1].height, 0.25);
+        let broken = input.replace("102,50", "null,50");
+        let fallback = parse_ocr_output(&broken, (100, 100)).unwrap();
+        assert_eq!(fallback.text, result.text);
+        assert!(fallback.lines.is_empty());
+        assert!(parse_ocr_output(input, (0, 0)).unwrap().lines.is_empty());
+    }
+
+    #[test]
     fn parses_supported_ocr_json_shapes() {
+        let parse_ocr_output = |s: &str| super::parse_ocr_output(s, (640, 240)).map(|r| r.text);
         assert_eq!(
             parse_ocr_output(
                 "RapidOCR-json v1.1.0\nOCR init completed.\n{\"code\":100,\"data\":[{\"text\":\"你好\"},{\"text\":\"世界\"}]}"
@@ -1404,10 +2093,96 @@ mod tests {
             configure_no_window(&mut command);
             let output = run_process_limited(command, OCR_TIMEOUT).unwrap();
             assert_eq!(
-                parse_ocr_output(&output.stdout).unwrap(),
+                parse_ocr_output(&output.stdout, (0, 0)).unwrap().text,
                 "离线识别测试中文输出"
             );
         }
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn extra_ocr_args_selects_v4_models_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexclip-ocr-args-test-{}",
+            std::process::id()
+        ));
+        let models = dir.join("models");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&models).unwrap();
+
+        assert_eq!(extra_ocr_args("rapidocr", &dir), vec!["--maxSideLen=2048"]);
+        for name in [
+            "ch_PP-OCRv4_det_infer.onnx",
+            "ch_ppocr_mobile_v2.0_cls_infer.onnx",
+            "rec_ch_PP-OCRv4_infer.onnx",
+            "dict_chinese.txt",
+        ] {
+            fs::write(models.join(name), b"ok").unwrap();
+        }
+        assert_eq!(
+            extra_ocr_args("rapidocr", &dir),
+            vec![
+                "--models=models",
+                "--det=ch_PP-OCRv4_det_infer.onnx",
+                "--cls=ch_ppocr_mobile_v2.0_cls_infer.onnx",
+                "--rec=rec_ch_PP-OCRv4_infer.onnx",
+                "--keys=dict_chinese.txt",
+                "--maxSideLen=2048",
+            ]
+        );
+        assert_eq!(
+            extra_ocr_args("paddleocr", &dir),
+            vec!["-limit_side_len=2048"]
+        );
+        assert!(extra_ocr_args("windows", &dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formula_pack_is_downloadable_but_cannot_replace_text_ocr() {
+        let definition = find_engine(FORMULA_ENGINE_ID).unwrap();
+        let pack = definition.model_pack.unwrap();
+        validate_model_pack_config(&pack).unwrap();
+        assert_eq!(pack.total_bytes(), 233_658_038);
+        assert_eq!(engine_info(definition, None).category, "formula");
+        assert!(validate_selection(FORMULA_ENGINE_ID).is_err());
+    }
+
+    #[test]
+    fn rapidocr_v5_pack_config_is_valid_and_checks_runtime_dependency() {
+        let def = find_engine("rapidocr-v5").expect("rapidocr-v5 engine defined");
+        let pack = def.model_pack.expect("rapidocr-v5 model pack configured");
+        validate_model_pack_config(&pack).expect("valid pack config");
+        assert_eq!(pack.total_bytes(), 21_453_695);
+
+        let server_def = find_engine("rapidocr-v5-server").expect("rapidocr-v5-server defined");
+        let server_pack = server_def.model_pack.expect("rapidocr-v5-server pack configured");
+        validate_model_pack_config(&server_pack).expect("valid server pack config");
+        assert_eq!(server_pack.total_bytes(), 172_788_185);
+
+        let root = std::env::temp_dir().join(format!(
+            "nexclip-ocr-v5-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(!is_definition_installed(&root, def));
+
+        let pack_dir = install_dir(&root, def);
+        fs::create_dir_all(&pack_dir).unwrap();
+        for f in pack.files {
+            fs::write(pack_dir.join(f.filename), b"stub").unwrap();
+        }
+        // DirectML ORT runtime is still missing, so v5 should not report installed.
+        assert!(!is_definition_installed(&root, def));
+
+        let dml_dir = ort_dml_dir(&root);
+        fs::create_dir_all(&dml_dir).unwrap();
+        fs::write(dml_dir.join("onnxruntime.dll"), b"stub").unwrap();
+        fs::write(dml_dir.join("DirectML.dll"), b"stub").unwrap();
+        assert!(is_definition_installed(&root, def));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

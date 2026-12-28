@@ -11,6 +11,74 @@ use crate::AppState;
 
 mod native;
 
+// Relative coordinates are independent of display DPI and OCR bitmap resizing.
+#[derive(Debug, serde::Serialize)]
+pub struct OcrLine {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl OcrLine {
+    pub(crate) fn from_points(
+        text: &str,
+        points: impl IntoIterator<Item = (f64, f64)>,
+        (width, height): (u32, u32),
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || text.trim().is_empty() {
+            return None;
+        }
+        let (mut left, mut top, mut right, mut bottom) = (1.0_f64, 1.0_f64, 0.0_f64, 0.0_f64);
+        for (x, y) in points {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let x = (x / f64::from(width)).clamp(0.0, 1.0);
+            let y = (y / f64::from(height)).clamp(0.0, 1.0);
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        (right > left && bottom > top).then(|| Self {
+            text: text.into(),
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+}
+
+#[derive(Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrResult {
+    pub text: String,
+    pub lines: Vec<OcrLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+}
+
+impl OcrResult {
+    pub(crate) fn new(text: String, mut lines: Vec<OcrLine>) -> Self {
+        // Never display an incomplete selection when an engine omits some boxes.
+        if !text
+            .lines()
+            .filter(|s| !s.trim().is_empty())
+            .eq(lines.iter().map(|l| l.text.as_str()))
+        {
+            lines.clear();
+        }
+        Self {
+            text: text.trim().into(),
+            lines,
+            image_path: None,
+        }
+    }
+}
+
 // 与 commands::SharedState 相同；commands 内的别名当前为模块私有。
 type SharedState = Arc<Mutex<AppState>>;
 
@@ -54,25 +122,37 @@ fn drag_paths_for_item(item: &HistoryItem) -> Result<Vec<String>, String> {
 
 /// 对历史图片缓存执行当前所选引擎的本地 OCR。
 #[tauri::command]
-pub async fn history_ocr(state: State<'_, SharedState>, id: i64) -> Result<String, String> {
+pub async fn history_ocr(
+    state: State<'_, SharedState>,
+    id: i64,
+    engine: Option<String>,
+) -> Result<OcrResult, String> {
     let path = {
         let item = crate::commands::ready_item(state.inner(), id).await?;
         ocr_image_path(&item)?
     };
-    let engine = state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone();
+    let engine = match engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(override_engine) => {
+            crate::ocr_engines::validate_selection(override_engine)?;
+            override_engine.to_string()
+        }
+        None => state.lock().unwrap_or_else(|p| p.into_inner()).settings.ocr_engine.clone(),
+    };
     drop(state);
     tauri::async_runtime::spawn_blocking(move || {
-        if engine == "windows" {
+        let mut result = if engine == "windows" {
             native::ocr_image(&path)
         } else {
             crate::ocr_engines::recognize_image(&engine, &path)
-        }
+        }?;
+        result.image_path = Some(path);
+        Ok(result)
     })
-        .await
-        .map_err(|error| format!("OCR 任务执行失败: {error}"))?
+    .await
+    .map_err(|error| format!("OCR 任务执行失败: {error}"))?
 }
 
-pub(crate) fn ocr_png(engine: &str, png: &[u8]) -> Result<String, String> {
+pub(crate) fn ocr_png(engine: &str, png: &[u8]) -> Result<OcrResult, String> {
     if engine == "windows" {
         native::ocr_png(png)
     } else {

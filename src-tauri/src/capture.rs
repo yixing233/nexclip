@@ -14,9 +14,81 @@ use crate::clipboard::files_meta as file_meta;
 use crate::clipboard::hash;
 use crate::history::{now_ticks, HistoryItem, TouchResult, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
 use crate::platform::{monitor, writer};
+use crate::platform::monitor::{CapturedCopy, CopyKind};
 use crate::AppState;
 
 static SOURCE_ICON_JOBS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn replay_payload(
+    recent: &CapturedCopy,
+    fresh: HistoryItem,
+    rich_text_enabled: bool,
+) -> Result<writer::WritePayload, String> {
+    // Some bridges send the same stale update twice. Never keep fighting a writer.
+    if recent.restores >= 2 {
+        return Err("已达到单次复制的恢复上限".into());
+    }
+    match &recent.kind {
+        CopyKind::Text { rich, line_ending } => {
+            let mut text = fresh.text.ok_or("缺少原始文本")?;
+            text.push_str(line_ending);
+            Ok(writer::WritePayload::Text {
+                text,
+                html: fresh.html.filter(|_| *rich && rich_text_enabled),
+            })
+        }
+        CopyKind::Image { screenshot } => {
+            let path = fresh.image_path.ok_or("缺少原图缓存")?;
+            let png = std::fs::read(path).map_err(|e| e.to_string())?;
+            // A downscaled preview also uses the original hash in its filename.
+            if hash::hash_bytes(&png) != recent.hash {
+                return Err("缓存与原图不一致".into());
+            }
+            Ok(if *screenshot {
+                writer::WritePayload::Screenshot { png }
+            } else {
+                writer::WritePayload::Image { png }
+            })
+        }
+    }
+}
+
+/// Check for an ownerless echo before touch_result changes the order and queues an upload.
+fn handle_replay(state: &Mutex<AppState>, seq: u32, incoming: &HistoryItem) -> bool {
+    let Some(mut recent) = monitor::copy_before_unowned_update(seq) else { return false };
+    if incoming.content_hash.as_ref() == Some(&recent.hash) {
+        if matches!(recent.kind, CopyKind::Image { .. }) || recent.restores > 0 {
+            // A same-image echo needs no clipboard write. Keep the original deadline.
+            monitor::mark_captured_with_copy(seq, Some(recent));
+            log::info!("已忽略无来源的相同内容回写(seq={seq})");
+            return true;
+        }
+        return false;
+    }
+    let (fresh, rich_text_enabled) = {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = guard.history.copy_before_replay(recent.id, recent.ticks, &recent.hash, incoming)
+            .inspect_err(|e| log::warn!("检查剪贴板回写失败: {e}"));
+        let Ok(Some(fresh)) = matched else { return false };
+        (fresh, guard.settings.rich_text_enabled)
+    };
+    monitor::capture_stage(seq, "restore-replayed-copy");
+    // Release AppState before disk access, format conversion and the sequence-checked write.
+    match replay_payload(&recent, fresh, rich_text_enabled)
+        .and_then(|payload| writer::restore_if_unchanged(payload, seq))
+    {
+        Ok(written_seq) => {
+            recent.restores += 1;
+            log::info!("已恢复被无来源回写覆盖的内容(seq={seq}, 次数={})", recent.restores);
+            monitor::mark_captured_with_copy(written_seq, Some(recent));
+        }
+        Err(e) => {
+            log::warn!("跳过无来源旧内容，恢复未完成(seq={seq}): {e}");
+            monitor::mark_captured_with_copy(seq, Some(recent));
+        }
+    }
+    true
+}
 
 /// 捕获入口(剪贴板捕获工作线程内调用)。
 pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
@@ -155,15 +227,39 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         }
         // 图片条目
         (Some(png), _, _) => {
-            // 超限处理:先缩到 4096,再按 10MB 字节上限逐级降采样。
-            // 能降出可看预览就保留本地文件;降不出来则只记录条目,不落缓存。
+            // Identity belongs to the original content, not a potentially shared preview.
+            let hash = hash::hash_bytes(png);
+            let mut image = HistoryItem {
+                id: 0,
+                server_id: None,
+                entry_type: TYPE_IMAGE.into(),
+                text: None,
+                html: None,
+                image_path: None,
+                image_ref: None,
+                file_paths_json: None,
+                content_hash: Some(hash.clone()),
+                device_id: device_id.clone(),
+                device_name: Some(dev_name.clone()),
+                source_app_name: src_name.clone(),
+                source_app_path: owner_path.clone(),
+                source_app_icon: source_icon.clone(),
+                created_at_ticks: now_ticks,
+                origin: ORIGIN_LOCAL,
+                starred: false,
+                remark: None,
+                oversized: false,
+            };
+            // Reject echoes before decoding or writing the cache.
+            if owner_path.is_none() && handle_replay(state, seq, &image) {
+                return;
+            }
             let (encoded, oversized) = match process_image(png) {
                 Ok(result) => result,
                 Err(e) => { log::warn!("图片处理失败: {e}"); return; }
             };
-            // Identity belongs to the original content, not a potentially shared preview.
-            let hash = hash::hash_bytes(png);
-            let image_path = if let Some(bytes) = encoded {
+            image.oversized = oversized;
+            if let Some(bytes) = encoded {
                 let dir = storage_dir.join("images");
                 let _ = std::fs::create_dir_all(&dir);
                 let path = dir.join(format!("{hash}.png"));
@@ -171,29 +267,9 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
                     log::warn!("图片缓存写入失败");
                     return;
                 }
-                Some(path.to_string_lossy().into_owned())
-            } else { None };
-            HistoryItem {
-                id: 0,
-                server_id: None,
-                entry_type: TYPE_IMAGE.into(),
-                text: None,
-                html: None,
-                image_path,
-                image_ref: None,
-                file_paths_json: None,
-                content_hash: Some(hash),
-                device_id: device_id.clone(),
-                device_name: Some(dev_name.clone()),
-                source_app_name: owner_process_name(&owner_path),
-                source_app_path: owner_path.clone(),
-                source_app_icon: source_icon.clone(),
-                created_at_ticks: now_ticks,
-                origin: ORIGIN_LOCAL,
-                starred: false,
-                remark: None,
-                oversized,
+                image.image_path = Some(path.to_string_lossy().into_owned());
             }
+            image
         }
         // 文本条目(含富文本 HTML)
         (_, _, Some(text)) => {
@@ -234,8 +310,15 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     }
     monitor::capture_stage(seq, "store-history");
 
+    if owner_path.is_none() && item.entry_type == TYPE_TEXT && handle_replay(state, seq, &item) {
+        return;
+    }
+
     let (touched, entry_id) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() } != seq {
+            return;
+        }
         let stored = guard.history.touch_result(&item).and_then(|result| match result {
             TouchResult::Updated(id) => Ok((true, id)),
             TouchResult::Older => Ok((true, 0)),
@@ -254,7 +337,27 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         }
     };
     // 入库成功(含去重置顶)后才确认序列号;读取/入库失败留给轮询重试。
-    monitor::mark_captured(seq);
+    let kind = match (item.entry_type.as_str(), &text, &item.text) {
+        (TYPE_TEXT, Some(raw), Some(stored)) if owner_path.is_some() => Some(CopyKind::Text {
+            rich: item.html.is_some(),
+            line_ending: raw[stored.len()..].to_owned(),
+        }),
+        (TYPE_IMAGE, _, _) => {
+            let screenshot = monitor::is_our_screenshot();
+            (screenshot || owner_path.is_some()).then_some(CopyKind::Image { screenshot })
+        }
+        _ => None,
+    };
+    let recent = kind.zip(item.content_hash.as_ref()).filter(|_| entry_id > 0)
+        .map(|(kind, hash)| CapturedCopy {
+            id: entry_id,
+            ticks: item.created_at_ticks,
+            hash: hash.clone(),
+            kind,
+            captured_at: std::time::Instant::now(),
+            restores: 0,
+        });
+    monitor::mark_captured_with_copy(seq, recent);
     let changed_kind = if touched { "touch" } else { "insert" };
 
     if entry_id > 0 && item.should_sync_capture() {
@@ -373,6 +476,49 @@ fn owner_process_name(path: &Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_recovers_only_original_bytes_and_preserves_the_copy_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.png");
+        let png = encode_png(&image::DynamicImage::new_rgba8(3, 2)).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let mut recent = CapturedCopy {
+            id: 2, ticks: 20, hash: hash::hash_bytes(&png),
+            kind: CopyKind::Image { screenshot: true },
+            captured_at: std::time::Instant::now(), restores: 0,
+        };
+        let mut fresh = HistoryItem {
+            id: recent.id, server_id: None, entry_type: TYPE_IMAGE.into(),
+            text: None, html: None, image_path: Some(path.to_string_lossy().into_owned()),
+            image_ref: None, file_paths_json: None, content_hash: Some(recent.hash.clone()),
+            device_id: "PC".into(), device_name: None, source_app_name: None,
+            source_app_path: None, source_app_icon: None, created_at_ticks: recent.ticks,
+            origin: ORIGIN_LOCAL, starred: false, remark: None, oversized: false,
+        };
+        assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),
+            writer::WritePayload::Screenshot { png: bytes } if bytes == png));
+        recent.kind = CopyKind::Image { screenshot: false };
+        assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),
+            writer::WritePayload::Image { png: bytes } if bytes == png));
+        std::fs::write(&path, b"preview").unwrap();
+        assert!(replay_payload(&recent, fresh.clone(), true).is_err());
+        fresh.image_path = None;
+        assert!(replay_payload(&recent, fresh.clone(), true).is_err());
+
+        fresh.entry_type = TYPE_TEXT.into();
+        fresh.text = Some("fresh".into());
+        fresh.html = Some("<b>fresh</b>".into());
+        recent.kind = CopyKind::Text { rich: true, line_ending: "\r\n".into() };
+        recent.restores = 1;
+        for enabled in [true, false] {
+            assert!(matches!(replay_payload(&recent, fresh.clone(), enabled).unwrap(),
+                writer::WritePayload::Text { text, html }
+                if text == "fresh\r\n" && html.is_some() == enabled));
+        }
+        recent.restores = 2;
+        assert!(replay_payload(&recent, fresh, true).is_err());
+    }
 
     /// 构造高噪声图,确保 PNG 编码超过 10MB,再验证降采样后的预览与超限标记。
     #[test]

@@ -42,14 +42,13 @@ int verify(const wchar_t* self) {
     if (FAILED(StringCchPrintfW(copy, MAX_PATH, L"%ls.%lu.exe", self, GetCurrentProcessId())) ||
         !CopyFileW(self, copy, TRUE)) return 30;
     struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFileW(path); } } cleanup{copy};
-    const ClientSpec spec{wcsrchr(copy, L'\\') + 1, {nullptr}};
-    verifyLaunch(true);
+    const ClientSpec spec{wcsrchr(copy, L'\\') + 1, L""};
     if (!SetEnvironmentVariableW(L"NEXCLIP_TEST_CONTROLLER", copy)) return 31;
     for (auto inherit : {L"0", L"1"}) {
         if (!SetEnvironmentVariableW(L"NEXCLIP_TEST_INHERIT", inherit)) return 32;
         for (auto mode : {LaunchMode::Manual, LaunchMode::UuAutoRun}) {
             Handle controller{launchIsolatedUu(self, copy, mode)};
-            if (observeLaunch(controller.value, spec, copy, true, true) != Restricted) return 33;
+            if (observeLaunch(controller.value, spec, copy, true) != Restricted) return 33;
             if (runningStatus(spec, self) != Running) return 34;
             if (WaitForSingleObject(controller.value, 7000) != WAIT_OBJECT_0) return 35;
             DWORD result = 0;

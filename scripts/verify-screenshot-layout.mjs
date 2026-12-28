@@ -69,6 +69,10 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
       },
       async invoke(cmd, args = {}) {
         state.calls.push({ cmd, args });
+        if (cmd === "plugin:event|emit_to" && args.event === "pin:tools-action" && state.ackToolsAction) {
+          queueMicrotask(() => state.emit("pin:tools-action-ack", args.payload));
+          return;
+        }
         if (cmd === "plugin:event|listen") {
           const id = state.next++;
           state.listeners.set(id, args);
@@ -82,6 +86,15 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
           return { themeMode: "light", iconLibrary: "lucide", hotkeyScreenshot: "F1" };
         }
         if (cmd === "screenshot_pending_start") return null;
+        if (cmd === "screenshot_ocr") return state.ocr;
+        if (cmd === "screenshot_formula") {
+          if (!state.formula) throw new Error("FORMULA_MODEL_NOT_INSTALLED");
+          return state.formula;
+        }
+        if (cmd === "ocr_engines_list" && state.formulaEngine) return [state.formulaEngine];
+        if (cmd === "ocr_engine_download" && state.formulaEngine) {
+          return new Promise(resolve => { state.finishDownload = resolve; });
+        }
         if (cmd === "screenshot_overlay_ready") return null;
         if (cmd === "plugin:window|cursor_position") return state.cursor ?? { x: -1000, y: -1000 };
         if (cmd === "window_at_point") {
@@ -90,7 +103,7 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
           }
           return state.probes?.slice(0, args.detailed ? undefined : 1) ?? null;
         }
-        if (cmd === "screenshot_refresh") return "/fixture-frame-refresh.png";
+        if (cmd === "screenshot_refresh") return ["/fixture-frame-refresh.png", state.refreshedWindows ?? []];
         if (cmd === "pin_selection") state.emit("pin:selection", args.clear ? [] : ["transform", "other"]);
         if (cmd === "pin_image_path" && label === "pin-transform") return "test.png";
         if (cmd === "pin_text_get" && label === "pin-text") return "Sample text";
@@ -161,12 +174,27 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
   return page;
 }
 
-async function openOverlay(width, height, revision, scaleFactor = 1) {
+async function openOverlay(width, height, revision, scaleFactor = 1, windows = [], frameColor = null) {
   const page = await openMockPage("overlay-0", { viewport: { width, height }, deviceScaleFactor: scaleFactor });
   await page.waitForFunction(() => fixture.calls.some((call) => call.cmd === "screenshot_pending_start"));
   const payload = overlayPayload(revision, width * scaleFactor, height * scaleFactor);
   payload.scaleFactor = scaleFactor;
-  if (scaleFactor !== 1) {
+  payload.windows = windows;
+  if (frameColor) {
+    const image = await page.evaluate(({ frameWidth, frameHeight, fill }) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = frameWidth;
+      canvas.height = frameHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, frameWidth, frameHeight);
+      return canvas.toDataURL().split(",")[1];
+    }, { ...payload, fill: frameColor });
+    await page.route(payload.frameUrl, (route) => route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from(image, "base64"),
+    }));
+  } else if (scaleFactor !== 1) {
     const image = await page.evaluate(({ frameWidth, frameHeight }) => {
       const canvas = document.createElement("canvas");
       canvas.width = frameWidth;
@@ -247,6 +275,43 @@ async function assertNormalButtons(page, scope, minimum, label) {
     assert.ok(size.width >= minimum - 0.5 && size.height >= minimum - 0.5,
       `${label}: button shrank to ${size.width}x${size.height}`);
   }
+}
+
+async function assertFullAnnotationRow(page) {
+  const row = page.locator('[data-screenshot-part="annotation-toolbar-row"]');
+  assert.ok(await row.evaluate(el => {
+    const bar = el.getBoundingClientRect();
+    const buttons = [...el.querySelectorAll("button")];
+    return el.scrollWidth <= el.clientWidth && buttons.length === 15 && buttons.every(button => {
+      const rect = button.getBoundingClientRect();
+      return rect.left >= bar.left && rect.right <= bar.right && rect.top === buttons[0].getBoundingClientRect().top;
+    });
+  }), "all 15 tools fit on one row without scrolling");
+}
+
+// 输入时文字在 DOM，确认后在画布。截取白色或蓝色底图上的红字，比较实际像素位置。
+async function textBounds(page) {
+  const png = await page.screenshot({ clip: { x: 496, y: 140, width: 300, height: 200 }, caret: "hide" });
+  return page.evaluate(async encoded => {
+    const img = new Image();
+    img.src = "data:image/png;base64," + encoded;
+    await img.decode();
+    const canvas = document.createElement("canvas");
+    const { width: w, height: h } = img;
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0);
+    const pixels = ctx.getImageData(0, 0, w, h).data;
+    let left = w, top = h, right = -1, bottom = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = 4 * (y * w + x);
+      if (pixels[i] - pixels[i + 2] < 48 || pixels[i] - pixels[i + 1] < 48) continue;
+      left = Math.min(x, left); top = Math.min(y, top);
+      right = Math.max(x, right); bottom = Math.max(y, bottom);
+    }
+    return [left, top, right, bottom];
+  }, png.toString("base64"));
 }
 
 async function settleLayout(page) {
@@ -342,7 +407,202 @@ async function openSizeCard(page, outside = true) {
   return { width, height: page.getByRole("textbox", { name: "高度" }) };
 }
 
-try {
+async function dragTextBox(page, x, y, right, bottom) {
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(right, bottom, { steps: 5 });
+  assert.equal(await page.locator('[data-annotation-input]').count(), 0, 'wait for the frame before typing');
+  await page.mouse.up();
+  await page.locator('[data-annotation-input]').waitFor({ timeout: 2000 });
+}
+
+async function verifyTextBox() {
+  const page = await openOverlay(920, 640, 1, 1.25);
+  await selectRect(page, [100, 90], [810, 450]);
+  await page.getByRole('button', { name: '文字', exact: true }).click();
+  const geometry = () => Promise.all(['selection-border', 'annotation-toolbar', 'action-bar'].map(
+    part => bounds(page, '[data-screenshot-part="' + part + '"]')));
+  await settleLayout(page);
+  const original = await geometry();
+  await dragTextBox(page, 668, 318, 530, 170);
+  const input = page.locator('[data-annotation-input]');
+  const initial = await input.boundingBox();
+  const text = '中文自动换行12345678901234567890';
+  await input.fill(text);
+  await settleLayout(page);
+  assert.deepEqual(await input.boundingBox(), initial);
+  assert.deepEqual(await geometry(), original);
+  const before = await textBounds(page);
+  assert.ok(before[3] - before[1] > 48, 'text should wrap');
+  const resize = async (x, y, dx, dy) => {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy, { steps: 6 });
+    await page.mouse.up();
+    await settleLayout(page);
+  };
+  await resize(668, 244, 100, 0);
+  assert.ok(await input.evaluate(el => document.activeElement === el), 'resizing keeps focus');
+  assert.ok(Math.abs((await input.boundingBox()).width - initial.width - 100) < 2);
+  const wider = await textBounds(page);
+  assert.ok(wider[3] < before[3], 'fewer lines when widened');
+  await input.press('Enter');
+  await settleLayout(page);
+  const after = await textBounds(page);
+  assert.ok(wider.every((v, i) => Math.abs(v - after[i]) <= 1), JSON.stringify({wider, after}));
+  await resize(768, 318, -100, -12);
+  const reduced = await textBounds(page);
+  assert.ok(before.every((v, i) => Math.abs(v - reduced[i]) <= 1), JSON.stringify({before, reduced}));
+  await page.mouse.dblclick(560, 186);
+  await input.waitFor({ timeout: 2000 });
+  assert.equal(await input.inputValue(), text);
+  assert.ok(Math.abs((await input.boundingBox()).height - initial.height + 12) < 2);
+  await input.fill('cancelled');
+  await input.press('Escape');
+  await settleLayout(page);
+  assert.deepEqual(await textBounds(page), reduced);
+  assert.deepEqual(await geometry(), original);
+  await page.mouse.dblclick(560, 186);
+  await input.fill('修改内容');
+  await input.press('Enter');
+  await page.keyboard.press('Control+z');
+  await settleLayout(page);
+  assert.deepEqual(await textBounds(page), reduced, 'undo edit restores the first box');
+  await dragTextBox(page, 152, 170, 307, 214);
+  await input.fill('第一行文字');
+  await input.press('Shift+Enter');
+  await input.pressSequentially('0123456789');
+  const hint = page.getByText('文字超出范围，拖大文本框以显示全部');
+  await hint.waitFor({ timeout: 2000 });
+  await resize(229, 214, 0, 126);
+  await hint.waitFor({ state: 'detached', timeout: 2000 });
+  assert.equal(await input.inputValue(), '第一行文字\n0123456789');
+  await page.locator('[data-screenshot-part="action-rail"] [data-action="save"]').click();
+  await settleLayout(page);
+  assert.ok(await page.evaluate(async () => {
+    const image = new Image();
+    image.src = fixture.calls.filter(c => c.cmd === 'screenshot_save').at(-1).args.annotationPng;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const ink = (x, y, width, height) => ctx.getImageData(x, y, width, height).data.some((c,i) => i % 4 === 3 && c);
+    return ink(70, 105, 180, 25) && ink(70, 135, 180, 30) && !ink(60, 95, 10, 10);
+  }), 'export includes both lines without resize handles');
+  assert.deepEqual(await geometry(), original);
+  assert.deepEqual(await textBounds(page), reduced, 'other text stays in place');
+  await page.close();
+  passed.push('文字反向框选、自动换行、输入和确认后调整框、双击编辑及取消不改变选区');
+}
+
+async function verifyLayouts() {
+  {
+    const page = await openOverlay(860, 580, 1, 1.25);
+    const lastCopy = () => page.evaluate(() => fixture.calls.filter(call => call.cmd === "smart_exec").at(-1)?.args.action.arg);
+    await selectRect(page, [100, 90], [540, 210]);
+    await page.getByRole("button", { name: "取色", exact: true }).click();
+    await page.mouse.move(120, 110);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("c");
+    assert.equal(await lastCopy(), "rgb(255, 0, 0)");
+    await page.mouse.move(640, 350);
+    await page.keyboard.press("c");
+    assert.equal(await lastCopy(), "rgb(255, 0, 0)");
+    await page.keyboard.press("Escape");
+    await page.mouse.move(650, 350);
+    await page.keyboard.press("c");
+    assert.equal(await lastCopy(), "rgb(0, 0, 255)");
+    passed.push("实时按 C 锁定取色，重选后复制当前像素");
+    await page.close();
+  }
+
+  {
+    const page = await openOverlay(800, 550, 1, 1.25);
+    await selectRect(page, [150, 370], [650, 485]);
+    const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
+    await page.evaluate(() => {
+      fixture.formulaEngine = { id: "pp-formulanet-plus-s", category: "formula", downloadBytes: 233658038 };
+    });
+    const entry = page.locator('[data-screenshot-part="formula-entry"]');
+    await entry.click();
+    await page.locator('[data-screenshot-part="formula-download-btn"]').click();
+    await page.waitForFunction(() => typeof fixture.finishDownload === "function");
+    await page.evaluate(() => {
+      fixture.formula = "\\frac{1}{3}";
+      fixture.emit("ocr-engine-download-progress", { engineId: fixture.formulaEngine.id, status: "ready" });
+      fixture.finishDownload();
+    });
+    await page.locator(".formula-preview .katex").waitFor({ timeout: 5000 });
+    await settleLayout(page);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(call => call.cmd === "screenshot_formula").length), 2);
+    assertNoOverlap(await bounds(page, ".formula-card"), selection, "formula card clears selection");
+    const lastCopy = () => page.evaluate(() => fixture.calls.filter(call => call.cmd === "smart_exec").at(-1)?.args.action.arg);
+    await page.locator('[data-screenshot-part="formula-copy"]').click();
+    assert.equal(await lastCopy(), "\\frac{1}{3}");
+    const editor = page.getByRole("textbox", { name: "LaTeX 代码" });
+    await editor.fill("x^2");
+    await page.locator('[data-screenshot-part="formula-wrap-inline"]').click();
+    await page.keyboard.press("Control+c");
+    assert.equal(await lastCopy(), "$x^2$");
+    await page.locator('[data-screenshot-part="formula-wrap-block"]').click();
+    await page.locator('[data-screenshot-part="formula-copy"]').click();
+    assert.equal(await lastCopy(), "$$\nx^2\n$$");
+    await page.keyboard.press("Escape");
+    await entry.waitFor();
+    assert.deepEqual(await bounds(page, '[data-screenshot-part="selection-border"]'), selection);
+    assert.equal(await page.evaluate(() => fixture.calls.some(call => call.cmd === "screenshot_cancel")), false);
+    await page.close();
+    passed.push("公式下载后自动识别一次、预览、编辑、复制及返回原选区");
+  }
+
+  for (const scale of [1, 1.25, 1.5]) {
+    const page = await openOverlay(920, 680, 1, scale);
+    await selectRect(page, [200, 320], [840, 640]);
+    await page.evaluate(() => {
+      fixture.ocr = { text: "NexClip 文字识别\nCopy text 12345", lines: [
+        { text: "NexClip 文字识别", x: .1, y: .1, width: .4, height: .1 },
+        { text: "Copy text 12345", x: .25, y: .5, width: .4, height: .1 },
+      ] };
+    });
+    await page.locator('[data-screenshot-part="ocr-entry"]').click();
+    const layer = page.locator(".ocr-layer");
+    await layer.waitFor();
+    const first = await bounds(page, ".ocr-line:first-child");
+    assert.ok(Math.abs(first.left - 264) < 1 && Math.abs(first.top - 352) < 1);
+    assert.ok(Math.abs(first.width - 256) < 1 && Math.abs(first.height - 32) < 1);
+    const bar = await bounds(page, '[data-screenshot-part="ocr-bar"]');
+    assert.ok(bar.bottom <= 320, "OCR buttons move above a selection near the bottom");
+    await dragMouse(page, 361, 496, 510, 496);
+    const selected = await page.evaluate(() => getSelection().toString());
+    assert.ok(selected.startsWith("Copy") && selected.length < 15, selected);
+    await page.keyboard.press("Control+c");
+    const lastCopy = () => page.evaluate(() => fixture.calls.filter(c => c.cmd === "smart_exec").at(-1)?.args.action.arg);
+    assert.equal(await lastCopy(), selected);
+    await page.locator('[data-screenshot-part="ocr-copy-selection"]').click();
+    assert.equal(await lastCopy(), selected);
+    await page.locator('[data-screenshot-part="ocr-copy"]').click();
+    assert.equal(await lastCopy(), "NexClip 文字识别\nCopy text 12345");
+    await page.locator('[data-screenshot-part="ocr-contrast"]').click();
+    await page.locator(".ocr-layer.ocr-contrast").waitFor();
+    await page.locator('[data-screenshot-part="ocr-contrast"]').click();
+    assert.equal(await page.locator(".ocr-layer.ocr-contrast").count(), 0);
+    await page.getByText("纯文本", { exact: true }).click();
+    await page.locator('[data-screenshot-part="ocr-plain-drawer"]').waitFor();
+    assert.equal(await layer.count(), 1, "original image OCR layer stays mounted while plain drawer is open");
+    await page.locator('[data-screenshot-part="ocr-plain-toggle"]').click();
+    assert.equal(await page.locator('[data-screenshot-part="ocr-plain-drawer"]').count(), 0);
+    await page.keyboard.press("Escape");
+    await page.locator('[data-screenshot-part="ocr-entry"]').waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "screenshot_cancel")), false);
+    await page.evaluate(() => { fixture.ocr = { text: "没有坐标", lines: [] }; });
+    await page.locator('[data-screenshot-part="ocr-entry"]').click();
+    await page.getByText("没有坐标", { exact: true }).waitFor();
+    await page.close();
+    passed.push("OCR 原图定位、选字复制、全文复制、原图对照和无坐标回退 " + scale);
+  }
+
   for (const mode of ["截图", "贴图", "全局批注"]) {
     const pin = mode === "贴图";
     const viewport = pin ? { width: 640, height: 160 } : { width: 920, height: 680 };
@@ -391,6 +651,21 @@ try {
     assert.equal(await page.evaluate(() => fixture.calls.some(c =>
       c.cmd === "screenshot_cancel" || c.cmd === "plugin:window|close")), false);
     passed.push(mode + "调色板支持拖动选色、收藏和 Esc 收起");
+
+    if (mode !== "全局批注") {
+      await button("文字").click();
+      const font = page.getByRole("combobox", { name: "字体" });
+      await font.click();
+      const fonts = page.getByRole("listbox", { name: "字体" });
+      await fonts.waitFor();
+      assert.deepEqual(await fonts.getByRole("option").allTextContents(), [
+        "系统默认", "微软雅黑", "宋体", "黑体", "楷体", "仿宋", "Arial", "Consolas",
+      ]);
+      if (!pin) assert.ok(await fonts.evaluate(el => el.scrollHeight <= el.clientHeight));
+      await fonts.getByRole("option", { name: "仿宋" }).click();
+      assert.equal(await font.textContent(), "仿宋");
+      passed.push(mode + "仅显示 8 项常用字体，可切换为仿宋");
+    }
     await page.close();
   }
 
@@ -438,7 +713,35 @@ try {
   }
 
   {
-    const page = await openOverlay(1024, 720, 102, 1.5);
+    const page = await openOverlay(2048, 1152, 108, 1.25, [
+      { x: 400, y: 200, width: 800, height: 500 },
+      { x: 0, y: 0, width: 2560, height: 1380 },
+      { x: 0, y: 1380, width: 2560, height: 60 },
+      { x: 0, y: 0, width: 2560, height: 1440 },
+    ]);
+    const smart = '[data-screenshot-part="smart-selection"]';
+    await page.evaluate(() => { fixture.probes = [[0, 0, 2560, 1440]]; });
+    await page.mouse.move(100, 240);
+    await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "window_at_point" && c.args.detailed));
+    await settleLayout(page);
+    assert.equal((await bounds(page, smart)).height, 1104, "late fullscreen probe must not include taskbar");
+    await page.mouse.move(400, 240);
+    await page.waitForFunction(s => document.querySelector(s)?.offsetWidth === 640, smart);
+    const popup = await bounds(page, smart);
+    assert.deepEqual([popup.left, popup.top, popup.height], [320, 160, 400]);
+    await page.mouse.move(100, 1104);
+    await page.waitForFunction(s => document.querySelector(s)?.offsetHeight === 48, smart);
+    assert.equal((await bounds(page, smart)).top, 1104);
+    await page.mouse.click(100, 1103);
+    await page.locator(".konvajs-content").waitFor();
+    const selection = await bounds(page, ".konvajs-content");
+    assert.deepEqual([selection.width, selection.height], [2048, 1104]);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.cmd === "window_at_point" && !c.args.detailed)), false);
+    passed.push("125% 缩放时最大化窗口排除任务栏，重叠小窗优先，晚到的整屏探测无效");
+    await page.close();
+  }
+  {
+    const page = await openOverlay(1024, 720, 102, 1.5, [{ x: -200, y: 0, width: 1850, height: 1120 }]);
     const smart = '[data-screenshot-part="smart-selection"]';
     await page.evaluate(() => { fixture.probes = [[-200, 0, 1650, 1120], [150, 180, 960, 600], [300, 240, 480, 300]]; });
     await page.mouse.move(254, 180);
@@ -924,6 +1227,55 @@ try {
   }
 
   {
+    const page = await openOverlay(860, 580, 1, 1, [], "#3b82f6");
+    const lastCopy = () => page.evaluate(() => fixture.calls.filter(c => c.cmd === "smart_exec").at(-1)?.args.action.arg);
+    const mag = page.locator('[data-screenshot-part="magnifier"]');
+    await page.mouse.move(260, 220);
+    await mag.waitFor({ timeout: 2000 });
+    const center = await mag.locator("canvas").evaluate(canvas =>
+      Array.from(canvas.getContext("2d").getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data));
+    assert.deepEqual(center, [59, 130, 246, 255], "first magnifier paint matches sampled pixel");
+    assert.match(await mag.innerText(), /#3B82F6/);
+    assert.match(await mag.innerText(), /HEX · Tab 切换 · C 复制/);
+    await page.keyboard.press("Tab");
+    assert.match(await mag.innerText(), /rgb\(59, 130, 246\)/);
+    await page.keyboard.press("Tab");
+    assert.match(await mag.innerText(), /hsl\(217, 91%, 60%\)/);
+    await page.keyboard.press("Tab");
+    assert.match(await mag.innerText(), /hsv\(217, 76%, 96%\)/);
+    await page.keyboard.press("c");
+    assert.equal(await lastCopy(), "hsv(217, 76%, 96%)");
+    assert.match(await mag.innerText(), /已复制颜色代码/);
+    await page.keyboard.press("Tab");
+    assert.match(await mag.innerText(), /#3B82F6/);
+
+    await selectRect(page, [140, 110], [520, 320]);
+    await page.getByRole("button", { name: "取色", exact: true }).click({ timeout: 2000 });
+    await page.getByText("点击屏幕任意位置取色").waitFor({ timeout: 2000 });
+    await page.mouse.click(240, 180);
+    const code = page.locator('[data-screenshot-part="color-code"]');
+    const formatSwitch = page.locator('[data-screenshot-part="color-format-switch"]');
+    const copyBtn = page.locator('[data-screenshot-part="color-copy"]');
+    await code.waitFor({ timeout: 2000 });
+    assert.equal((await code.innerText()).trim(), "#3B82F6");
+    assertNoOverlap(await bounds(page, ".selection-color-tip"),
+      await bounds(page, '[data-screenshot-part="selection-border"]'), "picked color tip clears selection");
+    await formatSwitch.click();
+    assert.equal((await formatSwitch.innerText()).trim(), "RGB");
+    assert.equal((await code.innerText()).trim(), "rgb(59, 130, 246)");
+    await page.keyboard.press("c");
+    assert.equal(await lastCopy(), "rgb(59, 130, 246)");
+    assert.match(await copyBtn.innerText(), /已复制/);
+    await page.keyboard.press("Tab");
+    assert.equal((await formatSwitch.innerText()).trim(), "HSL");
+    assert.equal((await code.innerText()).trim(), "hsl(217, 91%, 60%)");
+    await copyBtn.click();
+    assert.equal(await lastCopy(), "hsl(217, 91%, 60%)");
+    passed.push("取色支持 Tab / 点击切换 HEX/RGB/HSL/HSV 及按 C 复制颜色代码");
+    await page.close();
+  }
+
+  {
     const page = await openOverlay(860, 580, 1);
     await selectRect(page, [100, 80], [540, 260]);
     await page.getByRole("button", { name: "直线", exact: true }).click();
@@ -970,6 +1322,32 @@ try {
   {
     const page = await openOverlay(920, 640, 1);
     await selectRect(page, [60, 90], [710, 450]);
+    await page.getByRole("button", { name: "矩形", exact: true }).click();
+    const panel = page.locator('[data-screenshot-part="annotation-property-panel"]');
+    const radius = panel.getByRole("slider", { name: "圆角", exact: true });
+    assert.equal(await radius.inputValue(), "0");
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+    const { x, y, width, height } = await radius.boundingBox();
+    await dragMouse(page, x + 7, y + height / 2, x + width / 2, y + height / 2);
+    assert.equal(await radius.inputValue(), "18");
+    await radius.press("ArrowRight");
+    assert.equal(await panel.locator("output").textContent(), "19");
+    await dragMouse(page, 160, 160, 290, 280);
+    await radius.press("Home");
+    assert.equal(await radius.inputValue(), "0");
+    await dragMouse(page, 360, 160, 490, 280);
+    const edges = await page.locator(".konvajs-content canvas").last().evaluate(canvas => {
+      const ctx = canvas.getContext("2d");
+      return [100, 165, 300, 365].map(x => ctx.getImageData(x, 70, 1, 1).data[3] > 0);
+    });
+    assert.deepEqual(edges, [false, true, true, true], "only the first rectangle has a rounded corner");
+    await page.close();
+    passed.push("矩形圆角滑块可拖动、按 1 像素微调，归零后新画直角且保留已有圆角");
+  }
+
+  {
+    const page = await openOverlay(920, 640, 1);
+    await selectRect(page, [60, 90], [710, 450]);
     const row = '[data-screenshot-part="annotation-toolbar-row"]';
     const panel = '[data-screenshot-part="annotation-property-panel"]';
     const initial = await bounds(page, row);
@@ -987,7 +1365,7 @@ try {
     await page.getByRole("button", { name: "文字", exact: true }).click();
     assert.equal(await page.locator(panel + " select").count(), 0);
     await chooseSetting(page, "字体", "Arial");
-    await page.mouse.click(160, 170);
+    await dragTextBox(page, 160, 170, 420, 284);
     const input = page.locator("[data-annotation-input]");
     await input.fill("Hello, 123");
     assert.match(await input.evaluate((el) => getComputedStyle(el).fontFamily), /Arial/);
@@ -1007,6 +1385,33 @@ try {
     passed.push("独立设置条、自绘下拉、输入及提交后的字体切换和 OCR 图标");
     await page.close();
   }
+
+  for (const [scale, text, font, size] of [
+    [1, "123"], [1.25, "123"], [1.5, "123"],
+    [1.25, "中文12\n第二行\n123"], [1, "Ab中\n123\nabc", "Arial", 32],
+    [1.5, "  123\n中文", "Consolas", 21],
+  ]) {
+    const page = await openOverlay(920, 640, 1, scale);
+    await selectRect(page, [100, 90], [810, 450]);
+    await page.getByRole("button", { name: "文字", exact: true }).click();
+    if (font) await chooseSetting(page, "字体", font);
+    if (size) await page.getByRole("slider", { name: "字号" }).fill(String(size));
+    await dragTextBox(page, 530, 170, 780, 325);
+    const input = page.locator("[data-annotation-input]");
+    await input.fill(text);
+    await settleLayout(page);
+    const before = await textBounds(page);
+    assert.ok(before[2] > before[0] && before[3] > before[1], "input text is visible");
+    if (font) await input.blur();
+    else await input.press("Enter");
+    await settleLayout(page);
+    assert.equal(await input.count(), 0);
+    const after = await textBounds(page);
+    assert.ok(before.every((edge, i) => Math.abs(edge - after[i]) <= 1),
+      JSON.stringify({ scale, text, before, after }));
+    await page.close();
+  }
+  passed.push("文字确认前后位置一致，覆盖不同缩放、字体、多行、缩进、回车和失焦");
 
   {
     const page = await openOverlay(900, 650, 1);
@@ -1039,7 +1444,7 @@ try {
     assert.equal(await exportAnnotation(), drawn);
     assert.ok(await undo.isEnabled() && await redo.isDisabled());
     await page.getByRole("button", { name: "文字", exact: true }).click();
-    await page.mouse.click(280, 180);
+    await dragTextBox(page, 280, 180, 480, 260);
     const text = page.locator("textarea");
     await text.pressSequentially("abc");
     await page.keyboard.press("Control+z");
@@ -1068,6 +1473,30 @@ try {
     passed.push("取消另存为后保留标注画布，Ctrl+S 可再次保存");
   }
 
+  for (const [scale, from, to, above] of [
+    [1.25, [900, 123], [1084, 252], false],
+    [1.5, [980, 448], [1132, 563], true],
+    [1, [1017, 23], [1195, 135], false],
+  ]) {
+    const page = await openOverlay(1200, 600, 1, scale);
+    await selectRect(page, from, to);
+    const selection = await bounds(page, '[data-screenshot-part="selection-border"]');
+    const action = await bounds(page, '[data-screenshot-part="action-bar"]');
+    const toolbar = await bounds(page, '[data-screenshot-part="annotation-toolbar"]');
+    assert.ok(above ? toolbar.bottom <= selection.top : toolbar.top >= selection.bottom);
+    assert.ok(toolbar.left < selection.left && Math.abs(toolbar.right - action.left + 8) <= 0.6,
+      "toolbar extends left from the action rail");
+    assertInside(toolbar, 1200, 600, "right-edge annotation bar");
+    assertNoOverlap(action, toolbar, "right-edge toolbars");
+    await assertFullAnnotationRow(page);
+    await page.getByRole("button", { name: "直线", exact: true }).click();
+    const panel = await bounds(page, '[data-screenshot-part="annotation-property-panel"]');
+    assertInside(panel, 1200, 600, "line settings");
+    assertNoOverlap(action, panel, "right-edge settings");
+    await page.close();
+  }
+  passed.push("右侧小选区在 100%、125%、150% 缩放下向左完整展开，并避开竖栏");
+
   {
     const page = await openOverlay(800, 600, 1);
     await selectRect(page, [40, 15], [190, 75]);
@@ -1081,7 +1510,8 @@ try {
     assert.ok(action.left >= selection.right, "small selection keeps action rail on the right");
     assert.ok(Math.abs(action.top - 8) <= 0.6, "top-limited rail clamps to the viewport margin");
     assert.ok(toolbar.top >= selection.bottom, "small selection keeps annotation bar below");
-    assert.ok(Math.abs(toolbar.left - selection.left) <= 0.6, "annotation bar expands from selection left");
+    assert.ok(toolbar.left >= action.right + 7.4, "full row fits past the rail on the right");
+    await assertFullAnnotationRow(page);
     assertInside(action, 800, 600, "small action bar");
     assertInside(toolbar, 800, 600, "small annotation bar");
     assertNoOverlap(action, toolbar, "small selection toolbars");
@@ -1096,7 +1526,7 @@ try {
     await lastTool.click();
     await page.waitForFunction(() => fixture.calls.some(call => call.cmd === "screenshot_cancel"));
     passed.push("竖栏底部依次为保存、贴图、复制，编辑栏末尾关闭截图");
-    passed.push("800x600 (40,15)-(190,75): 竖栏靠右、横栏左锚且无重叠");
+    passed.push("左上角小选区的编辑栏在竖栏右边完整展开");
     await page.close();
   }
 
@@ -1108,7 +1538,8 @@ try {
     assert.equal(await page.locator('[data-screenshot-part="action-bar"]').getAttribute("data-side"), "right");
     assert.ok(Math.abs(action.bottom - 466) <= 0.6, "action rail bottom aligns short selection bottom");
     assert.ok(toolbar.top >= 466, "right selection keeps annotation bar below");
-    assert.ok(Math.abs(toolbar.left - 540) <= 0.6, "below bar starts at selection left");
+    assert.ok(Math.abs(toolbar.right - 792) <= 0.6, "below bar shifts left at the screen margin");
+    await assertFullAnnotationRow(page);
     assertInside(action, 800, 600, "right action bar");
     assertInside(toolbar, 800, 600, "right annotation bar");
     assertNoOverlap(action, toolbar, "right selection toolbars");
@@ -1130,7 +1561,8 @@ try {
     assertInside(toolbar, 800, 600, "radius annotation bar");
     assertNoOverlap(action, toolbar, "radius panel toolbars");
     assert.ok(Math.abs(action.bottom - 466) <= 0.6, "radius cluster keeps bottom alignment");
-    assert.ok(Math.abs(toolbar.left - 540) <= 0.6, "radius panel does not pull below bar away from selection left");
+    assert.ok(Math.abs(toolbar.right - 792) <= 0.6, "radius panel preserves the screen margin");
+    await assertFullAnnotationRow(page);
     await assertNormalButtons(page, '[data-screenshot-part="action-rail"]', 32, "radius action rail");
     passed.push("靠右圆角面板整块翻转且不越界");
     await page.close();
@@ -1145,7 +1577,7 @@ try {
     assert.equal(await page.locator('[data-screenshot-part="action-bar"]').getAttribute("data-side"), "right");
     assert.ok(Math.abs(action.bottom - selection.bottom) <= 0.6, "bottom selection aligns action bottom");
     assert.ok(toolbar.bottom <= selection.top + 0.6, "bottom selection flips annotation bar above");
-    assert.ok(Math.abs(toolbar.left - selection.left) <= 0.6, "above bar stays anchored to selection left");
+    assert.ok(Math.abs(toolbar.left - action.right - 8) <= 0.6, "above bar uses the wider gap when neither side fits");
     assertInside(action, 800, 600, "bottom action bar");
     assertInside(toolbar, 800, 600, "bottom annotation bar");
     assertNoOverlap(action, toolbar, "bottom selection toolbars");
@@ -1300,14 +1732,18 @@ try {
     await page.waitForFunction(() => fixture.calls.some((call) =>
       call.cmd === "pin_tools_show" && call.args.pinId === "abc" && call.args.visible === false));
 
-    await page.evaluate(() => fixture.emit("pin:context-menu-action", { action: "image:adjust" }));
+    await page.evaluate(() => {
+      fixture.ackToolsAction = true;
+      fixture.emit("pin:context-menu-action", { action: "image:adjust" });
+    });
     await page.waitForFunction(() => fixture.calls.some((call) =>
       call.cmd === "pin_tools_show" && call.args.pinId === "abc" && call.args.visible === true));
     await page.waitForFunction(() => fixture.calls.some((call) =>
       call.cmd === "plugin:event|listen" && call.args.event === "pin:tools-action-ack"));
     await page.waitForFunction(() => fixture.calls.some((call) =>
       call.cmd === "plugin:event|emit_to" && call.args.event === "pin:tools-action"));
-    await page.evaluate(() => fixture.emit("pin:tools-action-ack", "adjust"));
+    assert.equal(await page.evaluate(() => fixture.calls.find((call) =>
+      call.cmd === "plugin:event|emit_to" && call.args.event === "pin:tools-action").args.payload), "adjust");
     await page.waitForTimeout(150);
     assert.equal(await page.evaluate(() => fixture.calls.filter((call) =>
       call.cmd === "plugin:event|emit_to" && call.args.event === "pin:tools-action").length), 1,
@@ -1479,6 +1915,11 @@ try {
     await page.close();
   }
 
+}
+
+try {
+  await verifyTextBox();
+  if (!process.argv.includes('--text-box')) await verifyLayouts();
   console.log(`Passed ${passed.length} screenshot layout groups:\n${passed.map((item) => `- ${item}`).join("\n")}`);
 } finally {
   await browser.close();

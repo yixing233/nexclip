@@ -5,7 +5,7 @@ import { EditorPopover as Popover, EditorTooltip as Tooltip } from "./EditorPopu
 import { Icon, type IconName } from "../../icons";
 import { Palette, isColor, TextStyle } from "./Palette";
 import { AnnotationEditor, DEFAULT_CONFIG, type AnnotationConfig, type Tool } from "./editor";
-import { enumLocalFonts, staticFontList, SYSTEM_FONT_VALUE, type FontEntry } from "./fonts";
+import { FONT_OPTIONS } from "./fonts";
 import { SCREENSHOT_LAYOUT } from "../../utils/screenshotLayout";
 import ToolDropdown from "./ToolDropdown";
 
@@ -284,15 +284,22 @@ function PropertyPanel({
         </>
       )}
       {tool === "rect" && (
-        <ToolDropdown label="圆角" plain value={String(config.rectRadius)}
-          options={[0, 4, 8, 12, 16, 24, 36].map(n => ({ v: String(n), label: n ? `圆角 ${n}` : "直角" }))}
-          onChange={(v) => onChange({ rectRadius: Number(v) })} />
+        <div style={groupStyle}>
+          <span style={labelStyle}>圆角</span>
+          <input
+            type="range" aria-label="圆角" min={0} max={36} step={1} value={config.rectRadius}
+            onChange={(e) => onChange({ rectRadius: e.currentTarget.valueAsNumber })}
+            style={{ width: 80, margin: 0, accentColor: "#7db5ff", cursor: "pointer" }}
+          />
+          <output style={{ ...valueStyle, width: 16 }}>{config.rectRadius}</output>
+        </div>
       )}
       {tool === "text" && (
         <>
           <DividerV />
           <TextStyle config={config} change={onChange} />
-          <FontSelect value={config.fontFamily} onChange={(v) => onChange({ fontFamily: v })} />
+          <ToolDropdown font label="字体" options={FONT_OPTIONS} value={config.fontFamily}
+            onChange={(fontFamily) => onChange({ fontFamily })} />
           <div style={groupStyle}>
             <span style={labelStyle}>字号</span>
             <input
@@ -438,28 +445,6 @@ function StrokeWidth({ label, value, onChange }: {
 }
 
 // ---- 按钮 ----
-
-/// 字体下拉:优先本机枚举(queryLocalFonts),不可用时回退静态常用字体
-function FontSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const [fonts, setFonts] = useState<FontEntry[]>(() => staticFontList());
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    if (loaded) return;
-    setLoaded(true);
-    void enumLocalFonts().then((local) => {
-      if (local && local.length > 0) {
-        // 系统默认置顶
-        setFonts([{ id: SYSTEM_FONT_VALUE, display: "系统默认" }, ...local]);
-      }
-    });
-  }, [loaded]);
-
-  return (
-    <ToolDropdown font label="字体" value={value} onChange={onChange}
-      options={fonts.map((f) => ({ v: f.id, label: f.display }))} />
-  );
-}
 
 function ToolButton({
   icon, markerNumber, label, hint, active, onClick, tooltipPlacement,

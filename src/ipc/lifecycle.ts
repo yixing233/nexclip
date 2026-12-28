@@ -22,6 +22,6 @@ export function saveMainView(view: MainViewState) {
   if (isTauri()) void invoke("main_ui_save", { view }).catch(console.error);
 }
 
-export function mainUiReady() {
-  if (isTauri()) void invoke("main_ui_ready").catch(console.error);
+export function mainUiReady(firstEntryY: number | null) {
+  if (isTauri()) void invoke("main_ui_ready", { firstEntryY }).catch(console.error);
 }

@@ -34,6 +34,32 @@ fn lock_only_clipboard_contention() {
     }
     writer::start();
 
+    // A stale watchdog sample must not reject an already available clipboard.
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    BUSY.store(true, Ordering::SeqCst);
+    let guard = writer::open_for_write(seq, || false).unwrap().expect("stale busy flag");
+    drop(guard);
+    BUSY.store(false, Ordering::SeqCst);
+    assert!(writer::open_for_write(seq, || true).is_err());
+    assert!(writer::open_for_write(seq.wrapping_add(1), || false).is_err());
+
+    // Simulate an unread notification during watchdog backoff without touching data.
+    super::LAST_CAPTURED_SEQ.store(seq.wrapping_sub(1), Ordering::SeqCst);
+    BUSY.store(true, Ordering::SeqCst);
+    super::request_capture();
+    assert_eq!(received.recv_timeout(Duration::from_millis(1000)).unwrap(), seq);
+    monitor::mark_captured(seq);
+    assert!(!monitor::is_busy());
+
+    // A brief collision is handled within the same request. Never write test data.
+    let guard = ClipboardGuard::try_open().unwrap();
+    thread::scope(|scope| {
+        let retry = scope.spawn(|| writer::open_for_write(seq, || false).unwrap().is_some());
+        thread::sleep(Duration::from_millis(12));
+        drop(guard);
+        assert!(retry.join().unwrap());
+    });
+
     let guard = ClipboardGuard::try_open().expect("initial clipboard lock");
     let seq = unsafe { GetClipboardSequenceNumber() };
     // Even with the same HWND, another thread must not open/close our live lock.

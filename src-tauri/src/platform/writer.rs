@@ -1,4 +1,4 @@
-//! 剪贴板写入:专用线程 + 一次性 OpenClipboard 探测。
+//! 剪贴板写入:专用线程 + 有限重试短暂的 OpenClipboard 冲突。
 //!
 //! 约束(旧版 ClipboardWriter 踩坑):SetClipboardData 是跨进程 OLE 调用、
 //! 无超时,绝不能在 GUI 线程直接调用。回写历史条目时记录序列号,
@@ -220,22 +220,32 @@ fn spawn_writer(generation: u64) {
 
 /// 提交一次写入,阻塞等待结果(带超时兜底,防止剪贴板被独占时调用方卡死)。
 pub fn submit(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, false)?.require_written()
+    enqueue(payload, timeout_ms, false, None)?.require_written()
 }
 
 /// 写回已有历史或已入库的远端内容,监听端不重复记录这次系统剪贴板写入。
 pub fn submit_history(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, true)?.require_written()
+    enqueue(payload, timeout_ms, true, None)?.require_written()
+}
+
+/// Use the sequence observed by the reader, including the time spent checking history.
+pub(crate) fn restore_if_unchanged(payload: WritePayload, observed_seq: u32) -> Result<u32, String> {
+    let timeout = if matches!(payload, WritePayload::Text { .. }) { 1000 } else { 5000 };
+    match enqueue(payload, timeout, true, Some(observed_seq))? {
+        WriteOutcome::Written(seq) => Ok(seq),
+        WriteOutcome::Busy(message) => Err(message),
+    }
 }
 
 pub(super) fn submit_for_paste(payload: WritePayload) -> Result<WriteOutcome, String> {
-    enqueue(payload, 3000, true)
+    enqueue(payload, 3000, true, None)
 }
 
 fn enqueue(
     payload: WritePayload,
     timeout_ms: u64,
     skip_capture: bool,
+    observed_seq: Option<u32>,
 ) -> Result<WriteOutcome, String> {
     let tx = WRITER_TX.get().ok_or("写入线程未启动")?;
     let gen_before = WRITER_GEN.load(Ordering::SeqCst);
@@ -244,7 +254,7 @@ fn enqueue(
     tx.send(Job {
         payload,
         skip_capture,
-        initial_seq: unsafe { GetClipboardSequenceNumber() },
+        initial_seq: observed_seq.unwrap_or_else(|| unsafe { GetClipboardSequenceNumber() }),
         reply: reply_tx,
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
         cancelled: cancelled.clone(),
@@ -275,19 +285,33 @@ fn enqueue(
     }
 }
 
+// BUSY is a watchdog sample, not proof that the clipboard is still locked.
+// Retry only acquisition. Once EmptyClipboard runs, a job must never be replayed.
+pub(super) fn open_for_write(
+    initial_seq: u32,
+    expired: impl Fn() -> bool,
+) -> Result<Option<ClipboardGuard>, String> {
+    for delay in [0, 8, 16, 32] {
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if expired() {
+            return Err("写入请求已过期".into());
+        }
+        if unsafe { GetClipboardSequenceNumber() } != initial_seq {
+            return Err("等待期间剪贴板内容已更新，请重试".into());
+        }
+        if let Some(guard) = ClipboardGuard::try_open() {
+            return Ok(Some(guard));
+        }
+    }
+    Ok(None)
+}
+
 unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
     // Filesystem checks and image decoding happen before taking the global clipboard lock.
     let prepared = prepare(&job.payload)?;
-    if job.expired() {
-        return Err("写入请求已过期".into());
-    }
-    // UU 远控持有系统剪贴板时，重复 OpenClipboard 只会制造更多竞争。
-    // 失败后由看门狗低频探测恢复，当前请求立即转为 Busy。
-    if monitor::is_busy() {
-        let holder = monitor::clipboard_owner_name();
-        return Ok(WriteOutcome::Busy(monitor::busy_message(holder.as_deref())));
-    }
-    let guard = ClipboardGuard::try_open();
+    let guard = open_for_write(job.initial_seq, || job.expired())?;
     if job.expired() {
         return Err("写入请求已过期".into());
     }
@@ -297,10 +321,9 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
         log::warn!("剪贴板写入等待超时，{message}");
         return Ok(WriteOutcome::Busy(message));
     };
-    if GetClipboardSequenceNumber() != job.initial_seq {
-        return Err("等待期间剪贴板内容已更新，请重试".into());
-    }
-    let mut written_seq = write_locked(&prepared)?;
+    let mut written_seq = commit_if_unchanged(job.initial_seq, GetClipboardSequenceNumber(), || {
+        write_locked(&prepared)
+    })?;
     if job.skip_capture {
         // A synthesized format can change the sequence again while a paste target reads it.
         // Keep the marker and the data under the same clipboard lock.
@@ -311,6 +334,9 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
     // After releasing the lock, only trust a changed sequence if our
     // listener window is still the owner. That keeps a racing external copy recordable.
     drop(_guard);
+    if monitor::is_busy() {
+        monitor::recheck_occupancy();
+    }
     let committed_seq = GetClipboardSequenceNumber();
     let still_owned_by_writer =
         GetClipboardOwner().is_ok_and(|owner| owner == monitor::listener_window());
@@ -319,6 +345,18 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
     }
     let validation_seq = committed_sequence(written_seq, committed_seq, still_owned_by_writer);
     Ok(WriteOutcome::Written(validation_seq))
+}
+
+// Called with the clipboard locked, immediately before EmptyClipboard.
+fn commit_if_unchanged(
+    expected: u32,
+    current: u32,
+    commit: impl FnOnce() -> Result<u32, String>,
+) -> Result<u32, String> {
+    if current != expected {
+        return Err("等待期间剪贴板内容已更新，请重试".into());
+    }
+    commit()
 }
 
 fn committed_sequence(written_seq: u32, committed_seq: u32, still_owned_by_writer: bool) -> u32 {
@@ -713,6 +751,26 @@ mod tests {
         registry.remember_at(41, now);
 
         assert!(!registry.contains_at(41, now + HISTORY_WRITE_MARKER_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn replay_restores_text_and_html_but_never_overwrites_a_third_copy() {
+        let payload = WritePayload::Text {
+            text: "新内容".into(),
+            html: Some("<b>新内容</b>".into()),
+        };
+        let formats = prepare(&payload).unwrap();
+        let mut clipboard = "old".to_string();
+        let seq = commit_if_unchanged(42, 42, || {
+            let units: Vec<u16> = formats[0].1.chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&v| v != 0).collect();
+            clipboard = String::from_utf16(&units).unwrap();
+            Ok(43)
+        }).unwrap();
+        assert_eq!(clipboard, "新内容");
+        let raw = std::str::from_utf8(&formats[1].1).unwrap();
+        assert_eq!(crate::clipboard::html_format::get_static_fragment(raw).as_deref(), Some("<b>新内容</b>"));
+        assert!(commit_if_unchanged(42, seq, || panic!("newer copy must survive")).is_err());
     }
 
     #[test]

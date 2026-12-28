@@ -56,13 +56,11 @@ impl Default for CaptureOptions {
 #[serde(default)]
 pub struct RemoteClipboardIsolation {
     pub uu: bool,
-    pub sunlogin: bool,
-    pub todesk: bool,
 }
 
 impl Default for RemoteClipboardIsolation {
     fn default() -> Self {
-        Self { uu: true, sunlogin: true, todesk: true }
+        Self { uu: true }
     }
 }
 
@@ -101,7 +99,7 @@ pub struct Settings {
     /// 命中明确验证码/密码上下文后，定时清空系统剪贴板（默认关闭）
     pub sensitive_clear_enabled: bool,
     pub sensitive_clear_delay_seconds: u64,
-    /// 自动监听时忽略远程控制/远程桌面应用写入的剪贴板内容
+    /// 自动监听时忽略 UU 远程和用户指定进程写入的剪贴板内容
     pub app_filter_enabled: bool,
     pub remote_clipboard_isolation: RemoteClipboardIsolation,
     pub uu_follow_startup: bool,
@@ -139,6 +137,8 @@ pub struct Settings {
     /// 剪贴板窗口尺寸记忆(0=未记忆)
     pub window_width: f64,
     pub window_height: f64,
+    /// 旧版存的是含阴影的外框尺寸，首次恢复时按该窗口实际边距换算。
+    pub window_size_is_inner: bool,
     /// 截图功能开关
     pub screenshot_enabled: bool,
     pub capture_options: CaptureOptions,
@@ -153,7 +153,7 @@ pub struct Settings {
     pub hotkey_annotation: String,
     /// 截图另存为的最近目录(空=默认)
     pub screenshot_save_dir: String,
-    /// windows | rapidocr | paddleocr
+    /// windows | rapidocr | rapidocr-v5 | rapidocr-v5-server | paddleocr
     pub ocr_engine: String,
 }
 
@@ -206,6 +206,7 @@ impl Default for Settings {
             storage_dir: String::new(),
             window_width: 0.0,
             window_height: 0.0,
+            window_size_is_inner: true,
             screenshot_enabled: true,
             capture_options: CaptureOptions::default(),
             hotkey_screenshot: "F1".into(),
@@ -383,6 +384,8 @@ pub struct SettingsDto {
     window_width: Option<f64>,
     #[serde(rename = "WindowHeight")]
     window_height: Option<f64>,
+    #[serde(rename = "WindowSizeIsInner")]
+    window_size_is_inner: Option<bool>,
     #[serde(rename = "ScreenshotEnabled")]
     screenshot_enabled: Option<bool>,
     #[serde(rename = "CaptureOptions")]
@@ -486,6 +489,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.storage_dir = dto.storage_dir.unwrap_or(s.storage_dir);
     s.window_width = dto.window_width.unwrap_or(s.window_width);
     s.window_height = dto.window_height.unwrap_or(s.window_height);
+    s.window_size_is_inner = dto.window_size_is_inner.unwrap_or(false);
     s.screenshot_enabled = dto.screenshot_enabled.unwrap_or(s.screenshot_enabled);
     s.capture_options = dto.capture_options.unwrap_or_default();
     s.hotkey_screenshot = dto.hotkey_screenshot.unwrap_or(s.hotkey_screenshot);
@@ -499,7 +503,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.hotkey_annotation = dto.hotkey_annotation.unwrap_or(s.hotkey_annotation);
     s.screenshot_save_dir = dto.screenshot_save_dir.unwrap_or(s.screenshot_save_dir);
     if let Some(engine) = dto.ocr_engine {
-        if ["windows", "rapidocr", "paddleocr"].contains(&engine.as_str()) {
+        if ["windows", "rapidocr", "rapidocr-v5", "rapidocr-v5-server", "paddleocr"].contains(&engine.as_str()) {
             s.ocr_engine = engine;
         }
     }
@@ -563,6 +567,7 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         storage_dir: Some(s.storage_dir.clone()),
         window_width: Some(s.window_width),
         window_height: Some(s.window_height),
+        window_size_is_inner: Some(s.window_size_is_inner),
         screenshot_enabled: Some(s.screenshot_enabled),
         capture_options: Some(s.capture_options.clone()),
         hotkey_screenshot: Some(s.hotkey_screenshot.clone()),
@@ -697,7 +702,7 @@ mod tests {
 
     #[test]
     fn ocr_engine_selection_roundtrips_and_unknown_ids_use_windows() {
-        for engine in ["windows", "rapidocr", "paddleocr", "unknown"] {
+        for engine in ["windows", "rapidocr", "rapidocr-v5", "rapidocr-v5-server", "paddleocr", "unknown"] {
             let json = serde_json::json!({ "OcrEngine": engine });
             let loaded = settings_from_dto(serde_json::from_value(json).unwrap());
             let expected = if engine == "unknown" { "windows" } else { engine };
@@ -754,20 +759,21 @@ mod tests {
     }
 
     #[test]
-    fn remote_clipboard_preferences_preserve_existing_restrictions_and_explicit_off() {
+    fn legacy_remote_preferences_keep_only_the_uu_choice() {
         let old = settings_from_dto(serde_json::from_str(r#"{"AppFilterEnabled":false}"#).unwrap());
         assert!(old.remote_clipboard_isolation.uu);
-        assert!(old.remote_clipboard_isolation.sunlogin);
-        assert!(old.remote_clipboard_isolation.todesk);
+        assert!(!old.app_filter_enabled);
 
         let partial = r#"{"RemoteClipboardIsolation":{"sunlogin":false}}"#;
         let loaded = settings_from_dto(serde_json::from_str(partial).unwrap());
         let saved = serde_json::to_string(&settings_to_dto(&loaded)).unwrap();
         let restored = settings_from_dto(serde_json::from_str(&saved).unwrap());
-        assert_eq!(restored.remote_clipboard_isolation, RemoteClipboardIsolation {
-            uu: true, sunlogin: false, todesk: true,
-        });
+        assert!(restored.remote_clipboard_isolation.uu);
         assert!(restored.app_filter_enabled);
+        let legacy = r#"{"RemoteClipboardIsolation":{"uu":false,"sunlogin":true,"todesk":true}}"#;
+        let loaded = settings_from_dto(serde_json::from_str(legacy).unwrap());
+        let saved = serde_json::to_value(settings_to_dto(&loaded)).unwrap();
+        assert_eq!(saved["RemoteClipboardIsolation"], serde_json::json!({ "uu": false }));
     }
 
     #[test]

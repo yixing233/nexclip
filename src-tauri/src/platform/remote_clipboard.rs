@@ -1,5 +1,5 @@
 //! Launch known remote control clients using the saved clipboard policy.
-use crate::{settings::RemoteClipboardIsolation, AppState};
+use crate::AppState;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -31,33 +31,21 @@ enum Request {
     UuAutoRun = 2,
 }
 
-// Match Client in remote_clipboard.hpp. IPC accepts only these identifiers.
+// Keep UU's existing IPC identifier. Reject retired clients before the native call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u32)]
 pub enum RemoteClient {
     Uu = 0,
-    Sunlogin = 1,
-    ToDesk = 2,
 }
 
-impl RemoteClient {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Uu => "UU 远程",
-            Self::Sunlogin => "向日葵",
-            Self::ToDesk => "ToDesk",
-        }
+#[cfg(test)]
+#[test]
+fn only_uu_is_a_valid_remote_client() {
+    assert_eq!(serde_json::from_str::<RemoteClient>(r#""uu""#).unwrap(), RemoteClient::Uu);
+    for value in [r#""sunlogin""#, r#""todesk""#] {
+        assert!(serde_json::from_str::<RemoteClient>(value).is_err());
     }
-
-    pub(crate) fn isolated(self, prefs: RemoteClipboardIsolation) -> bool {
-        match self {
-            Self::Uu => prefs.uu,
-            Self::Sunlogin => prefs.sunlogin,
-            Self::ToDesk => prefs.todesk,
-        }
-    }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -96,7 +84,7 @@ fn query(client: RemoteClient, request: Request, restricted: bool) -> Result<Rem
                 .position(|&c| c == 0)
                 .unwrap_or(message.len());
             if len == 0 {
-                return Err(format!("检查 {} 失败（状态码 {status}）", client.name()));
+                return Err(format!("检查 UU 远程失败（状态码 {status}）"));
             }
             Err(String::from_utf16_lossy(&message[..len]))
         }
@@ -117,7 +105,7 @@ pub async fn launch_remote_client(
 ) -> Result<RemoteStatus, String> {
     let state = app.state::<Arc<Mutex<AppState>>>();
     let prefs = state.lock().unwrap_or_else(|p| p.into_inner()).settings.remote_clipboard_isolation;
-    tauri::async_runtime::spawn_blocking(move || query(client, Request::Manual, client.isolated(prefs)))
+    tauri::async_runtime::spawn_blocking(move || query(client, Request::Manual, prefs.uu))
         .await
         .map_err(|e| e.to_string())?
 }

@@ -1,5 +1,6 @@
 //! Windows 原生实现：Windows.Media.Ocr 与 OLE `IDataObject`/`IDropSource`。
 
+use super::{OcrLine, OcrResult};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
@@ -38,7 +39,7 @@ const DROPFILES_HEADER_SIZE: u32 = 20;
 const OCR_PNG_PIXEL_BUDGET: u64 = 6_000_000;
 const OCR_PNG_MAX_SCALE: f64 = 2.0;
 
-pub(crate) fn ocr_image(path: &str) -> Result<String, String> {
+pub(crate) fn ocr_image(path: &str) -> Result<OcrResult, String> {
     if !Path::new(path).is_file() {
         return Err("图片缓存文件不存在".to_string());
     }
@@ -46,7 +47,7 @@ pub(crate) fn ocr_image(path: &str) -> Result<String, String> {
     with_ro_initialized(|| ocr_image_inner(path))
 }
 
-pub(crate) fn ocr_png(png: &[u8]) -> Result<String, String> {
+pub(crate) fn ocr_png(png: &[u8]) -> Result<OcrResult, String> {
     if png.is_empty() {
         return Err("OCR 图片为空".to_string());
     }
@@ -74,7 +75,7 @@ fn with_ro_initialized<T>(
     }
 }
 
-fn ocr_image_inner(path: &str) -> Result<String, String> {
+fn ocr_image_inner(path: &str) -> Result<OcrResult, String> {
     let wide_path = HSTRING::from(path);
     let stream = FileRandomAccessStream::OpenAsync(&wide_path, FileAccessMode::Read)
         .and_then(|operation| operation.get())
@@ -87,7 +88,7 @@ fn ocr_image_inner(path: &str) -> Result<String, String> {
     result
 }
 
-fn ocr_png_inner(png: &[u8]) -> Result<String, String> {
+fn ocr_png_inner(png: &[u8]) -> Result<OcrResult, String> {
     let stream = InMemoryRandomAccessStream::new()
         .map_err(|error| format!("创建 OCR 内存流失败: {error}"))?;
     let output = stream
@@ -119,7 +120,7 @@ fn ocr_decoder_inner(
     decoder: &BitmapDecoder,
     enhance_png: bool,
     allow_code_mode: bool,
-) -> Result<String, String> {
+) -> Result<OcrResult, String> {
     let width = decoder
         .PixelWidth()
         .map_err(|error| format!("读取图片宽度失败: {error}"))?;
@@ -168,29 +169,35 @@ fn ocr_decoder_inner(
 
     let result = recognize_decoder_bitmap(&bitmap, allow_code_mode);
     let _ = bitmap.Close();
-    result.map(|text| text.trim().to_string())
+    result
 }
 
 fn recognize_decoder_bitmap(
     bitmap: &SoftwareBitmap,
     allow_code_mode: bool,
-) -> Result<String, String> {
+) -> Result<OcrResult, String> {
     let engine = OcrEngine::TryCreateFromUserProfileLanguages()
         .map_err(|error| format!("Windows OCR 引擎不可用: {error}"))?;
-    let default_text = recognize_bitmap(&engine, bitmap)?;
-    if !allow_code_mode || !should_try_code_ocr(&default_text) {
-        return Ok(default_text);
+    let mut result = recognize_bitmap(&engine, bitmap)?;
+    if !allow_code_mode || !should_try_code_ocr(&result.text) {
+        return Ok(result);
     }
 
+    normalize_code_result(&mut result);
     if let Some(english_engine) = try_create_english_ocr_engine() {
-        if let Ok(english_text) = recognize_bitmap(&english_engine, bitmap) {
-            return Ok(choose_code_ocr_result(&default_text, &english_text));
+        if let Ok(mut english) = recognize_bitmap(&english_engine, bitmap) {
+            normalize_code_result(&mut english);
+            if !english.text.is_empty()
+                && code_quality_score(&english.text) >= code_quality_score(&result.text)
+            {
+                return Ok(english);
+            }
         }
     }
-    Ok(normalize_code_ocr_text(&default_text))
+    Ok(result)
 }
 
-fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<String, String> {
+fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<OcrResult, String> {
     let result = engine
         .RecognizeAsync(bitmap)
         .and_then(|operation| operation.get())
@@ -203,17 +210,33 @@ fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<Strin
         .Size()
         .map_err(|error| format!("读取 OCR 行数失败: {error}"))?;
     let mut output = Vec::with_capacity(count as usize);
+    let mut boxes = Vec::with_capacity(count as usize);
+    let size = (
+        bitmap.PixelWidth().unwrap_or(0) as u32,
+        bitmap.PixelHeight().unwrap_or(0) as u32,
+    );
     for index in 0..count {
         let line = lines
             .GetAt(index)
             .map_err(|error| format!("读取 OCR 行失败: {error}"))?;
-        output.push(
-            line.Text()
-                .map_err(|error| format!("读取 OCR 文本失败: {error}"))?
-                .to_string_lossy(),
-        );
+        let text = line
+            .Text()
+            .map_err(|error| format!("读取 OCR 文本失败: {error}"))?
+            .to_string_lossy();
+        if let Ok(words) = line.Words() {
+            let points = (0..words.Size().unwrap_or(0))
+                .filter_map(|i| words.GetAt(i).and_then(|word| word.BoundingRect()).ok())
+                .flat_map(|r| {
+                    [
+                        (r.X as f64, r.Y as f64),
+                        ((r.X + r.Width) as f64, (r.Y + r.Height) as f64),
+                    ]
+                });
+            boxes.extend(OcrLine::from_points(&text, points, size));
+        }
+        output.push(text);
     }
-    Ok(output.join("\n"))
+    Ok(OcrResult::new(output.join("\n"), boxes))
 }
 
 fn try_create_english_ocr_engine() -> Option<OcrEngine> {
@@ -428,17 +451,12 @@ fn normalize_hex_line(line: &str) -> String {
         .join(" ")
 }
 
-fn choose_code_ocr_result(default_text: &str, english_text: &str) -> String {
-    let default_normalized = normalize_code_ocr_text(default_text);
-    if english_text.trim().is_empty() {
-        return default_normalized;
+fn normalize_code_result(result: &mut OcrResult) {
+    result.text = normalize_code_ocr_text(&result.text).trim().into();
+    for line in &mut result.lines {
+        line.text = normalize_code_ocr_text(&line.text);
     }
-    let english_normalized = normalize_code_ocr_text(english_text);
-    if code_quality_score(&english_normalized) >= code_quality_score(&default_normalized) {
-        english_normalized
-    } else {
-        default_normalized
-    }
+    result.lines.retain(|l| !l.text.trim().is_empty());
 }
 
 fn code_quality_score(text: &str) -> i64 {

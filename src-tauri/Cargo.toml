@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.7+4"
+version = "2.0.8"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -48,6 +48,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -69,6 +70,9 @@ winreg = "0.56"
 xcap = "0.9"
 base64 = "0.22"
 sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml", "api-24"] }
+ndarray = "0.17"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # 开发版仅优化逐像素转换和冻结帧压缩，应用代码仍可正常调试。
 [profile.dev.package.xcap]
@@ -81,6 +85,12 @@ opt-level = 3
 opt-level = 1
 
 [profile.dev.package.simd-adler32]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.ndarray]
 opt-level = 3
 
 [profile.release]

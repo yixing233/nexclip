@@ -732,6 +732,38 @@ impl HistoryStore {
         })
     }
 
+    /// Only match A → B → A while the captured B is still first and A directly precedes it.
+    pub(crate) fn copy_before_replay(
+        &self,
+        captured_id: i64,
+        captured_ticks: i64,
+        captured_hash: &str,
+        incoming: &HistoryItem,
+    ) -> rusqlite::Result<Option<HistoryItem>> {
+        let Some(hash) = incoming.content_hash.as_deref() else { return Ok(None) };
+        if incoming.is_file() || hash == captured_hash {
+            return Ok(None);
+        }
+        self.with_inner(|inner| {
+            inner.conn.query_row(
+                "SELECT id, server_id, type, text, image_path, image_ref, device_id, device_name,
+                        created_at, origin, starred, content_hash, source_app_name, source_app_path,
+                        source_app_icon, remark, html, file_paths, oversized FROM entries
+                 WHERE id = ?1 AND created_at = ?2 AND content_hash = ?3 AND origin = 0
+                   AND type IN ('Text', 'Image')
+                   AND id = (SELECT id FROM entries ORDER BY created_at DESC, id DESC LIMIT 1)
+                   AND EXISTS (
+                     SELECT 1 FROM entries AS prev
+                     WHERE prev.id = (SELECT id FROM entries ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 1)
+                       AND prev.type = ?4
+                       AND (prev.content_hash = ?5 OR (prev.type = 'Text' AND prev.text = ?6))
+                   )",
+                params![captured_id, captured_ticks, captured_hash, incoming.entry_type, hash, incoming.text],
+                read_item,
+            ).optional()
+        })
+    }
+
     /// Compatibility helper for callers that only need to know whether the row existed.
     pub fn touch_by_hash(&self, item: &HistoryItem) -> Result<bool, rusqlite::Error> {
         Ok(self.touch_result(item)? != TouchResult::Missing)
@@ -2153,6 +2185,78 @@ mod tests {
         let rows = store.query_chat(50).unwrap();
         assert!(rows.iter().any(|r| r.entry_type == TYPE_IMAGE));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stale_text_echo_preserves_the_new_copy_and_its_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(dir.path()).unwrap();
+        let mut old = item(TYPE_TEXT, Some("old link"), "Phone");
+        old.origin = ORIGIN_REMOTE;
+        old.server_id = Some(42);
+        old.content_hash = Some(hash::hash_text("old link", None));
+        let old_id = store.insert(&old).unwrap();
+        let mut fresh = item(TYPE_TEXT, Some("new text"), "PC");
+        fresh.created_at_ticks = old.created_at_ticks + 10_000;
+        fresh.source_app_name = Some("Antigravity".into());
+        fresh.html = Some("<b>new text</b>".into());
+        fresh.content_hash = Some(hash::hash_text("new text", None));
+        let fresh_id = store.insert_local(&fresh).unwrap();
+
+        let mut echo = item(TYPE_TEXT, Some("old link"), "PC");
+        echo.created_at_ticks = fresh.created_at_ticks + 5_000_000;
+        echo.content_hash = old.content_hash.clone();
+        let replay = |incoming, ticks| store.copy_before_replay(
+            fresh_id, ticks, fresh.content_hash.as_deref().unwrap(), incoming,
+        ).unwrap();
+        let restore = replay(&echo, fresh.created_at_ticks).unwrap();
+        assert_eq!((restore.text, restore.html), (Some("new text".into()), fresh.html.clone()));
+        let mut other = item(TYPE_TEXT, Some("unseen"), "PC");
+        other.content_hash = Some(hash::hash_text("unseen", None));
+        assert_eq!(replay(&other, fresh.created_at_ticks), None);
+        assert_eq!(replay(&fresh, fresh.created_at_ticks), None);
+        assert_eq!(replay(&echo, 0), None);
+        assert_eq!(store.pending_uploads(10).unwrap(), vec![(fresh_id, 1)]);
+        assert_eq!(store.find_by_id(old_id).unwrap().unwrap().origin, ORIGIN_REMOTE);
+
+        // An explicit copy still goes through normal deduplication and upload.
+        assert!(store.touch_by_hash(&echo).unwrap());
+        assert_eq!(replay(&echo, fresh.created_at_ticks), None);
+        assert_eq!(store.upload_counts().unwrap(), (2, 0));
+    }
+
+    #[test]
+    fn stale_image_or_text_cannot_displace_a_new_screenshot() {
+        for kind in [TYPE_IMAGE, TYPE_TEXT] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = HistoryStore::open(dir.path()).unwrap();
+            let mut old = item(kind, (kind == TYPE_TEXT).then_some("previous"), "PC");
+            old.content_hash = Some(hash::hash_bytes(b"previous"));
+            let old_id = store.insert(&old).unwrap();
+            let mut shot = item(TYPE_IMAGE, None, "PC");
+            shot.created_at_ticks = old.created_at_ticks + 10_000;
+            shot.content_hash = Some(hash::hash_bytes(b"screenshot"));
+            shot.image_path = Some(temp_image(dir.path(), "shot.png", b"screenshot"));
+            let id = store.insert_local(&shot).unwrap();
+            let lookup = |digest, incoming| store.copy_before_replay(
+                id, shot.created_at_ticks, digest, incoming,
+            ).unwrap();
+            let digest = shot.content_hash.as_deref().unwrap();
+            assert_eq!(lookup(digest, &old).unwrap().image_path, shot.image_path);
+            assert_eq!(lookup("different", &old), None);
+            assert_eq!(lookup(digest, &shot), None);
+            let mut other = old.clone();
+            other.entry_type = TYPE_FILE.into();
+            assert_eq!(lookup(digest, &other), None);
+            assert_eq!(store.pending_uploads(10).unwrap(), vec![(id, 1)]);
+            assert_eq!(store.find_by_id(old_id).unwrap().unwrap().created_at_ticks, old.created_at_ticks);
+
+            // A third copy invalidates the match, even with the same old payload.
+            let mut next = item(TYPE_TEXT, Some("next"), "PC");
+            next.created_at_ticks = shot.created_at_ticks + 10_000;
+            store.insert(&next).unwrap();
+            assert_eq!(lookup(digest, &old), None);
+        }
     }
 
     #[test]

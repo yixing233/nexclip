@@ -69,12 +69,7 @@ export async function settingsSet(patch: SettingsPatch): Promise<void> {
   await invoke("settings_set", { patch });
 }
 
-export const remoteClients = [
-  { id: "uu", name: "UU 远程" },
-  { id: "sunlogin", name: "向日葵" },
-  { id: "todesk", name: "ToDesk" },
-] as const;
-export type RemoteClient = (typeof remoteClients)[number]["id"];
+export type RemoteClient = "uu";
 export type RemoteClipboardStatus = "ready" | "missing" | "running" | "starting" | "restricted" | "unrestricted";
 
 export function remoteClipboardStatus(client: RemoteClient) {

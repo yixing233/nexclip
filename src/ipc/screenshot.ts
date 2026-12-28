@@ -1,5 +1,6 @@
 // IPC 封装:截图相关命令与事件(src-tauri/src/commands/mod.rs 的截图段)
 import { invoke } from "@tauri-apps/api/core";
+import { ocrResult, type OcrResult } from "./ocr";
 
 /// 截图选区(显示器本地逻辑坐标,CSS 像素)
 export interface ScreenshotRect {
@@ -15,8 +16,6 @@ export interface DetectedWindow {
   y: number;
   width: number;
   height: number;
-  title: string;
-  app: string;
 }
 
 /// screenshot:start 事件载荷
@@ -109,8 +108,18 @@ export async function screenshotPin(
 export async function screenshotOcr(
   monitorId: number,
   rect: ScreenshotRect,
+  engine?: string,
+): Promise<OcrResult> {
+  return ocrResult(
+    await invoke<OcrResult | string>("screenshot_ocr", engine ? { monitorId, rect, engine } : { monitorId, rect }),
+  );
+}
+
+export async function screenshotFormula(
+  monitorId: number,
+  rect: ScreenshotRect,
 ): Promise<string> {
-  return invoke<string>("screenshot_ocr", { monitorId, rect });
+  return invoke<string>("screenshot_formula", { monitorId, rect });
 }
 
 /// 固定选区，手动向下滚动，截图热键结束并复制。

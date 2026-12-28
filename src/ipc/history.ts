@@ -1,5 +1,6 @@
 // IPC 封装:与 src-tauri/src/commands/mod.rs 的 Dto 字段一一对应(camelCase)。
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { ocrResult, type OcrResult } from "./ocr";
 
 export interface ClipboardFileInfo {
   path: string;
@@ -130,8 +131,10 @@ export async function historyDragOut(id: number): Promise<void> {
   await invoke("history_drag_out", { id });
 }
 
-export async function historyOcr(id: number): Promise<string> {
-  return invoke<string>("history_ocr", { id });
+export async function historyOcr(id: number, engine?: string): Promise<OcrResult> {
+  return ocrResult(
+    await invoke<OcrResult | string>("history_ocr", engine ? { id, engine } : { id }),
+  );
 }
 
 /// 图钉开关(后端同步置顶状态,失焦隐藏依赖它)

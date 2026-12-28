@@ -76,6 +76,11 @@ export const DEFAULT_CONFIG: AnnotationConfig = {
 };
 
 const HIGHLIGHT_OPACITY = 0.35;
+const TEXT_PADDING_X = 4;
+const TEXT_PADDING_Y = 3;
+const BOX_PADDING = 4;
+const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"];
+const BOX_ANCHORS = [...CORNERS, "top-center", "bottom-center", "middle-left", "middle-right"];
 
 /// 工具光标:内嵌 SVG data URI(白描边 + 深色填充,深浅背景都清晰)。
 /// 热点坐标(6 6)指向笔尖/箭嘴,保证"落点即笔尖"。
@@ -105,7 +110,6 @@ const CURSORS = {
     '</svg>'
   )}") 3 20, crosshair`,
   cross: "crosshair",
-  text: "text",
   eraser: "crosshair",
   // 像素擦除:圆圈光标由 eraserCircleCursor() 按笔宽动态生成(此处占位)
   eraserCircle: "crosshair",
@@ -149,7 +153,7 @@ function eraserCircleCursor(strokeWidth: number): string {
 function cursorForTool(tool: Tool): string {
   switch (tool) {
     case "select": return "inherit";
-    case "text": return CURSORS.text;
+    case "text": return CURSORS.cross;
     case "draw": return CURSORS.pen;
     case "highlight": return CURSORS.highlighter;
     case "arrow": return CURSORS.arrow;
@@ -161,6 +165,7 @@ function cursorForTool(tool: Tool): string {
 
 type ShapeRecord =
   | { node: Konva.Node; kind: "add" | "del" }
+  | { node: Konva.Text; kind: "editText"; before: string; after: string }
   | { nodes: Konva.Node[]; kind: "clear" };
 
 export class AnnotationEditor {
@@ -185,6 +190,8 @@ export class AnnotationEditor {
   private transformer: Konva.Transformer;
   private selected: Konva.Node | null = null;
   private textInput: HTMLTextAreaElement | null = null;
+  private overflowHint: HTMLDivElement | null = null;
+  private overflowFrame = 0;
   private activeText: Konva.Text | null = null;
   private markerCounter = 1;
   /// 整笔擦除进行中(拖动连续命中)
@@ -214,7 +221,12 @@ export class AnnotationEditor {
       rotateAnchorOffset: 24,
       rotationSnaps: [0, 90, 180, 270],
       keepRatio: false,
-      enabledAnchors: ["top-left", "top-right", "bottom-left", "bottom-right"],
+      enabledAnchors: CORNERS,
+      boundBoxFunc: (previous, next) => {
+        if (!(this.selected instanceof Konva.Text) || !this.selected.getAttr("__textBox")) return next;
+        const min = this.selected.fontSize() + 2 * this.selected.padding();
+        return next.width < min || next.height < min ? previous : next;
+      },
       anchorSize: 8,
       borderStroke: "#2563eb",
       anchorStroke: "#2563eb",
@@ -224,10 +236,21 @@ export class AnnotationEditor {
     this.stage.add(this.layer);
     this.layer.add(this.transformer);
 
+    // 拖到截图边界外也要收到松手事件。
+    const content = this.stage.getContent();
+    content.addEventListener("pointerdown", e => {
+      if (this.tool === "text" && e.button === 0) content.setPointerCapture(e.pointerId);
+    });
+    this.stage.on("dblclick dbltap", e => {
+      if ((this.tool === "text" || this.tool === "select") && e.target instanceof Konva.Text
+        && e.target.getParent() === this.layer && e.target.getAttr("__textBox")) {
+        this.spawnTextInput(e.target, false);
+      }
+    });
     this.stage.on("mousedown touchstart", (e) => this.onDown(e));
     this.stage.on("mousemove touchmove", (e) => this.onMove(e));
     this.stage.on("mouseup touchend", (e) => {
-      if (this.tool === "line" && this.drawing) this.onMove(e);
+      if ((this.tool === "line" || this.tool === "text") && this.drawing) this.onMove(e);
       this.onUp();
     });
     this.stage.on("contextmenu", (e) => e.evt.preventDefault());
@@ -235,6 +258,7 @@ export class AnnotationEditor {
 
   /** 调整截取范围，保留标注、选中状态和历史记录。偏移量使用逻辑像素。 */
   updateViewport(baseCanvas: HTMLCanvasElement, width: number, height: number, dx: number, dy: number) {
+    this.textInput?.blur();
     this.baseCanvas = baseCanvas;
     this.width = width;
     this.height = height;
@@ -270,6 +294,8 @@ export class AnnotationEditor {
 
   setTool(tool: Tool) {
     if (tool !== this.tool) {
+      this.textInput?.blur();
+      if (this.tool === "text") this.clearSelection();
       this.activeText = tool === "text" && this.selected instanceof Konva.Text ? this.selected : null;
     }
     if (this.tool === "select" && tool !== "select") this.clearSelection();
@@ -301,14 +327,8 @@ export class AnnotationEditor {
     const previous = this.config;
     this.config = { ...this.config, ...cfg };
     const { fontFamily, fontSize, color } = this.config;
-    if (this.textInput) {
-      this.textInput.style.fontFamily = resolveFontStack(fontFamily);
-      this.textInput.style.fontSize = `${fontSize}px`;
-      this.textInput.style.color = color;
-      this.styleInput(this.textInput);
-    }
     // 在贴图窗口中，点击独立工具条会先触发输入框失焦。保留这段文字的编辑目标。
-    if (this.tool === "text" && this.activeText?.isVisible()) {
+    if ((this.tool === "text" || this.textInput) && this.activeText?.isVisible()) {
       if (previous.fontFamily !== fontFamily) this.activeText.fontFamily(resolveFontStack(fontFamily));
       if (previous.fontSize !== fontSize) this.activeText.fontSize(fontSize);
       if (previous.color !== color) this.activeText.fill(color);
@@ -318,7 +338,8 @@ export class AnnotationEditor {
     // 光标随工具状态更新(标号编号/颜色、橡皮模式)
     if (this.tool === "marker" || this.tool === "eraser") this.refreshCursor();
     // 选中图形时实时应用样式
-    if (this.selected) this.applyStyleToNode(this.selected);
+    if (this.selected && this.selected !== this.activeText) this.applyStyleToNode(this.selected);
+    if (this.textInput && this.activeText) this.styleInput(this.textInput, this.activeText);
   }
 
   /// 载入已有标注层(继续编辑):作为底层背景图铺入,不参与选择/撤销,
@@ -407,11 +428,13 @@ export class AnnotationEditor {
     } else tail?.hide();
   }
 
-  private styleInput(input: HTMLTextAreaElement) {
-    const { textBackground, outlineWidth, outlineColor } = this.config;
-    input.style.backgroundColor = textBackground;
-    input.style.webkitTextStroke = `${outlineWidth}px ${outlineColor}`;
-    input.style.paintOrder = "stroke fill";
+  private styleInput(input: HTMLTextAreaElement, node: Konva.Text) {
+    Object.assign(input.style, {
+      background: node.getAttr("__background") || "transparent", color: node.fill(),
+      font: `${node.fontStyle()} ${node.fontSize()}px/${node.lineHeight()} ${node.fontFamily()}`,
+      webkitTextStroke: `${node.strokeWidth()}px ${node.stroke() || "transparent"}`, paintOrder: "stroke fill",
+    });
+    this.checkTextOverflow();
   }
 
   private styleText(text: Konva.Text) {
@@ -428,7 +451,9 @@ export class AnnotationEditor {
       if (bg && bg !== "transparent") {
         ctx.save();
         ctx.setAttr("fillStyle", bg);
-        ctx.fillRect(-4, -3, node.width() + 8, node.height() + 6);
+        if (node.getAttr("__textBox")) ctx.fillRect(0, 0, node.width(), node.height());
+        else ctx.fillRect(-TEXT_PADDING_X, -TEXT_PADDING_Y,
+          node.width() + 2 * TEXT_PADDING_X, node.height() + 2 * TEXT_PADDING_Y);
         ctx.restore();
       }
       node._sceneFunc(ctx as Parameters<Konva.Text["_sceneFunc"]>[0]);
@@ -561,6 +586,10 @@ export class AnnotationEditor {
     this.selected = node;
     node.draggable(true);
     this.transformer.moveToTop();
+    const boxed = node instanceof Konva.Text && node.getAttr("__textBox");
+    this.transformer.enabledAnchors(boxed ? BOX_ANCHORS : CORNERS);
+    this.transformer.flipEnabled(!boxed);
+    this.transformer.ignoreStroke(!!boxed);
     this.transformer.rotateEnabled(node instanceof Konva.Text || node instanceof Konva.Rect || node instanceof Konva.Ellipse);
     this.transformer.nodes([node]);
     this.layer.batchDraw();
@@ -658,9 +687,13 @@ export class AnnotationEditor {
   // ---- 绘制事件 ----
 
   private onDown(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
+    if (this.transformer.isAncestorOf(e.target)) {
+      if (this.textInput && e.evt.cancelable) e.evt.preventDefault();
+      return;
+    }
     if (this.tool === "select") {
       const target = e.target;
-      if (this.transformer.isAncestorOf(target)) return;
+      this.textInput?.blur();
       if (target === this.stage || target.getLayer() === this.effectsLayer || target === (this.transformer as unknown as Konva.Node)) {
         this.clearSelection();
       } else {
@@ -833,15 +866,19 @@ export class AnnotationEditor {
         break;
       }
       case "text": {
-        // 画布的默认按下行为会让刚获得焦点的输入框立即失焦并提交。
         if (e.evt.cancelable) e.evt.preventDefault();
         this.textInput?.blur();
         if (e.target instanceof Konva.Text && e.target.getParent() === this.layer) {
           this.activeText = e.target;
+          this.selectShape(e.target);
           return;
         }
+        this.clearSelection();
         this.activeText = null;
-        this.spawnTextInput(pos.x, pos.y);
+        const frame = new Konva.Rect({ ...pos, stroke: "#2563eb", strokeWidth: 1,
+          dash: [4, 3], fill: "rgba(37,99,235,0.06)", listening: false });
+        this.layer.add(frame);
+        this.drawing = frame;
         return;
       }
       case "arrow": {
@@ -1004,6 +1041,13 @@ export class AnnotationEditor {
       return;
     }
     if (node instanceof Konva.Rect) {
+      if (this.tool === "text") {
+        const x = Math.max(0, Math.min(this.width, pos.x));
+        const y = Math.max(0, Math.min(this.height, pos.y));
+        node.setAttrs({ x: Math.min(s.x, x), y: Math.min(s.y, y),
+          width: Math.abs(x - s.x), height: Math.abs(y - s.y) });
+        return;
+      }
       node.x(Math.min(s.x, pos.x));
       node.y(Math.min(s.y, pos.y));
       node.width(Math.abs(pos.x - s.x));
@@ -1041,6 +1085,24 @@ export class AnnotationEditor {
     if (!this.drawing) return;
     const node = this.drawing;
     this.drawing = null;
+    if (this.tool === "text" && node instanceof Konva.Rect) {
+      node.destroy();
+      if (node.width() < 3 && node.height() < 3) return;
+      const min = this.config.fontSize + 2 * BOX_PADDING;
+      const width = Math.min(this.width, Math.max(min, node.width()));
+      const height = Math.min(this.height, Math.max(min, node.height()));
+      const text = new Konva.Text({
+        x: Math.min(node.x(), this.width - width), y: Math.min(node.y(), this.height - height),
+        width, height, padding: BOX_PADDING, wrap: "char", text: "", lineHeight: 1,
+        fontSize: this.config.fontSize, fontStyle: "600", fill: this.config.color,
+        fontFamily: resolveFontStack(this.config.fontFamily), __tool: "text", __textBox: true,
+      });
+      this.styleText(text);
+      this.bindTextBox(text);
+      this.layer.add(text);
+      this.spawnTextInput(text, true);
+      return;
+    }
     if (node instanceof Konva.Rect && node.width() < 2 && node.height() < 2) {
       node.destroy();
       return;
@@ -1071,47 +1133,108 @@ export class AnnotationEditor {
     this.onShapeEnd?.();
   }
 
-  private spawnTextInput(x: number, y: number) {
-    const container = this.stage.container();
-    const wrapper = document.createElement("div");
-    Object.assign(wrapper.style, {
-      position: "absolute", left: `${x}px`, top: `${y}px`, zIndex: "10",
+  private bindTextBox(node: Konva.Text) {
+    node.on("transform", () => {
+      // Transformer 默认改变缩放比例。把比例折回框的宽高，让文字重新排版。
+      const width = node.width() * node.scaleX();
+      const height = node.height() * node.scaleY();
+      node.setAttrs({ scaleX: 1, scaleY: 1, width, height });
+      if (this.activeText === node) this.positionTextInput(node);
     });
+  }
+
+  private positionTextInput(node: Konva.Text) {
+    const ta = this.textInput;
+    if (!ta) return;
+    // 输入框内缩，给画布上的边框和八个控制点留出鼠标命中区。
+    const inset = 3;
+    Object.assign(ta.style, {
+      transform: `translate(${node.x()}px, ${node.y()}px) rotate(${node.rotation()}deg) translate(${inset}px, ${inset}px)`,
+      width: `${node.width() - 2 * inset}px`, height: `${node.height() - 2 * inset}px`,
+      padding: `${node.padding() - inset}px`,
+    });
+    this.checkTextOverflow();
+  }
+
+  private checkTextOverflow() {
+    if (this.overflowFrame) return;
+    this.overflowFrame = requestAnimationFrame(() => {
+      this.overflowFrame = 0;
+      const ta = this.textInput, node = this.activeText;
+      if (!ta || !node || ta.scrollHeight <= ta.clientHeight) {
+        this.overflowHint?.remove();
+        this.overflowHint = null;
+        return;
+      }
+      if (!this.overflowHint) {
+        const hint = document.createElement("div");
+        hint.setAttribute("role", "status");
+        hint.textContent = "文字超出范围，拖大文本框以显示全部";
+        Object.assign(hint.style, {
+          position: "absolute", left: "0", top: "0", pointerEvents: "none", zIndex: "11",
+          color: "#fff", background: "#30343b", borderRadius: "4px", padding: "3px 7px",
+          font: "12px/18px system-ui", whiteSpace: "nowrap",
+        });
+        this.stage.container().appendChild(hint);
+        this.overflowHint = hint;
+      }
+      const x = Math.max(0, Math.min(node.x(), this.width - 220));
+      const y = node.y() >= 58 ? node.y() - 56 : Math.min(this.height - 24, node.y() + node.height() + 8);
+      this.overflowHint.style.transform = `translate(${x}px, ${y}px)`;
+    });
+  }
+
+  private removeTextInput() {
+    cancelAnimationFrame(this.overflowFrame);
+    this.overflowFrame = 0;
+    this.overflowHint?.remove();
+    this.overflowHint = null;
+    const ta = this.textInput;
+    this.textInput = null;
+    ta?.remove();
+  }
+
+  private spawnTextInput(node: Konva.Text, isNew: boolean) {
+    if (this.textInput) return;
+    this.activeText = node;
+    this.selectShape(node);
+    node.draggable(false);
+    node.opacity(0);
     const ta = document.createElement("textarea");
     this.textInput = ta;
     ta.dataset.annotationInput = "true";
+    ta.setAttribute("aria-label", "标注文字");
+    ta.value = node.text();
+    ta.spellcheck = false;
+    this.styleInput(ta, node);
     Object.assign(ta.style, {
-      background: "transparent", border: "none", outline: "none",
-      color: this.config.color,
-      font: `600 ${this.config.fontSize}px ${resolveFontStack(this.config.fontFamily)}`,
-      resize: "none", overflow: "hidden",
-      minWidth: "120px", minHeight: "28px", whiteSpace: "pre",
+      position: "absolute", left: "0", top: "0", zIndex: "10", transformOrigin: "0 0",
+      boxSizing: "border-box", margin: "0", border: "none", outline: "none", resize: "none",
+      whiteSpace: "pre-wrap", wordBreak: "break-all", lineBreak: "anywhere",
+      overflowX: "hidden", overflowY: "auto", scrollbarWidth: "none", cursor: "text",
     });
-    wrapper.appendChild(ta);
-    this.styleInput(ta);
-    container.appendChild(wrapper);
-    ta.focus();
-    const commit = () => {
-      if (!wrapper.isConnected) return;
-      this.textInput = null;
-      const text = ta.value.trim();
-      wrapper.remove();
-      if (!text) return;
-      const node = new Konva.Text({
-        x, y, text,
-        fill: this.config.color,
-        fontSize: this.config.fontSize,
-        fontStyle: "600",
-        fontFamily: resolveFontStack(this.config.fontFamily),
-        __tool: "text",
-        draggable: true,
-      });
-      this.styleText(node);
-      this.activeText = node;
-      this.layer.add(node);
-      this.records.push({ node, kind: "add" });
-      this.redoStack = [];
-      this.onShapeEnd?.();
+    this.positionTextInput(node);
+    this.stage.container().appendChild(ta);
+    ta.addEventListener("input", () => this.checkTextOverflow());
+    ta.addEventListener("mousedown", ev => ev.stopPropagation());
+    const finish = (cancel: boolean) => {
+      if (this.textInput !== ta) return;
+      this.removeTextInput();
+      node.opacity(1);
+      if (cancel || !ta.value.trim()) {
+        this.clearSelection();
+        if (isNew) node.destroy();
+        this.activeText = null;
+      } else {
+        const before = node.text();
+        node.text(ta.value);
+        node.draggable(true);
+        if (isNew || before !== ta.value) {
+          this.records.push(isNew ? { node, kind: "add" } : { node, kind: "editText", before, after: ta.value });
+          this.redoStack = [];
+          this.onShapeEnd?.();
+        }
+      }
       this.layer.batchDraw();
     };
     ta.addEventListener("keydown", (ev) => {
@@ -1119,14 +1242,14 @@ export class AnnotationEditor {
       if (ev.isComposing) return;
       if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
-        commit();
+        finish(false);
       } else if (ev.key === "Escape") {
-        this.textInput = null;
-        ta.removeEventListener("blur", commit);
-        wrapper.remove();
+        ev.preventDefault();
+        finish(true);
       }
     });
-    ta.addEventListener("blur", commit);
+    ta.addEventListener("blur", () => finish(false));
+    ta.focus({ preventScroll: true });
   }
 
   // ---- 撤销/重做(命令语义:add 显示↔隐藏;del 隐藏↔显示;隐藏节点不导出) ----
@@ -1136,6 +1259,7 @@ export class AnnotationEditor {
   }
 
   clearShapes() {
+    this.textInput?.blur();
     const nodes = this.visibleShapes();
     if (!nodes.length) return;
     this.clearSelection();
@@ -1146,11 +1270,13 @@ export class AnnotationEditor {
   }
 
   undo() {
+    this.textInput?.blur();
     this.activeText = null;
     this.clearSelection();
     const rec = this.records.pop();
     if (!rec) return;
     if (rec.kind === "clear") rec.nodes.forEach(node => node.show());
+    else if (rec.kind === "editText") rec.node.text(rec.before);
     else if (rec.kind === "add") rec.node.hide();
     else rec.node.show();
     this.redoStack.push(rec);
@@ -1160,9 +1286,11 @@ export class AnnotationEditor {
   }
 
   redo() {
+    this.textInput?.blur();
     const rec = this.redoStack.pop();
     if (!rec) return;
     if (rec.kind === "clear") rec.nodes.forEach(node => node.hide());
+    else if (rec.kind === "editText") rec.node.text(rec.after);
     else if (rec.kind === "add") rec.node.show();
     else rec.node.hide();
     this.records.push(rec);
@@ -1222,7 +1350,10 @@ export class AnnotationEditor {
             }
           }
         }
-        if (tmp instanceof Konva.Text) this.attachTextBackground(tmp);
+        if (tmp instanceof Konva.Text) {
+          this.attachTextBackground(tmp);
+          if (tmp.getAttr("__textBox")) this.bindTextBox(tmp);
+        }
         if (tmp instanceof Konva.Shape && tmp.getAttr("__tool") === "blur") {
           const intensity = tmp.getAttr("__blurIntensity") ?? 10;
           const pattern = tmp.getAttr("__blurMode") === "gaussian"
@@ -1254,8 +1385,7 @@ export class AnnotationEditor {
   }
 
   destroy() {
-    this.textInput?.parentElement?.remove();
-    this.textInput = null;
+    this.removeTextInput();
     this.activeText = null;
     this.stage.destroy();
   }

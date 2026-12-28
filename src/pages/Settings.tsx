@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
@@ -15,7 +15,7 @@ import {
   syncGetState, syncPairCreate, syncPairConfirm, syncTestConnection,
   syncRemoveDevice, syncRenameDevice, syncDevicesRefresh, syncPairRevoke,
   listUserProcesses, pickFolder,
-  remoteClients, remoteClipboardStatus, launchRemoteClient, type RemoteClient, type RemoteClipboardStatus,
+  remoteClipboardStatus, launchRemoteClient, type RemoteClient, type RemoteClipboardStatus,
   checkUpdate as checkUpdateApi, downloadUpdate, updateDownloadState,
   cancelUpdateDownload, runUpdateInstaller, updateCheckState,
   type SettingsDto, type SettingsPatch, type HistoryStats,
@@ -944,12 +944,12 @@ function QuickActionSettings({ actions, onSave }: {
   );
 }
 
-function RemoteClipboardRow({ client, name, isolated, onChange }: {
-  client: RemoteClient;
-  name: string;
+function UuClipboardRow({ isolated, onChange }: {
   isolated: boolean;
   onChange: (checked: boolean) => Promise<void>;
 }) {
+  const client = "uu";
+  const name = "UU 远程";
   const [status, setStatus] = useState<RemoteClipboardStatus | "checking">("checking");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -1003,13 +1003,12 @@ function RemoteClipboardRow({ client, name, isolated, onChange }: {
 
   const descriptions = {
     checking: "正在检测主控端…",
-    missing: client === "uu" ? "未找到主控端，请检查 UU 远程安装目录" : "默认安装目录中未找到主控端",
-    ready: isolated ? (client === "uu" ? "无法确认剪贴板隔离时会取消启动" : "受限启动后会检查主控端的剪贴板权限") : "从 NexClip 启动时保留剪贴板权限",
+    missing: "未找到主控端，请检查 UU 远程安装目录",
+    ready: isolated ? "无法确认剪贴板隔离时会取消启动" : "从 NexClip 启动时保留剪贴板权限",
     running: "正在运行，暂时读不到主控端的剪贴板权限，请稍后刷新",
     starting: isolated ? "正在验证剪贴板权限并启动主控端…" : "正在启动主控端…",
     restricted: isolated ? "已确认：主控端无本机剪贴板访问权限" : "本次仍受限，下次从 NexClip 启动时恢复普通权限",
-    unrestricted: isolated ? "隔离未生效：主控端仍有本机剪贴板访问权限" +
-      (client === "uu" ? "。请结束远控后从 UU 托盘退出，再在此受限启动" : "") : "主控端有本机剪贴板访问权限",
+    unrestricted: isolated ? "隔离未生效：主控端仍有本机剪贴板访问权限。请结束远控后从 UU 托盘退出，再在此受限启动" : "主控端有本机剪贴板访问权限",
   };
   const canStart = status === "ready" || status === "starting";
   const action = isolated ? "受限启动" : "普通启动";
@@ -1368,7 +1367,7 @@ function ClipboardSection({
       <Row title="启用剪贴板监听" desc="关闭后不再捕获新的复制内容">
         <Toggle checked={s.monitorEnabled} onChange={(v) => void patch({ monitorEnabled: v })} />
       </Row>
-      <Row title="过滤远程控制应用" desc="不记录 UU 远程、向日葵、ToDesk 等写入的内容，不限制其剪贴板权限">
+      <Row title="过滤剪贴板来源" desc="不记录 UU 远程和下方自定义进程写入的内容。此开关只影响历史采集。">
         <Toggle checked={s.appFilterEnabled} onChange={(v) => void patch({ appFilterEnabled: v })} />
       </Row>
       <div className="settings-row custom-filter-row">
@@ -1417,21 +1416,15 @@ function ClipboardSection({
       </div>
       <SectionTitle>远控软件</SectionTitle>
       <div className="settings-group">
-        {remoteClients.map(({ id, name }) => (
-          <Fragment key={id}>
-            <RemoteClipboardRow client={id} name={name} isolated={s.remoteClipboardIsolation[id]}
-              onChange={(checked) => patch({ remoteClipboardIsolation: { ...s.remoteClipboardIsolation, [id]: checked } })} />
-            {id === "uu" && (
-              <Row title="UU 远程跟随 NexClip 启动"
-                desc={s.remoteClipboardIsolation.uu
-                  ? "下次启动 NexClip 时在后台受限启动 UU，隔离失败则取消启动。已运行时跳过。"
-                  : "下次启动 NexClip 时在后台普通启动 UU，允许访问本机剪贴板。已运行时跳过。"}>
-                <Switch size="small" aria-label="UU 远程跟随 NexClip 启动" checked={s.uuFollowStartup}
-                  onChange={checked => void patch({ uuFollowStartup: checked })} />
-              </Row>
-            )}
-          </Fragment>
-        ))}
+        <UuClipboardRow isolated={s.remoteClipboardIsolation.uu}
+          onChange={(uu) => patch({ remoteClipboardIsolation: { uu } })} />
+        <Row title="UU 远程跟随 NexClip 启动"
+          desc={s.remoteClipboardIsolation.uu
+            ? "下次启动 NexClip 时在后台受限启动 UU，隔离失败则取消启动。已运行时跳过。"
+            : "下次启动 NexClip 时在后台普通启动 UU，允许访问本机剪贴板。已运行时跳过。"}>
+          <Switch size="small" aria-label="UU 远程跟随 NexClip 启动" checked={s.uuFollowStartup}
+            onChange={checked => void patch({ uuFollowStartup: checked })} />
+        </Row>
       </div>
       <SectionTitle>行为</SectionTitle>
       <div className="settings-group">

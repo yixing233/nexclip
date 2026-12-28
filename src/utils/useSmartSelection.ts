@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { cursorPosition } from "@tauri-apps/api/window";
 import type { CaptureStartPayload, ScreenshotRect } from "../ipc/screenshot";
@@ -12,7 +12,7 @@ export function inside(rect: ScreenshotRect, p: Point) {
   return p.x >= rect.x && p.x < rect.x + rect.width && p.y >= rect.y && p.y < rect.y + rect.height;
 }
 
-function localPath(frame: CaptureStartPayload, bounds: Bounds[], point: Point) {
+function localPath(frame: CaptureStartPayload, bounds: Bounds[], point?: Point) {
   const { monitorX, monitorY, monitorWidth, monitorHeight, scaleFactor: scale } = frame;
   const result: ScreenshotRect[] = [];
   for (const [left, top, right, bottom] of bounds) {
@@ -23,13 +23,16 @@ function localPath(frame: CaptureStartPayload, bounds: Bounds[], point: Point) {
     if (Math.min(width, height) < SCREENSHOT_LAYOUT.minSelection * scale) continue;
     const rect = { x: x / scale, y: y / scale, width: width / scale, height: height / scale };
     const prev = result.at(-1);
-    if (inside(rect, point) && (!prev || prev.x !== rect.x || prev.y !== rect.y
+    if ((!point || inside(rect, point)) && (!prev || prev.x !== rect.x || prev.y !== rect.y
         || prev.width !== rect.width || prev.height !== rect.height)) result.push(rect);
   }
   return result;
 }
 
 export function useSmartSelection(frame: CaptureStartPayload | null) {
+  // 一次换算当前屏幕上按 Z 序排列的窗口。鼠标移动时无需等待 IPC。
+  const windows = useMemo(() => frame ? localPath(frame, frame.windows.map(
+    ({ x, y, width, height }) => [x, y, x + width, y + height])) : [], [frame]);
   const [hit, setHit] = useState<SmartSelection | null>(null);
   const path = useRef<ScreenshotRect[]>([]);
   const offset = useRef(0);
@@ -63,11 +66,15 @@ export function useSmartSelection(frame: CaptureStartPayload | null) {
     offset.current = 0;
     const seq = ++sequence.current;
     window.clearTimeout(timer.current);
-    // 先用仍包含光标的父级过渡，不能继续高亮已离开的按钮。
-    if (path.current.length) {
+    const root = windows.find(r => inside(r, point));
+    if (windows.length && root !== path.current[0]) {
+      path.current = root ? [root] : [];
+      show();
+    } else if (path.current.length) {
       path.current = path.current.filter(r => inside(r, point));
       if (hit?.rect !== path.current.at(-1)) show();
     }
+    if (windows.length && !root) return;
     let resolved = false;
     const probe = async (detailed: boolean) => {
       try {
@@ -79,19 +86,32 @@ export function useSmartSelection(frame: CaptureStartPayload | null) {
         if (sequence.current !== seq || resolved) return;
         if (detailed) resolved = true;
         const next = localPath(frame, result ?? [], point);
+        if (root) {
+          // 前台窗口在冻结后切换、移动或消失，不能让实时探测覆盖冻结时的窗口。
+          const live = next[0];
+          if (!live || live.x !== root.x || live.y !== root.y || live.width !== root.width
+              || live.height !== root.height) return;
+          next[0] = root;
+        }
         if (!detailed && next.length && path.current.length && hit && inside(hit.rect, point)) return;
         path.current = next;
         show();
       } catch { /* 保留可用的系统窗口边界，手动拖动始终可用。 */ }
     };
-    // 移动过程中仅查原生窗口；光标稍停再探测无独立 HWND 的控件。
+    // 只有枚举失败时才在移动中发起原生查询。光标停稳后再查控件。
     const now = performance.now();
-    if (now - lastNative.current >= 40) {
+    if (!root && now - lastNative.current >= 40) {
       lastNative.current = now;
       void probe(false);
     }
     timer.current = window.setTimeout(() => void probe(true), 45);
-  }, [frame, hit, show]);
+  }, [frame, windows, hit, show]);
+
+  const at = (point: Point): SmartSelection | undefined => {
+    const root = windows.find(r => inside(r, point));
+    if (hit && inside(hit.rect, point) && (!windows.length || root === path.current[0])) return hit;
+    return root && { rect: root, level: 0, count: 1 };
+  };
 
   const wheel = (point: Point, delta: number) => {
     if (!frame || !delta) return;
@@ -117,5 +137,5 @@ export function useSmartSelection(frame: CaptureStartPayload | null) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [frame, clear]);
 
-  return { hit: frame ? hit : null, move, wheel, clear };
+  return { hit: frame ? hit : null, at, move, wheel, clear };
 }

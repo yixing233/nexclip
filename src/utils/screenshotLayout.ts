@@ -29,7 +29,7 @@ export const SCREENSHOT_LAYOUT = {
   margin: 8,
   minSelection: 4,
   actionRailWidth: 44,
-  actionRailHeight: 341, // 9 个按钮、1 个分隔条，加间距和边框内边距
+  actionRailHeight: 377, // 10 个按钮、1 个分隔条，加间距和边框内边距
   actionPanelGap: 6,
   actionPanelMaxWidth: 260,
   annotationMaxWidth: 560,
@@ -142,54 +142,24 @@ interface AnnotationInterval {
   right: number;
 }
 
-interface AnnotationPlacement {
-  x: number;
-  maxWidth: number;
-  anchored: boolean;
-}
-
 const ANNOTATION_ANCHOR_MIN_WIDTH = 96;
-
-function placeInInterval(
-  interval: AnnotationInterval,
-  anchorX: number,
-  preferredWidth: number,
-): AnnotationPlacement {
-  const intervalWidth = intersectionWidth(interval.left, interval.right);
-  if (anchorX >= interval.left && anchorX <= interval.right) {
-    return {
-      x: anchorX,
-      maxWidth: Math.min(preferredWidth, Math.max(0, interval.right - anchorX)),
-      anchored: true,
-    };
-  }
-  if (anchorX < interval.left) {
-    return {
-      x: interval.left,
-      maxWidth: Math.min(preferredWidth, intervalWidth),
-      anchored: false,
-    };
-  }
-  const width = Math.min(preferredWidth, intervalWidth);
-  return {
-    x: Math.max(interval.left, interval.right - width),
-    maxWidth: width,
-    anchored: false,
-  };
-}
 
 function chooseAnnotationPlacement(
   intervals: AnnotationInterval[],
   anchorX: number,
   preferredWidth: number,
-): AnnotationPlacement {
-  const placements = intervals.map((interval) => placeInInterval(interval, anchorX, preferredWidth));
-  const anchored = placements
-    .filter((placement) => placement.anchored && placement.maxWidth >= ANNOTATION_ANCHOR_MIN_WIDTH)
-    .sort((a, b) => b.maxWidth - a.maxWidth);
-  if (anchored.length > 0) return anchored[0];
-  return [...placements].sort((a, b) => b.maxWidth - a.maxWidth)[0]
-    ?? { x: anchorX, maxWidth: 0, anchored: true };
+) {
+  // 先用整个空隙放下横栏，再将起点尽量贴近选区左边。右侧受阻时整排向左平移。
+  let best = { x: anchorX, maxWidth: 0 };
+  for (const { left, right } of intervals) {
+    const maxWidth = Math.min(preferredWidth, intersectionWidth(left, right));
+    const x = clamp(anchorX, left, right - maxWidth);
+    if (maxWidth > best.maxWidth
+      || (maxWidth === best.maxWidth && Math.abs(x - anchorX) < Math.abs(best.x - anchorX))) {
+      best = { x, maxWidth };
+    }
+  }
+  return best;
 }
 
 /**
@@ -207,7 +177,7 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
   const gap = SCREENSHOT_LAYOUT.gap;
   const preferredWidth = Math.max(
     SCREENSHOT_LAYOUT.annotationScrollBreakpoint,
-    input.annotationPreferredWidth ?? SCREENSHOT_LAYOUT.annotationMaxWidth,
+    input.annotationPreferredWidth ?? input.annotationSize.width,
   );
 
   const actionWidth = Math.max(0, input.actionSize.width);
@@ -293,15 +263,12 @@ export function computeScreenshotLayout(input: ScreenshotLayoutInput): Screensho
     { left, right: Math.min(right, selection.x - gap) },
     { left: Math.max(left, selection.x + selection.width + gap), right },
   ]).filter(slot => slot.right - slot.left >= ANNOTATION_ANCHOR_MIN_WIDTH) : [];
-  const placementResult = chooseAnnotationPlacement(sides.length ? sides : chosenIntervals, selection.x, preferredWidth);
-  const maxWidth = placementResult.maxWidth;
-  const occupiedWidth = maxWidth;
-  const annotationX = placementResult.x;
+  const { x, maxWidth } = chooseAnnotationPlacement(sides.length ? sides : chosenIntervals, selection.x, preferredWidth);
   const mode: "wrap" | "scroll" = maxWidth < input.annotationSize.width ? "scroll" : "wrap";
   const annotation: ScreenshotLayout["annotation"] = {
-    x: annotationX,
+    x,
     y: annotationY,
-    width: occupiedWidth,
+    width: maxWidth,
     height: annotationHeight,
     maxWidth,
     placement,
