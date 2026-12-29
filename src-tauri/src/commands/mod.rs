@@ -4033,7 +4033,7 @@ pub fn pin_show_context_menu(
     append(&item("copy", "复制图像", true, None)?)?;
     append(&item("save", "图像另存为…", true, None)?)?;
     append(&separator()?)?;
-    append(&check_item("tools", "显示工具条", tools_visible, None)?)?;
+    append(&check_item("tools", "编辑工具栏", tools_visible, None)?)?;
     append(&check_item("shadow", "窗口阴影", shadow_enabled, None)?)?;
     append(&check_item("topmost", "保持置顶", window.is_always_on_top().unwrap_or(true), None)?)?;
     if original_width.is_some() && !editing {
