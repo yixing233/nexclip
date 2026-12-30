@@ -174,6 +174,23 @@ pub(super) fn listener_window() -> HWND {
     HWND(LISTENER_WINDOW.load(Ordering::SeqCst) as *mut _)
 }
 
+// Only the latest local screenshot can be used. External clipboard owners always
+// go through the isolated reader, even if they advertise the screenshot format.
+static PENDING_SCREENSHOT: Mutex<Option<(u32, Vec<u8>)>> = Mutex::new(None);
+
+pub(super) fn queue_screenshot(seq: u32, png: Vec<u8>) {
+    if seq == 0 || MONITOR_TX.get().is_none() || png.len() as u64 > MAX_CLIPBOARD_HELPER_RESPONSE_BYTES {
+        return;
+    }
+    *PENDING_SCREENSHOT.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, png));
+    request_capture();
+}
+
+fn take_screenshot(seq: u32) -> Option<Vec<u8>> {
+    PENDING_SCREENSHOT.lock().unwrap_or_else(|p| p.into_inner())
+        .take_if(|(written, _)| *written == seq).map(|(_, png)| png)
+}
+
 fn request_capture() {
     // 远控端可能连续发送大量通知。只保留一次唤醒，消费时再取最新序列号。
     if let Some(tx) = MONITOR_TX.get() {
@@ -419,6 +436,14 @@ fn run_capture_worker(
 ) {
     while rx.recv().is_ok() {
         let seq = unsafe { GetClipboardSequenceNumber() };
+        let local_screenshot = {
+            let mut pending = PENDING_SCREENSHOT.lock().unwrap_or_else(|p| p.into_inner());
+            if pending.as_ref().is_some_and(|(written, _)| *written != seq)
+                && unsafe { GetClipboardSequenceNumber() } == seq {
+                *pending = None;
+            }
+            pending.as_ref().is_some_and(|(written, _)| *written == seq)
+        };
         {
             let mut retries = CAPTURE_RETRIES.lock().unwrap_or_else(|p| p.into_inner());
             retries.retain(|retry_seq, _| *retry_seq == seq);
@@ -432,10 +457,13 @@ fn run_capture_worker(
             }
         }
         if seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst) {
+            take_screenshot(seq);
             continue;
         }
         // 序列号稳定后才捕获，连续复制时只取最后一次。
-        std::thread::sleep(std::time::Duration::from_millis(DEBOUNCE_MS));
+        if !local_screenshot {
+            std::thread::sleep(Duration::from_millis(DEBOUNCE_MS));
+        }
         if unsafe { GetClipboardSequenceNumber() } != seq
             || seq == LAST_CAPTURED_SEQ.load(Ordering::SeqCst)
         {
@@ -445,7 +473,7 @@ fn run_capture_worker(
             mark_captured(seq);
             continue;
         }
-        if is_busy() {
+        if !local_screenshot && is_busy() {
             // A fresh update may be the first sign that a long-held lock was released.
             // Let the watchdog confirm and requeue immediately, even during backoff.
             recheck_occupancy();
@@ -508,6 +536,7 @@ pub fn mark_captured(seq: u32) {
 }
 
 pub(crate) fn mark_captured_with_copy(seq: u32, copy: Option<CapturedCopy>) {
+    take_screenshot(seq);
     let mut recent = RECENT_COPY.lock().unwrap_or_else(|p| p.into_inner());
     if seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq {
         *recent = copy;
@@ -770,6 +799,14 @@ pub(crate) fn read_for_capture(
     if super::writer::marked_history_playback(owner) {
         return CaptureRead::Ignored;
     }
+    if owned_by_writer {
+        if let Some(png) = take_screenshot(seq) {
+            if unsafe { GetClipboardSequenceNumber() } != seq {
+                return CaptureRead::Retry;
+            }
+            return CaptureRead::Content { owner_path, data: (None, None, Vec::new(), Some(png)) };
+        }
+    }
     let data = match read_clipboard_via_helper(rich_text) {
         Ok(HelperRead::Content(data)) => data,
         Ok(HelperRead::Ignored) => return CaptureRead::Ignored,
@@ -1021,6 +1058,14 @@ mod contention_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_screenshot_is_single_use_and_bound_to_one_sequence() {
+        *PENDING_SCREENSHOT.lock().unwrap() = Some((103, vec![7, 8, 9]));
+        assert!(take_screenshot(102).is_none());
+        assert_eq!(take_screenshot(103), Some(vec![7, 8, 9]));
+        assert!(take_screenshot(103).is_none());
+    }
 
     #[test]
     fn replay_requires_recent_unowned_notification_without_copy_gesture() {

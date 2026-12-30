@@ -136,7 +136,7 @@ export default function ScreenOverlay() {
   const smart = useSmartSelection(phase === "crosshair" ? payload : null);
   const lastSelection = useRef<ScreenshotRect | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [magnifier, setMagnifier] = useState({ zoom: 8, grid: false });
+  const [magnifier, setMagnifier] = useState({ zoom: 8, grid: false, outputMaxEdge: 0 });
   const [tool, setTool] = useState<Tool | null>(null); // null=未开启标注
   const [annEditor, setAnnEditor] = useState<AnnotationEditor | null>(null);
   const [annSelection, setAnnSelection] = useState<AnnotationSelection | null>(null);
@@ -1313,6 +1313,7 @@ export default function ScreenOverlay() {
 
       {committed && sel && screenshotLayout && !picking && (
         <SelectionSize rect={sel} bounds={{ width: logicalSize.w, height: logicalSize.h }}
+          outputMaxEdge={magnifier.outputMaxEdge}
           scale={payload?.scaleFactor ?? 1} ratio={aspectRatio}
           avoid={colorTip ? [...obstacles, colorTip] : obstacles}
           onApply={(size, ratio) => {

@@ -34,7 +34,8 @@ async function openPage(pending = null, monitorId = 0) {
           return id;
         }
         if (cmd === "plugin:event|unlisten") { state.listeners.delete(args.eventId); return; }
-        if (cmd === "settings_get") return { themeMode: "light", iconLibrary: "lucide", hotkeyScreenshot: "F1" };
+        if (cmd === "settings_get") return { themeMode: "light", iconLibrary: "lucide", hotkeyScreenshot: "F1",
+          captureOptions: { zoom: 8, grid: false, outputMaxEdge: state.outputMaxEdge ?? 0 } };
         if (cmd === "screenshot_pending_start") {
           if (![...state.listeners.values()].some((item) => item.event === "screenshot:start")) {
             throw new Error("pending requested before the live listener was registered");
@@ -143,6 +144,15 @@ try {
     await page.mouse.down();
     await page.mouse.move(550, 390, { steps: 4 });
     await page.mouse.up();
+    const size = page.getByRole("button", { name: "设置截图尺寸" });
+    await size.waitFor({ timeout: 4000 });
+    assert.equal(await size.locator('[data-screenshot-part="output-size"]').count(), 0);
+    await page.evaluate(() => { fixture.outputMaxEdge = 225; fixture.emit("settings-changed", null); });
+    await size.getByText("输出 225 × 140 px").waitFor({ timeout: 4000 });
+    assert.match(await size.innerText(), /450 × 280 px/);
+    await page.evaluate(() => { fixture.outputMaxEdge = 0; fixture.emit("settings-changed", null); });
+    await size.locator('[data-screenshot-part="output-size"]').waitFor({ state: "detached", timeout: 4000 });
+    results.push("Output resolution changes preserve selection geometry and show the final pixel dimensions");
     await page.getByRole("button", { name: "长截图", exact: true }).click({ timeout: 4000 });
     await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "scroll_capture_start"));
     assert.equal(await page.evaluate(() => fixture.calls.find(c => c.cmd === "scroll_capture_start").args.revision), 8);

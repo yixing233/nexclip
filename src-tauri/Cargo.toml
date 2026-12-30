@@ -1,6 +1,6 @@
 [package]
 name = "nexclip-tauri"
-version = "2.0.8+3"
+version = "2.0.8+4"
 description = "NexClip clipboard manager (Tauri)"
 edition = "2021"
 
@@ -63,6 +63,7 @@ windows = { version = "0.58", features = [
     "Win32_System_WinRT",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_SystemServices",
+    "Win32_System_SystemInformation",
     "implement",
 ] }
 windows-core = "0.58"
@@ -82,7 +83,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fdeflate]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package.simd-adler32]
 opt-level = 3

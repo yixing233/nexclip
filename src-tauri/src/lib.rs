@@ -565,10 +565,7 @@ fn setup_tray(app: &AppHandle) {
                 let _ = app.emit_to("settings", "settings-navigate", "about");
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let source = app.state::<Arc<Mutex<AppState>>>().lock()
-                        .unwrap_or_else(|p| p.into_inner()).settings.update_source.clone();
-                    let result = update::check(&source, VERSION).await;
-                    let _ = app.emit("update-available", result);
+                    update::check_for_app(&app).await;
                 });
             }
             "settings" => show_settings_window(app),

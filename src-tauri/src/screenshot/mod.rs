@@ -647,20 +647,15 @@ pub fn quick_capture_screen(app: &AppHandle) {
         Ok(mut i) => { force_opaque(&mut i); i }
         Err(e) => return log::error!("快捷截屏失败: {e}"),
     };
-    if crate::capture_options(app).cursor {
+    let options = crate::capture_options(app);
+    if options.cursor {
         if let Some((icon, x, y)) = crate::platform::app_icon::cursor_image() {
             image::imageops::overlay(&mut img, &icon, (x - m.x().unwrap_or(0)) as i64, (y - m.y().unwrap_or(0)) as i64);
         }
     }
     let mid = monitor_at(cx, cy);
-    match encode_png(&img) {
-        Ok(png) => {
-            let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Screenshot { png, source_path },
-                5000,
-            );
-        }
-        Err(e) => return log::error!("快捷截屏编码失败: {e}"),
+    if let Err(e) = copy_image(img, source_path, options.output_max_edge) {
+        return log::error!("快捷截屏复制失败: {e}");
     }
     flash_overlay(app, mid, None);
 }
@@ -711,19 +706,14 @@ pub fn quick_capture_window(app: &AppHandle) {
         cropped.as_mut()[dst_start..dst_start + w as usize * 4]
             .copy_from_slice(&img.as_raw()[src_start..src_end]);
     }
-    if crate::capture_options(app).cursor {
+    let options = crate::capture_options(app);
+    if options.cursor {
         if let Some((icon, x, y)) = crate::platform::app_icon::cursor_image() {
             image::imageops::overlay(&mut cropped, &icon, (x - mx - x0 as i32) as i64, (y - my - y0 as i32) as i64);
         }
     }
-    match encode_png(&cropped) {
-        Ok(png) => {
-            let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Screenshot { png, source_path },
-                5000,
-            );
-        }
-        Err(e) => return log::error!("快捷截窗编码失败: {e}"),
+    if let Err(e) = copy_image(cropped, source_path, options.output_max_edge) {
+        return log::error!("快捷截窗复制失败: {e}");
     }
     let mid = monitor_at(cx, cy);
     let local = (x0 as i32, y0 as i32, w, h);
@@ -945,16 +935,8 @@ pub fn apply_corner_radius(img: &mut image::RgbaImage, radius: u32) {
     if r == 0 {
         return;
     }
-    for y in 0..h {
-        for x in 0..w {
-            // 每个角最多遍历 r×r 区域
-            let in_corner = (x < r && y < r)
-                || (x >= w - r && y < r)
-                || (x < r && y >= h - r)
-                || (x >= w - r && y >= h - r);
-            if !in_corner {
-                continue;
-            }
+    for y in (0..r).chain(h - r..h) {
+        for x in (0..r).chain(w - r..w) {
             // 角内圆心
             let (cx, cy) = if x < r && y < r {
                 (r, r)
@@ -978,6 +960,79 @@ pub fn apply_corner_radius(img: &mut image::RgbaImage, radius: u32) {
             }
         }
     }
+}
+
+/// Generate both clipboard formats from the same pixels before opening the clipboard.
+pub(crate) fn clipboard_payload(
+    rgba: &[u8], width: u32, height: u32, source_path: Option<String>,
+) -> Result<crate::platform::writer::WritePayload, String> {
+    use crate::platform::writer::{rgba_to_dib, WritePayload};
+    let (png, dib) = if rgba.len() >= 1024 * 1024 {
+        std::thread::scope(|scope| -> Result<_, String> {
+            let bitmap = std::thread::Builder::new().name("screenshot-dib".into())
+                .spawn_scoped(scope, || rgba_to_dib(rgba, width, height))
+                .map_err(|e| e.to_string())?;
+            let png = encode_rgba_png(rgba, width, height)?;
+            Ok((png, bitmap.join().map_err(|_| "位图生成失败")??))
+        })?
+    } else {
+        (encode_rgba_png(rgba, width, height)?, rgba_to_dib(rgba, width, height)?)
+    };
+    Ok(WritePayload::Screenshot { png, dib: Some(dib), source_path })
+}
+
+fn output_dimensions(w: u32, h: u32, limit: u32, scrolling: bool) -> (u32, u32) {
+    let edge = if scrolling { w } else { w.max(h) };
+    if limit == 0 || edge <= limit {
+        return (w, h);
+    }
+    let scale = |n: u32| {
+        let rounded = (u64::from(n) * u64::from(limit) + u64::from(edge / 2)) / u64::from(edge);
+        rounded.max(1) as u32
+    };
+    (scale(w), scale(h))
+}
+
+// DynamicImage dispatches into the optimized image crate even in debug builds.
+fn resize_output(img: &image::DynamicImage, w: u32, h: u32) -> image::RgbaImage {
+    // thumbnail_exact sums each block in u32. Very small custom sizes can overflow it.
+    let block = u64::from(img.width() / w) * u64::from(img.height() / h);
+    if img.width().is_multiple_of(w) && img.height().is_multiple_of(h)
+        && block <= u64::from(u32::MAX / 256)
+    {
+        img.thumbnail_exact(w, h).into_rgba8()
+    } else {
+        img.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgba8()
+    }
+}
+
+pub(crate) fn output_image(img: image::RgbaImage, limit: u32) -> image::RgbaImage {
+    let (w, h) = output_dimensions(img.width(), img.height(), limit, false);
+    if img.dimensions() == (w, h) {
+        return img;
+    }
+    resize_output(&image::DynamicImage::ImageRgba8(img), w, h)
+}
+
+pub(crate) fn copy_image(img: image::RgbaImage, source_path: Option<String>, limit: u32) -> Result<(), String> {
+    let img = output_image(img, limit);
+    let payload = clipboard_payload(&img, img.width(), img.height(), source_path)?;
+    drop(img);
+    crate::platform::writer::submit(payload, 5000)
+}
+
+pub(crate) fn unedited_full_frame(
+    monitor_id: u32, x: f64, y: f64, width: f64, height: f64, limit: u32,
+) -> Option<(FrozenFrame, Arc<Vec<u8>>)> {
+    let session = SESSION.lock().unwrap_or_else(|p| p.into_inner());
+    let session = session.as_ref()?;
+    let frame = session.frames.iter().find(|f| f.monitor_id == monitor_id)?;
+    if (limit > 0 && frame.width.max(frame.height) > limit)
+        || physical_crop_rect(frame, x, y, width, height) != (0, 0, frame.width, frame.height) {
+        return None;
+    }
+    let (_, png) = session.pngs.iter().find(|(id, _)| *id == monitor_id)?;
+    Some((frame.clone(), png.clone()))
 }
 
 /// 保存/贴图共用的编码 PNG(Fast 压缩,4K 提速一个数量级)。
@@ -1104,6 +1159,40 @@ mod tests {
         assert_eq!(monitor_for_point(&screens, -1, 1), 1);
         assert_eq!(monitor_for_point(&screens, 0, 1), 0);
         assert_eq!(monitor_for_point(&screens, -1, 2), 0);
+    }
+
+    #[test]
+    fn output_preserves_aspect_ratio_without_upscaling() {
+        assert_eq!(output_dimensions(3840, 2160, 0, false), (3840, 2160));
+        assert_eq!(output_dimensions(3840, 2160, 1920, false), (1920, 1080));
+        assert_eq!(output_dimensions(2160, 3840, 1920, false), (1080, 1920));
+        assert_eq!(output_dimensions(1000, 777, 500, false), (500, 389));
+        assert_eq!(output_dimensions(1, 10000, 512, false), (1, 512));
+        assert_eq!(output_dimensions(800, 12000, 1280, true), (800, 12000));
+        assert_eq!(output_dimensions(2400, 16000, 1200, true), (1200, 8000));
+        let img = image::RgbaImage::from_pixel(200, 120, image::Rgba([20, 80, 50, 255]));
+        let ptr = img.as_ptr();
+        let original = output_image(img, 1920);
+        assert_eq!(ptr, original.as_ptr());
+        let reduced = output_image(original, 100);
+        assert_eq!(reduced.dimensions(), (100, 60));
+        assert_eq!(reduced.get_pixel(50, 30).0, [20, 80, 50, 255]);
+        let custom = output_image(reduced, 73);
+        assert_eq!(custom.dimensions(), (73, 44));
+        assert_eq!(custom.get_pixel(12, 7).0, [20, 80, 50, 255]);
+    }
+
+    #[test]
+    fn rounded_screenshot_keeps_center_and_symmetric_edges() {
+        let mut img = image::RgbaImage::from_pixel(103, 51, image::Rgba([1, 2, 3, 200]));
+        apply_corner_radius(&mut img, 10);
+        for (x, y) in [(0, 0), (102, 0), (0, 50), (102, 50)] {
+            assert_eq!(img.get_pixel(x, y)[3], 0);
+        }
+        assert_eq!(img.get_pixel(50, 0)[3], 200);
+        assert_eq!(img.get_pixel(0, 25)[3], 200);
+        assert_eq!(img.get_pixel(52, 33)[3], 200);
+        assert!((1..200).contains(&img.get_pixel(6, 0)[3]));
     }
 
     #[test]

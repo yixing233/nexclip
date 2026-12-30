@@ -18,7 +18,7 @@ export interface SettingsDto {
   hotkeyPin: string;
   hotkeyAnnotation: string;
   screenshotEnabled: boolean;
-  captureOptions: { cursor: boolean; excludedApps: string[]; pinCorner: string; zoom: number; grid: boolean };
+  captureOptions: { cursor: boolean; outputMaxEdge: number; excludedApps: string[]; pinCorner: string; zoom: number; grid: boolean };
   screenshotSaveDir: string;
   ocrEngine: string;
   themeMode: "light" | "dark" | "system";
@@ -48,6 +48,7 @@ export interface SettingsDto {
   startMinimized: boolean;
   closeToTray: boolean;
   autoCheckUpdate: boolean;
+  autoInstallUpdate: boolean;
   updateSource: "github" | "direct";
   resolvedStorageDir: string;
 }
@@ -148,16 +149,19 @@ export function updateCheckState(): Promise<UpdateResult | null> {
 
 /// 更新下载进度(事件 update-download-progress 载荷)
 export interface DownloadProgress {
+  version: string;
+  sha256: string;
+  phase: "downloading" | "ready" | "cancelled" | "failed" | "installing" | "installFailed";
+  installedCopy: boolean;
+  directory: string | null;
   downloaded: number;
-  total: number | null;
-  /** 0-100;total 未知时为 -1 */
+  total: number;
   percent: number;
-  done: boolean;
   error: string | null;
 }
 
-export async function downloadUpdate(url: string, sha256: string | null): Promise<string> {
-  return invoke<string>("download_update", { url, sha256 });
+export function downloadUpdate(version: string): Promise<void> {
+  return invoke("download_update", { version });
 }
 
 export async function updateDownloadState(): Promise<DownloadProgress | null> {
@@ -168,8 +172,8 @@ export function cancelUpdateDownload(): Promise<void> {
   return invoke("cancel_update_download");
 }
 
-export async function runUpdateInstaller(path: string): Promise<void> {
-  await invoke("run_update_installer", { path });
+export function runUpdateInstaller(version: string): Promise<void> {
+  return invoke("run_update_installer", { version });
 }
 
 /// 设备"最后在线"文案,与旧版 LastSeenText 一致

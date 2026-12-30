@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版 **2.0.8.3**，适用于 Windows x64。
-[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.8.3_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.8.3.md)
+当前正式版 **2.0.8.4**，适用于 Windows x64。
+[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.8.4_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.8.4.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -29,9 +29,11 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
   - 选择「文字」后拖出文本框，按 `Shift+Enter` 换行，按 `Enter` 确认，双击文字可重新编辑。输入时按 `Esc` 取消本次编辑。
 - **智能直达 (SmartAction)**：链接 / 网盘 / 色值 / 本地路径 / 提取码识别与一键直达。
 - **拼音与全文检索**：拼音首字母与全拼模糊搜索历史记录。
-- **应用内更新**：双通道更新检查（GitHub Releases / 直连服务器），下载进度事件、SHA-256 校验、一键安装。
+- **应用内更新**：自动检查签名清单、后台下载、SHA-256 校验，空闲时原地更新并重启。
 
 ### 截图快捷键
+
+“设置 → 截图 → 截图输出分辨率”默认保留原始像素，可选择长边上限或输入 1–32768 像素。复制和保存时等比缩小，滚动长图按宽度缩小。截图生成的贴图沿用创建时的输出设置，标注编辑、取色和 OCR 始终使用原图。
 
 选区、整屏和活动窗口截图优先处理已注册的按键组合，同时保留 Windows 系统热键作为后备。长按只触发一次。关闭「启用截图」会释放这三个快捷键；如需把按键留给某个软件，在「设置 → 截图 → 忽略快捷键的应用」添加它的进程名。
 
@@ -135,6 +137,8 @@ src-tauri/            # Rust 后端
 
 新版客户端只读取官方签名的 `stable-windowsTauri.json`，不依赖剪贴板服务器地址。下载默认优先使用 R2，其次为原站和 GitHub。
 
+“设置 → 通用”可控制自动下载和空闲安装。默认收起窗口且电脑空闲 5 分钟后，已安装的客户端通过 NSIS `/UPDATE` 原地升级并在后台重启，保留配置、历史和快捷方式。截图、标注、贴图、文件传输和 OCR 引擎下载期间会推迟更新。“设置 → 关于”可取消下载、查看进度或立即更新。开发版和独立副本不自动安装。
+
 ### 发布直连通道
 
 GitHub Release 发布后，还需要将同一安装包同步到直连服务器。将安装包归档到
@@ -143,7 +147,7 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.8.3
+node scripts/publish-direct.mjs --publish 2.0.8.4
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换

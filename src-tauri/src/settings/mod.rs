@@ -39,6 +39,8 @@ pub(crate) fn normalize_entry_quick_actions(actions: Vec<String>) -> Vec<String>
 #[serde(default, rename_all = "camelCase")]
 pub struct CaptureOptions {
     pub cursor: bool,
+    /// Maximum output edge in physical pixels. Zero keeps the original size.
+    pub output_max_edge: u32,
     pub excluded_apps: Vec<String>,
     pub pin_corner: String,
     pub zoom: u8,
@@ -47,7 +49,7 @@ pub struct CaptureOptions {
 
 impl Default for CaptureOptions {
     fn default() -> Self {
-        Self { cursor: false, excluded_apps: vec![], pin_corner: String::new(), zoom: 8, grid: false }
+        Self { cursor: false, output_max_edge: 0, excluded_apps: vec![], pin_corner: String::new(), zoom: 8, grid: false }
     }
 }
 
@@ -93,6 +95,7 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// 启动时自动检查更新
     pub auto_check_update: bool,
+    pub auto_install_update: bool,
     /// github | direct
     pub update_source: String,
     pub monitor_enabled: bool,
@@ -177,6 +180,7 @@ impl Default for Settings {
             start_minimized: true,
             close_to_tray: true,
             auto_check_update: true,
+            auto_install_update: true,
             update_source: "direct".into(),
             monitor_enabled: true,
             sensitive_clear_enabled: false,
@@ -330,6 +334,8 @@ pub struct SettingsDto {
     close_to_tray: Option<bool>,
     #[serde(rename = "AutoCheckUpdate")]
     auto_check_update: Option<bool>,
+    #[serde(rename = "AutoInstallUpdate")]
+    auto_install_update: Option<bool>,
     #[serde(rename = "UpdateDownloadSource")]
     update_source: Option<String>,
     #[serde(rename = "MonitorEnabled")]
@@ -432,6 +438,7 @@ fn dto_to_settings(dto: SettingsDto, mut s: Settings) -> Settings {
     s.start_minimized = dto.start_minimized.unwrap_or(s.start_minimized);
     s.close_to_tray = dto.close_to_tray.unwrap_or(s.close_to_tray);
     s.auto_check_update = dto.auto_check_update.unwrap_or(s.auto_check_update);
+    s.auto_install_update = dto.auto_install_update.unwrap_or(s.auto_install_update);
     s.update_source = dto.update_source.unwrap_or(s.update_source);
     s.monitor_enabled = dto.monitor_enabled.unwrap_or(s.monitor_enabled);
     s.sensitive_clear_enabled = dto
@@ -538,6 +545,7 @@ fn settings_to_dto(s: &Settings) -> SettingsDto {
         start_minimized: Some(s.start_minimized),
         close_to_tray: Some(s.close_to_tray),
         auto_check_update: Some(s.auto_check_update),
+        auto_install_update: Some(s.auto_install_update),
         update_source: Some(s.update_source.clone()),
         monitor_enabled: Some(s.monitor_enabled),
         sensitive_clear_enabled: Some(s.sensitive_clear_enabled),
@@ -698,6 +706,33 @@ mod tests {
             SENSITIVE_CLEAR_DEFAULT_DELAY_SECONDS
         );
         assert!(!s.is_paired, "无令牌且无 IsPaired 标记 → 未配对");
+    }
+
+    #[test]
+    fn capture_resolution_defaults_to_native_and_roundtrips() {
+        let legacy = serde_json::from_str(r#"{"CaptureOptions":{"cursor":true}}"#).unwrap();
+        let mut settings = settings_from_dto(legacy);
+        assert_eq!(settings.capture_options.output_max_edge, 0);
+        settings.capture_options.output_max_edge = 1536;
+        let value = serde_json::to_value(settings_to_dto(&settings)).unwrap();
+        assert_eq!(value["CaptureOptions"]["outputMaxEdge"], 1536);
+        let saved = settings_from_dto(serde_json::from_value(value).unwrap());
+        assert!(saved.capture_options.cursor);
+        assert_eq!(saved.capture_options.output_max_edge, 1536);
+    }
+
+    #[test]
+    fn automatic_update_preferences_preserve_opt_out() {
+        let legacy = serde_json::from_str(r#"{"AutoCheckUpdate":false}"#).unwrap();
+        let mut settings = settings_from_dto(legacy);
+        assert!(!settings.auto_check_update);
+        assert!(settings.auto_install_update);
+        settings.auto_check_update = true;
+        settings.auto_install_update = false;
+        let saved = serde_json::to_value(settings_to_dto(&settings)).unwrap();
+        assert_eq!(saved["AutoInstallUpdate"], false);
+        let restored = settings_from_dto(serde_json::from_value(saved).unwrap());
+        assert!(restored.auto_check_update && !restored.auto_install_update);
     }
 
     #[test]

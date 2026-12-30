@@ -572,6 +572,7 @@ pub struct SettingsDto {
     pub start_minimized: bool,
     pub close_to_tray: bool,
     pub auto_check_update: bool,
+    pub auto_install_update: bool,
     pub update_source: String,
     /// 实际生效的数据目录(解析默认值后)
     pub resolved_storage_dir: String,
@@ -626,6 +627,7 @@ pub fn settings_get(state: State<SharedState>) -> Result<SettingsDto, String> {
         start_minimized: s.start_minimized,
         close_to_tray: s.close_to_tray,
         auto_check_update: s.auto_check_update,
+        auto_install_update: s.auto_install_update,
         update_source: s.update_source.clone(),
         resolved_storage_dir: settings::resolve_storage_dir(&s.storage_dir)
             .to_string_lossy()
@@ -679,6 +681,7 @@ pub struct SettingsPatch {
     pub start_minimized: Option<bool>,
     pub close_to_tray: Option<bool>,
     pub auto_check_update: Option<bool>,
+    pub auto_install_update: Option<bool>,
     pub update_source: Option<String>,
 }
 
@@ -727,6 +730,7 @@ impl Default for SettingsPatch {
             start_minimized: None,
             close_to_tray: None,
             auto_check_update: None,
+            auto_install_update: None,
             update_source: None,
         }
     }
@@ -779,6 +783,9 @@ pub fn settings_set(
     let crate::AppState { settings: current, history, sync_status: _ } = &mut *guard;
     let mut next = current.clone();
     if let Some(options) = patch.capture_options {
+        if options.output_max_edge > 32768 {
+            return Err("截图输出长边不能超过 32768 像素".into());
+        }
         next.capture_options = options;
     }
     if let Some(engine) = patch.ocr_engine {
@@ -950,6 +957,9 @@ pub fn settings_set(
     if let Some(v) = patch.auto_check_update {
         next.auto_check_update = v;
     }
+    if let Some(v) = patch.auto_install_update {
+        next.auto_install_update = v;
+    }
     if let Some(v) = patch.update_source {
         if ["github", "direct"].contains(&v.as_str()) {
             next.update_source = v;
@@ -986,6 +996,9 @@ pub fn settings_set(
         }
     }
 
+    let update_changed = current.auto_check_update != next.auto_check_update
+        || current.auto_install_update != next.auto_install_update;
+    let auto_download = next.auto_check_update;
     *current = next;
     if reconnect {
         crate::sync::engine::notify_settings_changed();
@@ -994,6 +1007,9 @@ pub fn settings_set(
     crate::platform::hotkey::set_excluded_apps(&current.capture_options.excluded_apps);
     // The tray reads the current preferences; release AppState before rebuilding it.
     drop(guard);
+    if update_changed {
+        crate::update::preferences_changed(auto_download);
+    }
     if reconnect {
         let _ = app.emit("history-refresh", ());
     }
@@ -1306,40 +1322,9 @@ pub fn devices_cached(state: State<SharedState>) -> Result<Vec<DeviceInfoDto>, S
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateResultDto {
-    pub success: bool,
-    pub has_update: bool,
-    pub current_version: String,
-    pub latest_version: String,
-    pub release_title: String,
-    pub release_notes: String,
-    pub release_url: String,
-    pub download_url: String,
-    pub sha256: Option<String>,
-    pub file_size: Option<i64>,
-    pub error_message: Option<String>,
-}
-
-/// 只读取官方签名清单，偏好设置决定安装包下载顺序。
 #[tauri::command]
-pub async fn check_update(state: State<'_, SharedState>) -> Result<UpdateResultDto, String> {
-    let source = state.lock().unwrap_or_else(|p| p.into_inner()).settings.update_source.clone();
-    let r = crate::update::check(&source, crate::VERSION).await;
-    Ok(UpdateResultDto {
-        success: r.success,
-        has_update: r.has_update,
-        current_version: r.current_version,
-        latest_version: r.latest_version,
-        release_title: r.release_title,
-        release_notes: r.release_notes,
-        release_url: r.release_url,
-        download_url: r.download_url,
-        sha256: r.sha256,
-        file_size: r.file_size,
-        error_message: r.error_message,
-    })
+pub async fn check_update(app: tauri::AppHandle) -> Result<crate::update::UpdateCheckResult, String> {
+    Ok(crate::update::check_for_app(&app).await)
 }
 
 #[tauri::command]
@@ -1347,18 +1332,9 @@ pub fn update_check_state() -> Option<crate::update::UpdateCheckResult> {
     crate::update::cached_result()
 }
 
-/// 内置下载更新:流式下载安装包到 %LOCALAPPDATA%/NexClip/updates,
-/// 进度经 "update-download-progress" 事件推送;完成后返回落盘路径。
 #[tauri::command]
-pub async fn download_update(
-    app: tauri::AppHandle,
-    url: String,
-    sha256: Option<String>,
-) -> Result<String, String> {
-    if url.trim().is_empty() || !url.starts_with("http") {
-        return Err("下载地址无效".into());
-    }
-    crate::update::download_installer(app, url, sha256).await
+pub async fn download_update(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    crate::update::download_installer(&app, &version, false).await
 }
 
 /// 查询当前下载状态(前端挂载时恢复进度用)。
@@ -1375,8 +1351,8 @@ pub fn cancel_update_download() {
 
 /// 启动已下载的安装包。
 #[tauri::command]
-pub fn run_update_installer(path: String) -> Result<(), String> {
-    crate::update::run_installer(&path)
+pub async fn run_update_installer(app: tauri::AppHandle, version: String) -> Result<(), String> {
+    crate::update::run_installer(&app, &version, false)
 }
 
 /// 显示并聚焦设置窗口(Rust 侧实现,避免前端 window API 的权限/时序问题)。
@@ -2301,6 +2277,7 @@ pub async fn download_transfer_file(
     file_id: String,
     file_name: String,
 ) -> Result<String, String> {
+    let _active = crate::sync::engine::FileDownload::begin();
     let local_path = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         guard.history.query_transfer_files().ok().and_then(|items| {
@@ -2524,7 +2501,20 @@ pub async fn screenshot_copy(
     adjustments: Option<crate::screenshot::Adjustments>,
     corner_radius: Option<u32>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let limit = crate::capture_options(&app).output_max_edge;
     tauri::async_runtime::spawn_blocking(move || {
+        let radius = corner_radius.unwrap_or(0);
+        if annotation_png.as_deref().is_none_or(str::is_empty) && adjustments.is_none() && radius == 0 {
+            if let Some((frame, png)) = crate::screenshot::unedited_full_frame(
+                monitor_id, rect.x, rect.y, rect.width, rect.height, limit,
+            ) {
+                let dib = crate::platform::writer::rgba_to_dib(&frame.rgba, frame.width, frame.height)?;
+                return crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot {
+                    png: png.as_ref().clone(), dib: Some(dib), source_path: frame.source_path,
+                }, 5000);
+            }
+        }
         let ann = annotation_png
             .as_deref()
             .and_then(|s| {
@@ -2540,13 +2530,13 @@ pub async fn screenshot_copy(
             &rect,
             ann.as_deref(),
             adjustments.as_ref(),
-            corner_radius.unwrap_or(0),
+            radius,
         )?;
-        let png = crate::screenshot::encode_png(&img)?;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png, source_path }, 5000)
+        crate::screenshot::copy_image(img, source_path, limit)
     })
     .await
     .map_err(|error| error.to_string())??;
+    log::info!("[截图计时] 确认到写入剪贴板: {:?}", started.elapsed());
     crate::screenshot::cancel(&app);
     Ok(())
 }
@@ -2611,22 +2601,16 @@ pub fn screenshot_save(
         adjustments.as_ref(),
         corner_radius.unwrap_or(0),
     )?;
-    let last_dir = {
+    let (last_dir, limit) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.settings.screenshot_save_dir.clone()
+        (guard.settings.screenshot_save_dir.clone(), guard.settings.capture_options.output_max_edge)
     };
     let Some(path) = save_png_dialog("NexClip", &last_dir)? else {
         return Ok(None); // 用户取消
     };
-    image::save_buffer_with_format(
-        &path,
-        img.as_raw(),
-        img.width(),
-        img.height(),
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|e| format!("保存失败: {e}"))?;
+    let output = crate::screenshot::output_image(img, limit);
+    let png = crate::screenshot::encode_png(&output)?;
+    std::fs::write(&path, png).map_err(|e| format!("保存失败: {e}"))?;
     // 记忆所选目录
     if let Some(dir) = std::path::Path::new(&path).parent() {
         let dir = dir.to_string_lossy().into_owned();
@@ -2715,7 +2699,7 @@ pub async fn screenshot_pin(
     // 先结束截图会话(恢复覆盖窗/键盘钩子),再创建贴图窗口
     crate::screenshot::cancel(&app);
 
-    set_pin_source(&pin_id, source_path);
+    set_pin_source(&pin_id, source_path, crate::capture_options(&app).output_max_edge);
     let result = spawn_pin_windows(&app, &pin_id, screen_pos, width, height);
     if result.is_err() {
         forget_pin_tools(&pin_id);
@@ -3155,7 +3139,7 @@ where
         .await
         .map_err(|error| format!("替换贴图任务失败: {error}"))??;
 
-    set_pin_source(&pin_id, None);
+    set_pin_source(&pin_id, None, 0);
     let new_size = fit_pin_size(current_bounds, image_w, image_h);
     pin.set_size(new_size)
         .map_err(|error| format!("调整贴图窗口尺寸失败: {error}"))?;
@@ -3360,6 +3344,8 @@ pub struct PinToolsState {
     presented_revision: Option<u64>,
     #[serde(skip)]
     source_path: Option<String>,
+    #[serde(skip)]
+    output_max_edge: u32,
 }
 
 static PIN_TOOLS_STATES: std::sync::LazyLock<
@@ -3370,9 +3356,11 @@ pub(crate) fn forget_pin_tools(pin_id: &str) {
     PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner()).remove(pin_id);
 }
 
-fn set_pin_source(pin_id: &str, source_path: Option<String>) {
+fn set_pin_source(pin_id: &str, source_path: Option<String>, output_max_edge: u32) {
     let mut states = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner());
-    states.entry(pin_id.to_owned()).or_default().source_path = source_path;
+    let state = states.entry(pin_id.to_owned()).or_default();
+    state.source_path = source_path;
+    state.output_max_edge = output_max_edge;
 }
 
 /// 前端先订阅事件再读取快照，覆盖工具窗首次加载时错过的显示请求。
@@ -4463,9 +4451,8 @@ pub async fn pin_copy(pin_id: String) -> Result<(), String> {
         }
         // 输出 = 原图 + 标注层合成
         let img = crate::screenshot::pin_composited(&pin_id)?;
-        let png = crate::screenshot::encode_png(&img)?;
-        let source_path = pin_tools_state(pin_id).source_path;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png, source_path }, 5000)
+        let state = pin_tools_state(pin_id);
+        crate::screenshot::copy_image(img, state.source_path, state.output_max_edge)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -4489,8 +4476,9 @@ pub fn pin_save(pin_id: String) -> Result<Option<String>, String> {
     let Some(dest) = save_png_dialog("NexClip", "")? else {
         return Ok(None);
     };
-    img.save_with_format(&dest, image::ImageFormat::Png)
-        .map_err(|e| format!("保存失败: {e}"))?;
+    let output = crate::screenshot::output_image(img, pin_tools_state(pin_id).output_max_edge);
+    let png = crate::screenshot::encode_png(&output)?;
+    std::fs::write(&dest, png).map_err(|e| format!("保存失败: {e}"))?;
     Ok(Some(dest))
 }
 
@@ -4503,11 +4491,13 @@ mod tests {
     fn pin_source_stays_with_its_image_and_is_not_exposed_to_the_toolbar() {
         let pin = uuid::Uuid::new_v4().to_string();
         let path = r"C:\Apps\Editor.exe";
-        set_pin_source(&pin, Some(path.into()));
+        set_pin_source(&pin, Some(path.into()), 1920);
         let state = pin_tools_state(pin.clone());
+        assert_eq!(state.output_max_edge, 1920);
         assert_eq!(state.source_path.as_deref(), Some(path));
         assert!(serde_json::to_value(state).unwrap().get("sourcePath").is_none());
-        set_pin_source(&pin, None);
+        set_pin_source(&pin, None, 0);
+        assert_eq!(pin_tools_state(pin.clone()).output_max_edge, 0);
         assert!(pin_tools_state(pin.clone()).source_path.is_none());
         forget_pin_tools(&pin);
         assert!(!PIN_TOOLS_STATES.lock().unwrap().contains_key(&pin));

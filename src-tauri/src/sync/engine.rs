@@ -7,7 +7,7 @@
 //! - DevicesChanged → GET /api/devices 刷新 devices_cache.json(与旧版同格式)。
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -112,6 +112,29 @@ static ACTIVE_TRANSFERS: OnceLock<Mutex<HashMap<String, TransferControl>>> = Onc
 
 fn active_transfers() -> &'static Mutex<HashMap<String, TransferControl>> {
     ACTIVE_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static FILE_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct FileDownload(());
+
+impl FileDownload {
+    pub fn begin() -> Self {
+        FILE_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
+        Self(())
+    }
+}
+
+impl Drop for FileDownload {
+    fn drop(&mut self) {
+        FILE_DOWNLOADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn has_active_transfers() -> bool {
+    FILE_DOWNLOADS.load(Ordering::Relaxed) != 0
+        || !active_transfers().lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        || super::local_transfer::has_active_offers()
 }
 
 pub fn begin_transfer(transfer_id: &str) -> TransferControl {

@@ -15,6 +15,7 @@ interface Props {
   rect: ScreenshotRect;
   bounds: LayoutSize;
   scale: number;
+  outputMaxEdge: number;
   ratio: number | null;
   avoid: ScreenshotRect[];
   onApply: (size: LayoutSize, ratio: number | null) => void;
@@ -22,12 +23,17 @@ interface Props {
 
 const format = (n: number, unit: string) => String(unit === "px" ? Math.round(n) : +n.toFixed(2));
 
-export default function SelectionSize({ rect, bounds, scale, ratio, avoid, onApply }: Props) {
+export default function SelectionSize({ rect, bounds, scale, outputMaxEdge, ratio, avoid, onApply }: Props) {
   const [open, setOpen] = useState(false);
   const badge = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLFormElement>(null);
   const widthInput = useRef<HTMLInputElement>(null);
-  const badgeRect = placeSizePanel(bounds, { width: 144, height: 22 }, rect, avoid);
+  const pxWidth = Math.round(rect.width * scale);
+  const pxHeight = Math.round(rect.height * scale);
+  const edge = Math.max(pxWidth, pxHeight);
+  const scaled = outputMaxEdge > 0 && edge > outputMaxEdge;
+  const output = (n: number) => Math.max(1, Math.round(n * outputMaxEdge / edge));
+  const badgeRect = placeSizePanel(bounds, { width: scaled ? 268 : 144, height: 22 }, rect, avoid);
   const [cardSize, setCardSize] = useState({ width: 264, height: 112 });
   const cardRect = open ? placeSizePanel(bounds, cardSize, rect, [...avoid, badgeRect], badgeRect) : null;
   useLayoutEffect(() => {
@@ -161,6 +167,7 @@ export default function SelectionSize({ rect, bounds, scale, ratio, avoid, onApp
         style={{ left: badgeRect.x, top: badgeRect.y }}>
         {ratio && <Icon name="link" size={12} />}
         {w} × {h} {unit}
+        {scaled && <span data-screenshot-part="output-size">输出 {output(pxWidth)} × {output(pxHeight)} px</span>}
         <Icon name="chevronDown" size={12} />
       </button>
     </>

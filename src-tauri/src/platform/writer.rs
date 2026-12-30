@@ -33,7 +33,7 @@ pub enum WritePayload {
     /// PNG 字节(同时写 PNG 与 CF_DIB 两种格式,最大化兼容)
     Image { png: Vec<u8> },
     /// 截图和贴图额外提供文件格式。同步和历史回放仍沿用 Image。
-    Screenshot { png: Vec<u8>, source_path: Option<String> },
+    Screenshot { png: Vec<u8>, dib: Option<Vec<u8>>, source_path: Option<String> },
 }
 
 /// 只有确认尚未打开剪贴板时，手动粘贴才可以选择直接输入。
@@ -218,7 +218,7 @@ fn spawn_writer(generation: u64) {
                 }
                 let job = { rx.lock().unwrap_or_else(|p| p.into_inner()).recv() };
                 match job {
-                    Ok(job) => {
+                    Ok(mut job) => {
                         if WRITER_GEN.load(Ordering::SeqCst) != generation {
                             if let Some(tx) = WRITER_TX.get() {
                                 let _ = tx.send(job);
@@ -228,7 +228,7 @@ fn spawn_writer(generation: u64) {
                         let result = if job.expired() {
                             Err("写入请求已过期".into())
                         } else {
-                            unsafe { write(&job) }
+                            unsafe { write(&mut job) }
                         };
                         let _ = job.reply.send(result);
                     }
@@ -335,9 +335,11 @@ pub(super) fn open_for_write(
     Ok(None)
 }
 
-unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
+unsafe fn write(job: &mut Job) -> Result<WriteOutcome, String> {
     // Filesystem checks and image decoding happen before taking the global clipboard lock.
-    let prepared = prepare(&job.payload)?;
+    let started = Instant::now();
+    let mut prepared = prepare(&mut job.payload)?;
+    let prepared_at = Instant::now();
     let guard = open_for_write(job.initial_seq, || job.expired())?;
     if job.expired() {
         return Err("写入请求已过期".into());
@@ -375,6 +377,17 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
         remember_screenshot_source(&job.payload, committed_seq);
     }
     let validation_seq = committed_sequence(written_seq, committed_seq, still_owned_by_writer);
+    if matches!(job.payload, WritePayload::Screenshot { .. }) && started.elapsed() >= Duration::from_millis(250) {
+        log::info!("[截图计时] 准备剪贴板: {:?}, 系统写入: {:?}", prepared_at - started, prepared_at.elapsed());
+    }
+    if still_owned_by_writer && !job.skip_capture && matches!(job.payload, WritePayload::Screenshot { .. }) {
+        // PNG is the first format. Only reuse it when Windows actually accepted it.
+        if let Some((format, png)) = prepared.first_mut() {
+            if IsClipboardFormatAvailable(*format).is_ok() {
+                monitor::queue_screenshot(validation_seq, std::mem::take(png));
+            }
+        }
+    }
     Ok(WriteOutcome::Written(validation_seq))
 }
 
@@ -555,11 +568,11 @@ pub(super) unsafe fn screenshot_format() -> u32 {
     register_format("NexClip.Screenshot.File")
 }
 
-fn clipboard_png(png: &[u8], dir: &std::path::Path) -> std::io::Result<String> {
-    use std::fs::{self, OpenOptions};
-    fs::create_dir_all(dir)?;
+fn clean_clipboard_images(dir: &std::path::Path) {
+    use std::fs;
     // 资源管理器异步读取文件。只清理本缓存中超过一天的旧副本。
-    for entry in fs::read_dir(dir)?.flatten() {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
         let path = entry.path();
         let Some(id) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("NexClip-")) else { continue };
         if path.extension().and_then(|s| s.to_str()) == Some("png")
@@ -570,6 +583,20 @@ fn clipboard_png(png: &[u8], dir: &std::path::Path) -> std::io::Result<String> {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+fn clipboard_png(png: &[u8], dir: &std::path::Path) -> std::io::Result<String> {
+    use std::fs::{self, OpenOptions};
+    fs::create_dir_all(dir)?;
+    static LAST_CLEAN: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST_CLEAN.lock().unwrap_or_else(|p| p.into_inner());
+    if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(3600)) {
+        let directory = dir.to_owned();
+        *last = Some(Instant::now());
+        let _ = std::thread::Builder::new().name("clipboard-image-cleanup".into())
+            .spawn(move || clean_clipboard_images(&directory));
+    }
+    drop(last);
     let path = dir.join(format!("NexClip-{}.png", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
     if let Err(error) = file.write_all(png) {
@@ -580,7 +607,7 @@ fn clipboard_png(png: &[u8], dir: &std::path::Path) -> std::io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
+fn prepare(payload: &mut WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
     match payload {
         WritePayload::Text { text, html } => {
             // CF_UNICODETEXT:UTF-16 + 终止符
@@ -611,21 +638,24 @@ fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
             }
             Ok(vec![(15, hdrop_bytes(&alive))])
         }
-        WritePayload::Image { png } | WritePayload::Screenshot { png, .. } => {
+        WritePayload::Image { png } => {
             let dib = png_to_dib(png)?;
-            let mut formats = vec![
-                (unsafe { register_format("PNG") }, png.clone()),
-                (8, dib),
-            ];
-            if matches!(payload, WritePayload::Screenshot { .. }) {
-                let dir = std::env::temp_dir().join("NexClip").join("clipboard-images");
-                match clipboard_png(png, &dir) {
-                    Ok(path) => {
-                        formats.push((unsafe { screenshot_format() }, vec![1]));
-                        formats.push((15, hdrop_bytes(&[path])));
-                    }
-                    Err(error) => log::warn!("无法生成临时 PNG，仅复制图片: {error}"),
+            Ok(vec![(unsafe { register_format("PNG") }, std::mem::take(png)), (8, dib)])
+        }
+        WritePayload::Screenshot { png, dib, .. } => {
+            let dib = match dib.take() {
+                Some(dib) => dib,
+                None => png_to_dib(png)?,
+            };
+            let dir = std::env::temp_dir().join("NexClip").join("clipboard-images");
+            let file = clipboard_png(png, &dir);
+            let mut formats = vec![(unsafe { register_format("PNG") }, std::mem::take(png)), (8, dib)];
+            match file {
+                Ok(path) => {
+                    formats.push((unsafe { screenshot_format() }, vec![1]));
+                    formats.push((15, hdrop_bytes(&[path])));
                 }
+                Err(error) => log::warn!("无法生成临时 PNG，仅复制图片: {error}"),
             }
             Ok(formats)
         }
@@ -695,9 +725,15 @@ fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
 
 /// PNG → CF_DIB(BITMAPINFOHEADER + BGRA 自底向上)。
 fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(png).map_err(|e| e.to_string())?;
-    let rgba = img.to_rgba8();
-    let (w, h) = (rgba.width() as i32, rgba.height() as i32);
+    let rgba = image::load_from_memory(png).map_err(|e| e.to_string())?.into_rgba8();
+    rgba_to_dib(&rgba, rgba.width(), rgba.height())
+}
+
+pub(crate) fn rgba_to_dib(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let size = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+    if rgba.is_empty() || size.map(|n| n as usize) != Some(rgba.len()) {
+        return Err("位图尺寸无效".into());
+    }
     // BITMAPINFOHEADER(40 字节) + 像素自底向上 BGRA
     let mut out = Vec::with_capacity(40 + rgba.len());
     out.extend_from_slice(&40u32.to_le_bytes());
@@ -706,20 +742,22 @@ fn png_to_dib(png: &[u8]) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&1u16.to_le_bytes()); // planes
     out.extend_from_slice(&32u16.to_le_bytes()); // bpp
     out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    out.extend_from_slice(&((w * h * 4) as u32).to_le_bytes()); // 图像大小
+    out.extend_from_slice(&(rgba.len() as u32).to_le_bytes()); // 图像大小
     out.extend_from_slice(&0i32.to_le_bytes()); // XPPM
     out.extend_from_slice(&0i32.to_le_bytes()); // YPPM
     out.extend_from_slice(&0u32.to_le_bytes()); // 颜色数
     out.extend_from_slice(&0u32.to_le_bytes()); // 重要颜色
-    let raw = rgba.as_raw();
-    for y in (0..h as usize).rev() {
-        for x in 0..w as usize {
-            let idx = y * w as usize * 4 + x * 4;
-            out.push(raw[idx + 2]); // B
-            out.push(raw[idx + 1]); // G
-            out.push(raw[idx]); // R
-            out.push(raw[idx + 3]); // A
-        }
+    for row in rgba.rchunks_exact(w as usize * 4) {
+        out.extend_from_slice(row);
+    }
+    let pixels = &mut out[40..];
+    let mut i = 0;
+    #[allow(clippy::manual_swap, reason = "Slice swap adds substantial per-pixel overhead in debug builds")]
+    while i < pixels.len() {
+        let red = pixels[i];
+        pixels[i] = pixels[i + 2];
+        pixels[i + 2] = red;
+        i += 4;
     }
     Ok(out)
 }
@@ -745,10 +783,51 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    fn take_clipboard_file(formats: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        assert_eq!(formats[3].0, 15);
+        let path: Vec<u16> = formats[3].1[20..].chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|v| *v != 0).collect();
+        let path = String::from_utf16(&path).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        png
+    }
+
+    #[test]
+    #[ignore = "Manual timing without modifying the system clipboard"]
+    fn benchmark_screenshot_formats() {
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x / 4) as u8, (y / 3) as u8, ((x ^ y) / 16) as u8, 255])
+            });
+            let start = Instant::now();
+            let png = crate::screenshot::encode_png(&img).unwrap();
+            let encode = start.elapsed();
+            let dib = rgba_to_dib(&img, w, h).unwrap();
+            eprintln!("{w}x{h} PNG={encode:?} DIB={:?}", start.elapsed() - encode);
+            assert_eq!(png_to_dib(&png).unwrap(), dib);
+            for limit in [1280, 1536] {
+                let copy = img.clone();
+                let started = Instant::now();
+                let reduced = crate::screenshot::output_image(copy, limit);
+                eprintln!("{w}x{h} resized to {:?} in {:?}", reduced.dimensions(), started.elapsed());
+            }
+            for _ in 0..3 {
+                let start = Instant::now();
+                let mut payload = crate::screenshot::clipboard_payload(&img, w, h, None).unwrap();
+                let encoded = start.elapsed();
+                let formats = prepare(&mut payload).unwrap();
+                let elapsed = start.elapsed();
+                eprintln!("{w}x{h} formats={encoded:?} prepare={:?} total={elapsed:?}", elapsed - encoded);
+                assert!(take_clipboard_file(&formats) == png);
+            }
+        }
+    }
+
     #[test]
     fn screenshot_source_follows_only_the_matching_writer_and_sequence() {
         let shot = |path: &str| WritePayload::Screenshot {
-            png: vec![], source_path: Some(path.to_string()),
+            png: vec![], dib: None, source_path: Some(path.to_string()),
         };
         let editor = r"C:\Apps\Editor.exe";
         let browser = r"C:\Apps\Browser.exe";
@@ -769,23 +848,33 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_dib_preserves_alpha_and_reverses_scanlines() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 128, 7, 8, 9, 0, 10, 11, 12, 32];
+        let dib = rgba_to_dib(&rgba, 2, 2).unwrap();
+        assert_eq!(&dib[40..], &[9, 8, 7, 0, 12, 11, 10, 32, 3, 2, 1, 255, 6, 5, 4, 128]);
+        assert!(rgba_to_dib(&rgba, 0, 2).is_err());
+        assert!(rgba_to_dib(&rgba, u32::MAX, 2).is_err());
+        assert!(rgba_to_dib(&rgba[..15], 2, 2).is_err());
+        let mut shot = crate::screenshot::clipboard_payload(&rgba, 2, 2, None).unwrap();
+        let formats = prepare(&mut shot).unwrap();
+        assert_eq!(formats[1].1, dib);
+        assert_eq!(image::load_from_memory(&formats[0].1).unwrap().into_rgba8().as_raw(), &rgba);
+        assert_eq!(take_clipboard_file(&formats), formats[0].1);
+    }
+
+    #[test]
     fn screenshot_provides_identical_png_file_and_bitmap() {
         let png = crate::screenshot::encode_png(&image::RgbaImage::new(3, 2)).unwrap();
-        let formats = prepare(&WritePayload::Screenshot {
-            png: png.clone(), source_path: Some(r"C:\Apps\Editor.exe".into()),
+        let formats = prepare(&mut WritePayload::Screenshot {
+            png: png.clone(), dib: None, source_path: Some(r"C:\Apps\Editor.exe".into()),
         }).unwrap();
         assert_eq!(formats.len(), 4);
         assert_eq!(formats[2].1, [1]);
         assert_eq!(formats[0].1, png);
         assert_eq!(formats[1].0, 8);
         assert_eq!(formats[2].0, unsafe { screenshot_format() });
-        assert_eq!(formats[3].0, 15);
-        let path: Vec<u16> = formats[3].1[20..].chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|v| *v != 0).collect();
-        let path = String::from_utf16(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), png);
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(prepare(&WritePayload::Image { png }).unwrap().len(), 2);
+        assert_eq!(take_clipboard_file(&formats), png);
+        assert_eq!(prepare(&mut WritePayload::Image { png }).unwrap().len(), 2);
     }
 
     #[test]
@@ -813,11 +902,11 @@ mod tests {
 
     #[test]
     fn replay_restores_text_and_html_but_never_overwrites_a_third_copy() {
-        let payload = WritePayload::Text {
+        let mut payload = WritePayload::Text {
             text: "新内容".into(),
             html: Some("<b>新内容</b>".into()),
         };
-        let formats = prepare(&payload).unwrap();
+        let formats = prepare(&mut payload).unwrap();
         let mut clipboard = "old".to_string();
         let seq = commit_if_unchanged(42, 42, || {
             let units: Vec<u16> = formats[0].1.chunks_exact(2)
@@ -938,7 +1027,7 @@ mod tests {
 
     #[test]
     fn broken_image_is_rejected_before_clipboard_is_emptied() {
-        assert!(prepare(&WritePayload::Image {
+        assert!(prepare(&mut WritePayload::Image {
             png: b"invalid".to_vec()
         })
         .is_err());

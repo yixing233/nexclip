@@ -2,6 +2,10 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{Emitter, Manager};
 
 const USER_AGENT: &str = "NexClip-Tauri/2.0";
 
@@ -21,9 +25,9 @@ pub struct UpdateCheckResult {
     pub error_message: Option<String>,
 }
 
-static LAST_CHECK: std::sync::Mutex<Option<UpdateCheckResult>> = std::sync::Mutex::new(None);
+static LAST_CHECK: Mutex<Option<UpdateCheckResult>> = Mutex::new(None);
 
-pub fn cache_result(result: &UpdateCheckResult) {
+fn cache_result(result: &UpdateCheckResult) {
     *LAST_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
 }
 
@@ -47,24 +51,63 @@ fn failure(current: &str, err: String) -> UpdateCheckResult {
     }
 }
 
-// ---- 内置更新下载 ----
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    Downloading,
+    Ready,
+    Cancelled,
+    Failed,
+    Installing,
+    InstallFailed,
+}
 
-/// 下载进度事件载荷(前端 listen "update-download-progress")。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgress {
+    pub version: String,
+    pub sha256: String,
+    pub phase: Phase,
+    pub installed_copy: bool,
+    pub directory: Option<PathBuf>,
     pub downloaded: u64,
-    pub total: Option<u64>,
-    /// 0-100;total 未知时为 -1
-    pub percent: i32,
-    pub done: bool,
+    pub total: u64,
+    pub percent: u64,
     pub error: Option<String>,
 }
 
-/// 全局下载状态:None 空闲 / Some(progress) 进行中(前端可随时查询)。
-static DOWNLOAD_STATE: std::sync::Mutex<Option<DownloadProgress>> = std::sync::Mutex::new(None);
+impl DownloadProgress {
+    fn matches(&self, release: &UpdateCheckResult) -> bool {
+        self.version == release.latest_version
+            && Some(self.sha256.as_str()) == release.sha256.as_deref()
+    }
 
-/// 当前下载状态(命令查询用)。
+    fn publish(
+        &mut self,
+        app: &tauri::AppHandle,
+        phase: Phase,
+        downloaded: u64,
+        error: Option<String>,
+    ) {
+        self.phase = phase;
+        self.downloaded = downloaded;
+        self.percent = downloaded.saturating_mul(100) / self.total;
+        self.error = error;
+        *DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.clone());
+        let _ = app.emit("update-download-progress", &*self);
+    }
+}
+
+static DOWNLOAD_STATE: Mutex<Option<DownloadProgress>> = Mutex::new(None);
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Cancel {
+    automatic: bool,
+    sender: tokio::sync::oneshot::Sender<()>,
+}
+static CANCEL: Mutex<Option<Cancel>> = Mutex::new(None);
+
 pub fn download_state() -> Option<DownloadProgress> {
     DOWNLOAD_STATE
         .lock()
@@ -72,276 +115,344 @@ pub fn download_state() -> Option<DownloadProgress> {
         .clone()
 }
 
-/// 取消标记:下载循环每块检查,置位后中止并清理半成品文件。
-static DOWNLOAD_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn cancel_download() {
-    DOWNLOAD_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(cancel) = CANCEL.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = cancel.sender.send(());
+    }
 }
 
-/// 安装包落盘目录:%LOCALAPPDATA%/NexClip/updates。
-fn updates_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()))
+pub fn preferences_changed(enabled: bool) {
+    if !enabled {
+        let mut cancel = CANCEL.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = cancel.take_if(|c| c.automatic) {
+            let _ = active.sender.send(());
+        }
+    }
+    WAKE.notify_one();
+}
+
+fn updates_dir() -> Result<PathBuf, String> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法定位更新目录")?)
         .join("NexClip")
-        .join("updates")
+        .join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    Ok(dir)
 }
 
-/// 从 URL 推断文件名(取路径最后一段;空则用时间戳兜底)。
-fn file_name_of(url: &str) -> String {
-    let name = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("");
-    if name.is_empty() {
-        format!("nexclip-setup-{}.exe", chrono::Utc::now().timestamp())
-    } else {
-        name.to_string()
-    }
+fn pending_release(version: &str) -> Result<UpdateCheckResult, String> {
+    cached_result()
+        .filter(|r| r.has_update && r.latest_version == version)
+        .ok_or_else(|| "版本信息已变化，请重新检查更新".into())
 }
 
-/// 流式下载安装包 → updates 目录 → SHA256 校验→ 返回落盘路径。
-/// 进度通过 "update-download-progress" 事件推给前端,同时写入 DOWNLOAD_STATE。
-pub async fn download_installer(
-    app: tauri::AppHandle,
-    url: String,
-    sha256: Option<String>,
-) -> Result<String, String> {
-    use futures_util::StreamExt;
+fn installer_name(version: &str) -> String {
+    format!("NexClip_Tauri_{version}_x64-setup.exe")
+}
+
+// Keep this handle through CreateProcess so the verified file cannot be replaced.
+fn verified_package(path: &Path, size: u64, expected: &str) -> Option<std::fs::File> {
     use sha2::Digest;
-    use tauri::Emitter;
-
-    use std::sync::atomic::Ordering;
-    static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ACTIVE.swap(true, Ordering::AcqRel) {
-        return Err("更新正在下载".into());
-    }
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ACTIVE.store(false, Ordering::Release);
-        }
-    }
-    let _reset = Reset;
-    let release = cached_result()
-        .filter(|r| r.has_update && url == r.download_url && r.sha256 == sha256)
-        .ok_or("请先重新检查更新")?;
-    let expected = release.sha256.ok_or("缺少校验信息")?;
-    let size = release.file_size.ok_or("缺少安装包大小")? as u64;
-    let candidates = urls(
-        &release.latest_version,
-        &file_name_of(&url),
-        &expected,
-        url.starts_with(GH),
-    );
-    let dir = updates_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let target = dir.join(file_name_of(&url));
-    if target.is_file() {
-        let reuse = verify_sha256(&target, &expected);
-        if reuse {
-            let p = target.to_string_lossy().into_owned();
-            let _ = app.emit(
-                "update-download-progress",
-                DownloadProgress {
-                    downloaded: 0,
-                    total: None,
-                    percent: 100,
-                    done: true,
-                    error: None,
-                },
-            );
-            return Ok(p);
-        }
-        // 校验不过:视为损坏缓存,删除后重新下载
-        let _ = std::fs::remove_file(&target);
-    }
-
-    DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == size)
     {
-        let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-        *st = Some(DownloadProgress {
-            downloaded: 0,
-            total: None,
-            percent: 0,
-            done: false,
-            error: None,
-        });
+        return None;
     }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .ok()?;
+    let mut hasher = sha2::Sha256::new();
+    (std::io::copy(&mut file, &mut hasher).ok()? == size
+        && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected))
+    .then_some(file)
+}
 
+async fn fetch_package(
+    target: &Path,
+    candidates: Vec<String>,
+    size: u64,
+    expected: &str,
+    mut report: impl FnMut(u64),
+) -> Result<(), String> {
+    use sha2::Digest;
+    use std::io::Write;
+    if verified_package(target, size, expected).is_some() {
+        return Ok(());
+    }
+    let http = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut result = Err("更新下载失败".to_string());
     for url in candidates {
         result = async {
-            let http = reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .connect_timeout(std::time::Duration::from_secs(6))
-                .read_timeout(std::time::Duration::from_secs(30))
-                .build()
-                .map_err(|e| format!("HTTP 客户端创建失败: {e}"))?;
-            let resp = http
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(600))
+            let mut resp = http
+                .get(url)
                 .send()
                 .await
+                .and_then(|r| r.error_for_status())
                 .map_err(|e| format!("连接失败: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("服务器返回 {}", resp.status()));
-            }
-            let total = Some(size);
             if resp.content_length().is_some_and(|n| n != size) {
                 return Err("安装包大小不符".into());
             }
-
-            let tmp = target.with_extension("part");
-            let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败: {e}"))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(target.parent().ok_or("无效的更新目录")?)
+                .map_err(|e| format!("创建文件失败: {e}"))?;
             let mut hasher = sha2::Sha256::new();
-            let mut downloaded: u64 = 0;
-            let mut last_emit = std::time::Instant::now();
-
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                if DOWNLOAD_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err("__cancelled__".into());
-                }
-                let chunk = chunk.map_err(|e| format!("下载中断: {e}"))?;
-                if downloaded + chunk.len() as u64 > size {
+            let mut downloaded = 0;
+            let mut last = std::time::Instant::now();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断: {e}"))? {
+                downloaded += chunk.len() as u64;
+                if downloaded > size {
                     return Err("安装包过大".into());
                 }
                 hasher.update(&chunk);
-                std::io::Write::write_all(&mut file, &chunk)
+                tmp.write_all(&chunk)
                     .map_err(|e| format!("写入失败: {e}"))?;
-                downloaded += chunk.len() as u64;
-
-                // 100ms 节流的进度推送
-                if last_emit.elapsed() >= std::time::Duration::from_millis(100) {
-                    last_emit = std::time::Instant::now();
-                    let percent = total
-                        .map(|t| {
-                            if t > 0 {
-                                (downloaded as f64 / t as f64 * 100.0) as i32
-                            } else {
-                                -1
-                            }
-                        })
-                        .unwrap_or(-1);
-                    let prog = DownloadProgress {
-                        downloaded,
-                        total,
-                        percent,
-                        done: false,
-                        error: None,
-                    };
-                    {
-                        let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-                        *st = Some(prog.clone());
-                    }
-                    let _ = app.emit("update-download-progress", &prog);
+                if last.elapsed() >= Duration::from_millis(150) {
+                    report(downloaded);
+                    last = std::time::Instant::now();
                 }
             }
-            std::io::Write::flush(&mut file).map_err(|e| format!("写入失败: {e}"))?;
-            drop(file);
-
             if downloaded != size || format!("{:x}", hasher.finalize()) != expected {
-                return Err("安装包完整性校验失败".into());
+                return Err("安装包校验失败".into());
             }
-            std::fs::rename(&tmp, &target).map_err(|e| format!("落盘失败: {e}"))?;
-
-            Ok(target.to_string_lossy().into_owned())
+            tmp.persist(target)
+                .map_err(|e| format!("保存安装包失败: {e}"))?;
+            Ok(())
         }
         .await;
-
         if result.is_ok() {
             break;
         }
-        let _ = std::fs::remove_file(target.with_extension("part"));
-        if DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
-            break;
-        }
     }
-    match result {
-        Ok(path) => {
-            let prog = DownloadProgress {
-                downloaded: 0,
-                total: None,
-                percent: 100,
-                done: true,
-                error: None,
-            };
-            {
-                let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-                *st = Some(prog.clone());
-            }
-            let _ = app.emit("update-download-progress", &prog);
-            Ok(path)
-        }
-        Err(e) => {
-            let msg = if e == "__cancelled__" {
-                "已取消".to_string()
+    result
+}
+
+pub async fn download_installer(
+    app: &tauri::AppHandle,
+    version: &str,
+    automatic: bool,
+) -> Result<(), String> {
+    let operation = OPERATION.try_lock().map_err(|_| "正在处理更新")?;
+    let release = pending_release(version)?;
+    let expected = release.sha256.ok_or("缺少校验信息")?;
+    let size = release
+        .file_size
+        .filter(|&s| s > 0)
+        .ok_or("缺少安装包大小")? as u64;
+    let name = installer_name(version);
+    let candidates = urls(
+        version,
+        &name,
+        &expected,
+        release.download_url.starts_with(GH),
+    );
+    let mut progress = DownloadProgress {
+        version: version.into(),
+        sha256: expected.clone(),
+        installed_copy: installed_copy(),
+        directory: None,
+        phase: Phase::Downloading,
+        downloaded: 0,
+        total: size,
+        percent: 0,
+        error: None,
+    };
+    let (sender, cancelled) = tokio::sync::oneshot::channel();
+    *CANCEL.lock().unwrap_or_else(|p| p.into_inner()) = Some(Cancel { automatic, sender });
+    if automatic && !preferences(app).0 {
+        CANCEL.lock().unwrap_or_else(|p| p.into_inner()).take();
+        return Ok(());
+    }
+    progress.publish(app, Phase::Downloading, 0, None);
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => None,
+        result = async {
+            let dir = updates_dir()?;
+            fetch_package(&dir.join(name), candidates, size, &expected, |n| {
+                progress.publish(app, Phase::Downloading, n, None);
+            }).await?;
+            let attempted = std::fs::read_to_string(dir.join("install-attempt")).ok().as_ref() == Some(&expected);
+            progress.directory = Some(dir);
+            Ok::<_, String>(attempted)
+        } => Some(result),
+    };
+    CANCEL.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let outcome = match result {
+        None => {
+            if automatic && !preferences(app).0 {
+                *DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                let _ = app.emit("update-download-progress", Option::<DownloadProgress>::None);
             } else {
-                e.clone()
-            };
-            let prog = DownloadProgress {
-                downloaded: 0,
-                total: None,
-                percent: 0,
-                done: true,
-                error: Some(msg),
-            };
-            {
-                let mut st = DOWNLOAD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-                *st = Some(prog.clone());
+                progress.publish(app, Phase::Cancelled, 0, None);
             }
-            let _ = app.emit("update-download-progress", &prog);
+            Ok(())
+        }
+        Some(Ok(true)) => {
+            progress.publish(
+                app,
+                Phase::InstallFailed,
+                size,
+                Some("上次更新未完成，请手动重试".into()),
+            );
+            Ok(())
+        }
+        Some(Ok(false)) => {
+            progress.publish(app, Phase::Ready, size, None);
+            Ok(())
+        }
+        Some(Err(e)) => {
+            progress.publish(app, Phase::Failed, 0, Some(e.clone()));
             Err(e)
         }
-    }
+    };
+    drop(operation);
+    WAKE.notify_one();
+    outcome
 }
 
-/// 校验文件 SHA256(小文件一次性读入;安装包 <200MB 可接受)。
-fn verify_sha256(path: &std::path::Path, expect: &str) -> bool {
-    use sha2::Digest;
-    let Ok(bytes) = std::fs::read(path) else {
+fn installed_copy() -> bool {
+    use winreg::{enums::*, RegKey};
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NexClip Tauri",
+        KEY_READ | KEY_WOW64_64KEY,
+    ) else {
         return false;
     };
-    let actual = format!("{:x}", sha2::Sha256::digest(&bytes));
-    actual.eq_ignore_ascii_case(expect)
+    let Ok(uninstall) = key.get_value::<String, _>("UninstallString") else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    matches_installation(&exe, &uninstall)
 }
 
-/// 启动安装包(独立进程;调用方可随后自行退出应用)。
-pub fn run_installer(path: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let path = std::path::Path::new(path)
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let directory = updates_dir().canonicalize().map_err(|e| e.to_string())?;
-    if path.parent() != Some(directory.as_path())
-        || !path.is_file()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return Err("安装包不在更新缓存目录".into());
+// Match the quoted uninstall path used by NSIS GetPreviousInstallLocation.
+fn matches_installation(exe: &Path, uninstall: &str) -> bool {
+    let Some(raw) = uninstall
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.file_name() != Some("uninstall.exe".as_ref()) {
+        return false;
     }
-    let release = cached_result()
-        .filter(|r| r.has_update)
-        .ok_or("请重新检查更新")?;
-    if path != directory.join(file_name_of(&release.download_url))
-        || !release
-            .sha256
-            .is_some_and(|digest| verify_sha256(&path, &digest))
-    {
-        return Err("安装前校验失败，请重新下载".into());
+    let Ok(expected) = path.with_file_name("nexclip-tauri.exe").canonicalize() else {
+        return false;
+    };
+    exe.canonicalize().is_ok_and(|running| running == expected)
+}
+
+fn preferences(app: &tauri::AppHandle) -> (bool, bool) {
+    let state = app.state::<Arc<Mutex<crate::AppState>>>();
+    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    (
+        guard.settings.auto_check_update,
+        guard.settings.auto_install_update,
+    )
+}
+
+fn idle() -> bool {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetLastInputInfo(&mut info).as_bool() && GetTickCount().wrapping_sub(info.dwTime) >= 300_000
     }
-    std::process::Command::new(path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动安装程序失败: {e}"))
+}
+
+fn can_restart(app: &tauri::AppHandle, automatic: bool) -> bool {
+    if automatic && (preferences(app) != (true, true) || !idle()) {
+        return false;
+    }
+    !crate::screenshot::in_session()
+        && !crate::sync::engine::has_active_transfers()
+        && !crate::ocr_engines::download_state()
+            .is_some_and(|p| matches!(p.status.as_str(), "downloading" | "installing"))
+        && !app.webview_windows().iter().any(|(label, w)| {
+            label.starts_with("pin-")
+                || label == "annotation"
+                || (automatic && w.is_visible().unwrap_or(true))
+        })
+}
+
+fn installer_args(automatic: bool, pid: u32) -> Vec<String> {
+    let mode = if automatic { "/S" } else { "/P" };
+    let mut args = vec![
+        "/UPDATE".into(),
+        mode.into(),
+        "/R".into(),
+        format!("/NEXCLIP_PID={pid}"),
+    ];
+    if automatic {
+        args.extend(["/ARGS".into(), "--autostart".into()]);
+    }
+    args
+}
+
+pub fn run_installer(app: &tauri::AppHandle, version: &str, automatic: bool) -> Result<(), String> {
+    let _operation = OPERATION.try_lock().map_err(|_| "正在处理更新")?;
+    let release = pending_release(version)?;
+    let mut progress = download_state()
+        .filter(|p| {
+            p.matches(&release)
+                && (p.phase == Phase::Ready || (!automatic && p.phase == Phase::InstallFailed))
+        })
+        .ok_or("请先下载更新")?;
+    if !installed_copy() {
+        return Err("当前运行的是独立副本，请从发布页安装".into());
+    }
+    if !can_restart(app, automatic) {
+        return Err("请先结束截图、标注、贴图或文件传输，再重试更新".into());
+    }
+    let dir = updates_dir()?;
+    let path = dir.join(installer_name(version));
+    let Some(_verified) = verified_package(&path, progress.total, &progress.sha256) else {
+        let message = "安装前校验失败，请重新下载".to_string();
+        progress.publish(app, Phase::Failed, 0, Some(message.clone()));
+        return Err(message);
+    };
+    if !progress.matches(&pending_release(version)?) || !can_restart(app, automatic) {
+        return Err("更新条件已变化，请稍后重试".into());
+    }
+    let attempt = dir.join("install-attempt");
+    // A failed installer must never create an automatic restart loop.
+    let launch = std::fs::write(&attempt, &progress.sha256).and_then(|_| {
+        std::process::Command::new(&path)
+            .args(installer_args(automatic, std::process::id()))
+            .spawn()
+    });
+    if let Err(error) = launch {
+        let message = format!("无法启动安装程序: {error}");
+        progress.publish(
+            app,
+            Phase::InstallFailed,
+            progress.total,
+            Some(message.clone()),
+        );
+        return Err(message);
+    }
+    progress.publish(app, Phase::Installing, progress.total, None);
+    crate::save_main_size(app);
+    app.exit(0);
+    Ok(())
 }
 
 /// 版本比较:与 C# CompareVersions 一致。>0 表示 v1 更新。
@@ -388,7 +499,10 @@ fn read_platform_release_notes(body: &str) -> String {
             return String::new();
         }
         if body.starts_with("# NexClip ") {
-            return body.split_once('\n').map_or("", |(_, notes)| notes.trim()).to_string();
+            return body
+                .split_once('\n')
+                .map_or("", |(_, notes)| notes.trim())
+                .to_string();
         }
         return body.to_string();
     }
@@ -403,7 +517,9 @@ fn read_platform_release_notes(body: &str) -> String {
 fn windows_version(version: &str) -> bool {
     (3..=4).contains(&version.split('.').count())
         && version.split('.').all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<i64>().is_ok()
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<i64>().is_ok()
         })
 }
 
@@ -420,7 +536,9 @@ fn pending_notes(release: &Value, current: &str, latest: &str) -> (usize, String
     append(latest, release);
     if let Some(history) = release["history"].as_array() {
         for entry in history {
-            let Some(version) = entry["version"].as_str() else { continue };
+            let Some(version) = entry["version"].as_str() else {
+                continue;
+            };
             if windows_version(version)
                 && compare_versions(version, current) > 0
                 && compare_versions(version, latest) < 0
@@ -435,8 +553,11 @@ fn pending_notes(release: &Value, current: &str, latest: &str) -> (usize, String
     if count == 1 && notes[0].0 == latest {
         return (1, notes.remove(0).1);
     }
-    let markdown = notes.into_iter().map(|(v, body)| format!("## v{v}\n\n{body}"))
-        .collect::<Vec<_>>().join("\n\n");
+    let markdown = notes
+        .into_iter()
+        .map(|(v, body)| format!("## v{v}\n\n{body}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (count, markdown)
 }
 
@@ -489,7 +610,7 @@ fn signed_release(envelope: &Value, current: &str, github: bool) -> Option<Updat
     if release["platform"] != "windowsTauri"
         || size <= 0
         || !windows_version(version)
-        || name != format!("NexClip_Tauri_{version}_x64-setup.exe")
+        || name != installer_name(version)
     {
         return None;
     }
@@ -571,26 +692,37 @@ fn due(now: u64, last: u64, interval: u64) -> bool {
     last == 0 || last > now || now - last >= interval
 }
 
-pub async fn scheduled_checks(
-    app: tauri::AppHandle,
-    state: std::sync::Arc<std::sync::Mutex<crate::AppState>>,
-) {
-    use tauri::Emitter;
+pub async fn check_for_app(app: &tauri::AppHandle) -> UpdateCheckResult {
+    let source = app
+        .state::<Arc<Mutex<crate::AppState>>>()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settings
+        .update_source
+        .clone();
+    let result = check(&source, crate::VERSION).await;
+    if result.success {
+        let _ = app.emit("update-available", &result);
+        WAKE.notify_one();
+    }
+    result
+}
+
+fn needs_download(phase: Option<Phase>, retry: bool) -> bool {
+    phase.is_none() || (phase == Some(Phase::Failed) && retry)
+}
+
+pub async fn scheduled_checks(app: tauri::AppHandle, state: Arc<Mutex<crate::AppState>>) {
     let path = crate::settings::settings_dir().join("update-schedule.json");
     let mut s: Schedule = std::fs::read(&path)
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default();
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let mut startup = true;
+    let mut was_enabled = true;
     loop {
-        let (enabled, source) = {
-            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                guard.settings.auto_check_update,
-                guard.settings.update_source.clone(),
-            )
-        };
+        let (enabled, _) = preferences(&app);
         let now = chrono::Utc::now().timestamp() as u64;
         let interval = if s.failed {
             1800
@@ -599,41 +731,198 @@ pub async fn scheduled_checks(
         } else {
             43200
         };
-        if enabled && due(now, s.last, interval) {
-            let result = check(&source, crate::VERSION).await;
+        let resume = startup && compare_versions(&s.version, crate::VERSION) > 0;
+        let mut changed = false;
+        let mut retry = false;
+        if enabled && (!was_enabled || resume || due(now, s.last, interval)) {
+            let result = check_for_app(&app).await;
             s.last = now;
             s.failed = !result.success;
-            if result.has_update
-                && state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .settings
-                    .auto_check_update
-            {
-                let _ = app.emit("update-available", &result);
-                if s.version != result.latest_version || due(now, s.notified, 86400) {
+            retry = result.success;
+            changed = true;
+            if result.success && !result.has_update {
+                s.version.clear();
+            }
+        }
+        startup = false;
+        was_enabled = enabled;
+        let mut delay = 300;
+        if let Some(release) = cached_result().filter(|r| r.has_update && preferences(&app).0) {
+            let version = &release.latest_version;
+            if &s.version != version {
+                s.version = version.clone();
+                s.notified = 0;
+                changed = true;
+            }
+            let current = || download_state().filter(|p| p.matches(&release));
+            if needs_download(current().map(|p| p.phase), retry) {
+                if let Err(e) = download_installer(&app, version, true).await {
+                    log::warn!("后台下载更新失败: {e}");
+                    s.failed = true;
+                    s.last = now;
+                    changed = true;
+                }
+            }
+            if let Some(p) = current().filter(|p| {
+                preferences(&app).0
+                    && pending_release(version).is_ok_and(|latest| p.matches(&latest))
+            }) {
+                if p.phase == Phase::Ready && due(now, s.notified, 86400) {
+                    let detail = if p.installed_copy && preferences(&app).1 {
+                        "已下载，电脑空闲时将自动更新并重启 NexClip"
+                    } else {
+                        "已下载，请在设置的“关于”页查看"
+                    };
                     crate::notify(
                         &app,
                         &state,
-                        "发现新版本",
-                        &format!("NexClip v{} 可用", result.latest_version),
+                        "更新已就绪",
+                        &format!("NexClip v{version} {detail}"),
                     );
-                    s.version = result.latest_version;
                     s.notified = now;
+                    changed = true;
+                }
+                if p.phase == Phase::Ready && p.installed_copy && preferences(&app).1 {
+                    delay = 30;
+                    if can_restart(&app, true) {
+                        if let Err(e) = run_installer(&app, version, true) {
+                            log::warn!("暂未安装更新: {e}");
+                        }
+                    }
                 }
             }
+        }
+        if changed {
             if let Ok(bytes) = serde_json::to_vec(&s) {
                 let _ = std::fs::write(&path, bytes);
             }
         }
-        startup = false;
-        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        tokio::select! {
+            _ = WAKE.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nsis_modes_update_in_place_and_restart_only_the_app() {
+        assert_eq!(
+            installer_args(true, 123),
+            [
+                "/UPDATE",
+                "/S",
+                "/R",
+                "/NEXCLIP_PID=123",
+                "/ARGS",
+                "--autostart"
+            ]
+        );
+        assert_eq!(
+            installer_args(false, 42),
+            ["/UPDATE", "/P", "/R", "/NEXCLIP_PID=42"]
+        );
+    }
+
+    #[test]
+    fn only_registered_binary_can_auto_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("nexclip-tauri.exe");
+        let other = temp.path().join("portable.exe");
+        let registration = format!("\"{}\"", temp.path().join("uninstall.exe").display());
+        std::fs::write(&exe, b"test").unwrap();
+        std::fs::write(&other, b"test").unwrap();
+        assert!(matches_installation(&exe, &registration));
+        assert!(!matches_installation(&other, &registration));
+        assert!(!matches_installation(&exe, "uninstall.exe"));
+        assert!(!matches_installation(&exe, &format!("{registration} /S")));
+    }
+
+    #[test]
+    fn retry_only_failed_downloads_and_respect_cancellation() {
+        assert!(needs_download(None, false));
+        assert!(!needs_download(Some(Phase::Failed), false));
+        assert!(needs_download(Some(Phase::Failed), true));
+        for phase in [
+            Phase::Downloading,
+            Phase::Cancelled,
+            Phase::Installing,
+            Phase::Ready,
+            Phase::InstallFailed,
+        ] {
+            assert!(!needs_download(Some(phase), true));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_verifies_then_reuses_cached_package_and_blocks_modified_files() {
+        use sha2::Digest;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.exe");
+        let digest = format!("{:x}", sha2::Sha256::digest(b"good"));
+        std::fs::write(&path, b"bad!").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in ["evil", "good"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+            }
+        });
+        fetch_package(&path, vec![url.clone(), url], 4, &digest, |_| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        fetch_package(&path, vec![], 4, &digest, |_| {})
+            .await
+            .unwrap();
+        assert!(verified_package(&path, 3, &digest).is_none());
+        let handle = verified_package(&path, 4, &digest).unwrap();
+        assert!(std::fs::write(&path, b"evil").is_err());
+        drop(handle);
+        std::fs::write(&path, b"evil").unwrap();
+        assert!(verified_package(&path, 4, &digest).is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_leaves_no_partial_package() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("setup.exe");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npart")
+                .await
+                .unwrap();
+            socket
+        });
+        {
+            let interrupted = async {
+                let _socket = server.await.unwrap();
+                while std::fs::read_dir(dir.path()).unwrap().count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                _ = interrupted => {},
+                result = fetch_package(&path, vec![url], 8, "", |_| {}) => panic!("unexpected result {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("download never started"),
+            }
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn version_compare_numeric_segments() {
@@ -687,10 +976,21 @@ mod tests {
                 {"version":"2.0.7.4","body":null}
             ]
         });
-        assert_eq!(pending_notes(&release, "v2.0.7.2", "2.0.8"),
-            (3, "## v2.0.8\n\nLatest\n\n## v2.0.7.10\n\nTenth\n\n## v2.0.7.3\n\nThird".into()));
-        assert_eq!(pending_notes(&release, "2.0.7.10", "2.0.8"), (1, "Latest".into()));
-        assert_eq!(pending_notes(&serde_json::json!({"body":"Legacy"}), "2.0.0", "2.0.8"), (1, "Legacy".into()));
+        assert_eq!(
+            pending_notes(&release, "v2.0.7.2", "2.0.8"),
+            (
+                3,
+                "## v2.0.8\n\nLatest\n\n## v2.0.7.10\n\nTenth\n\n## v2.0.7.3\n\nThird".into()
+            )
+        );
+        assert_eq!(
+            pending_notes(&release, "2.0.7.10", "2.0.8"),
+            (1, "Latest".into())
+        );
+        assert_eq!(
+            pending_notes(&serde_json::json!({"body":"Legacy"}), "2.0.0", "2.0.8"),
+            (1, "Legacy".into())
+        );
     }
 
     #[test]

@@ -45,7 +45,7 @@ fn replay_payload(
                 return Err("缓存与原图不一致".into());
             }
             Ok(if *screenshot {
-                writer::WritePayload::Screenshot { png, source_path: fresh.source_app_path }
+                writer::WritePayload::Screenshot { png, dib: None, source_path: fresh.source_app_path }
             } else {
                 writer::WritePayload::Image { png }
             })
@@ -489,7 +489,7 @@ mod tests {
             origin: ORIGIN_LOCAL, starred: false, remark: None, oversized: false,
         };
         assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),
-            writer::WritePayload::Screenshot { png: bytes, source_path }
+            writer::WritePayload::Screenshot { png: bytes, source_path, .. }
                 if bytes == png && owner_process_name(&source_path).as_deref() == Some("Editor")));
         recent.kind = CopyKind::Image { screenshot: false };
         assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),

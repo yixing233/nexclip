@@ -45,6 +45,10 @@ fn active_offers() -> &'static Mutex<HashSet<String>> {
     ACTIVE_OFFERS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+pub(crate) fn has_active_offers() -> bool {
+    !active_offers().lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+}
+
 struct OfferClaim {
     offer_id: String,
 }

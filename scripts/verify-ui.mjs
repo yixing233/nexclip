@@ -38,6 +38,7 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
       remoteClipboardIsolation: { uu: true }, uuFollowStartup: false,
       richTextEnabled: true, hotkeys: {}, maxHistory: 1000, storageDir: "", pasteKey: "CtrlV",
       hotkeyScreenshot: "F1", hotkeyAnnotation: "Ctrl+Alt+D", retentionDays: 0,
+      autoCheckUpdate: true, autoInstallUpdate: true, updateSource: "direct",
     };
     window.isTauri = true;
     state.view = { filters: { source: "Legacy missing source" }, category: "all", search: "", selectedId: null, scroll: { top: 0, count: 50 } };
@@ -144,7 +145,9 @@ async function openPage(label = "main", width = 420, rememberScrollPosition = tr
         if (cmd === "sync_get_state") return { status: "connected", ...state.settings };
         if (cmd === "history_stats") return { total: 160, images: 0, files: 0, texts: 160, starred: 0, storageBytes: 0 };
         if (cmd === "app_info") return { version: "fixture", os: "Windows" };
-        if (cmd === "update_check_state") return null;
+        if (cmd === "update_check_state") return state.release ?? null;
+        if (cmd === "update_download_state") return state.download ?? null;
+        if (["download_update", "cancel_update_download", "run_update_installer"].includes(cmd)) return;
         if (cmd === "smart_detect") return state.smartActions[args.text] ?? null;
         if (cmd === "list_link_browsers") return state.browsers ?? [];
         if (cmd === "open_link_in_browser" && state.browserError) throw state.browserError;
@@ -777,6 +780,88 @@ async function verifyHistoryRefreshKeepsScroll() {
   results.push("Clipboard updates preserve the visible history position even when reopen-scroll is disabled");
 }
 
+async function verifyScreenshotResolution() {
+  const page = await openPage("settings", 820);
+  page.setDefaultTimeout(6000);
+  await page.getByRole("menuitem", { name: "截图", exact: true }).click();
+  const row = page.locator(".settings-row").filter({ hasText: "截图输出分辨率" });
+  const select = async (name) => {
+    await row.locator(".ant-select").click();
+    await page.locator(".ant-select-item-option").filter({ hasText: name }).click();
+  };
+  await row.getByText("原始分辨率", { exact: true }).waitFor();
+  await select("1920 px");
+  await page.waitForFunction(() => fixture.settings.captureOptions?.outputMaxEdge === 1920);
+  await select("自定义");
+  const dialog = page.getByRole("dialog", { name: "自定义截图分辨率" });
+  const apply = dialog.getByRole("button", { name: /^应\s*用$/ });
+  await dialog.getByRole("spinbutton").fill("0");
+  assert.ok(await apply.isDisabled());
+  await dialog.getByRole("spinbutton").fill("1536");
+  await apply.click();
+  await page.waitForFunction(() => fixture.settings.captureOptions.outputMaxEdge === 1536);
+  await page.locator(".settings-row").filter({ hasText: "截取鼠标指针" }).getByRole("switch").click();
+  await page.waitForFunction(() => fixture.settings.captureOptions.cursor);
+  await page.getByRole("menuitem", { name: "通用", exact: true }).click();
+  await page.getByRole("menuitem", { name: "截图", exact: true }).click();
+  await row.getByText("自定义 · 1536 px").waitFor();
+  await select("原始分辨率");
+  await page.waitForFunction(() => fixture.settings.captureOptions.outputMaxEdge === 0);
+  assert.ok(await page.evaluate(() => fixture.settings.captureOptions.cursor));
+  await page.close();
+  results.push("Screenshot resolution presets, custom size validation, option persistence and native reset");
+}
+
+async function verifyUpdates() {
+  const page = await openPage("settings", 860);
+  page.setDefaultTimeout(7000);
+  const toggle = title => page.locator(".settings-row").filter({ hasText: title }).getByRole("switch");
+  const about = page.getByRole("menuitem", { name: /^关于/ });
+  const install = page.getByRole("button", { name: "立即更新并重启" });
+  await toggle("空闲时自动安装").click();
+  await page.waitForFunction(() => !fixture.settings.autoInstallUpdate);
+  await toggle("自动检查并下载更新").click();
+  await toggle("空闲时自动安装").waitFor({ state: "hidden" });
+  await toggle("自动检查并下载更新").click();
+  await toggle("空闲时自动安装").click();
+  await about.click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.cmd === "update_download_state"));
+  await page.evaluate(() => {
+    fixture.release = { success: true, hasUpdate: true, currentVersion: "2.0.8.3", latestVersion: "2.0.9", sha256: "abc", fileSize: 10 };
+    fixture.emit("update-available", fixture.release);
+    fixture.progress = (phase, changes = {}) => {
+      fixture.download = { version: "2.0.9", sha256: "abc", phase, installedCopy: true, percent: 50, downloaded: 5, total: 10, ...changes };
+      fixture.emit("update-download-progress", fixture.download);
+    };
+    fixture.progress("downloading");
+  });
+  await page.getByRole("button", { name: /取\s*消/ }).click();
+  await page.evaluate(() => fixture.progress("cancelled"));
+  await page.getByText("下载已取消").waitFor();
+  await page.getByRole("button", { name: "下载更新" }).click();
+  await page.evaluate(() => fixture.progress("ready", { sha256: "old" }));
+  assert.equal(await install.count(), 0);
+  await page.evaluate(() => fixture.progress("ready"));
+  await page.getByText(/安装包已校验.*空闲 5 分钟/).waitFor();
+  await page.getByRole("menuitem", { name: "通用" }).click();
+  await about.click();
+  await install.click();
+  await page.evaluate(() => fixture.progress("ready", { installedCopy: false, directory: "C:/fixture/updates" }));
+  await page.getByRole("button", { name: "打开下载目录" }).waitFor();
+  assert.equal(await install.count(), 0);
+  await page.evaluate(() => fixture.progress("installFailed", { error: "上次更新未完成" }));
+  await page.getByRole("button", { name: "重试安装并重启" }).waitFor();
+  await page.evaluate(() => fixture.progress("failed", { error: "安装包校验失败" }));
+  await page.getByRole("button", { name: "重试下载" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c =>
+    ["cancel_update_download", "download_update", "run_update_installer"].includes(c.cmd))
+    .map(c => [c.cmd, c.args?.version])), [
+    ["cancel_update_download", undefined], ["download_update", "2.0.9"], ["run_update_installer", "2.0.9"],
+  ]);
+  await page.close();
+  results.push("Update preferences, cancellation, version matching, ready state restoration and retry actions");
+}
+
 async function verifyAppIcons() {
   const check = async (icon, size) => {
     await icon.waitFor();
@@ -1089,6 +1174,8 @@ async function verifyAll() {
   await verifyPopupAnchor();
   await verifySyncPerformance();
   await verifyAppIcons();
+  await verifyUpdates();
+  await verifyScreenshotResolution();
   await verifyGlobalAnnotation();
   await verifyFileActions();
   await verifyLinkBrowsers();
@@ -1508,6 +1595,8 @@ try {
   }
   else if (process.argv.includes("--remote-clipboard")) await verifyRemoteClipboard();
   else if (process.argv.includes("--app-icons")) await verifyAppIcons();
+  else if (process.argv.includes("--updates")) await verifyUpdates();
+  else if (process.argv.includes("--resolution")) await verifyScreenshotResolution();
   else if (process.argv.includes("--annotation")) {
     await verifyGlobalAnnotation();
     await verifySettingsEdits();

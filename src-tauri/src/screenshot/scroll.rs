@@ -169,15 +169,13 @@ fn run(
             return;
         }
         report(stitch.height(), Status::Saving);
-        let result = super::encode_rgba_png(&stitch.pixels, stitch.width, stitch.height())
-            .and_then(|png| {
+        let limit = crate::capture_options(app).output_max_edge;
+        let result = stitch.output_payload(limit, source_path.clone())
+            .and_then(|payload| {
                 if !capture_is_current(revision) {
                     return Err("截图已取消".into());
                 }
-                crate::platform::writer::submit(
-                    crate::platform::writer::WritePayload::Screenshot { png, source_path: source_path.clone() },
-                    8000,
-                )
+                crate::platform::writer::submit(payload, 8000)
             });
         if !capture_is_current(revision) {
             return;
@@ -218,6 +216,21 @@ impl Stitch {
 
     fn height(&self) -> u32 {
         (self.pixels.len() / (self.width as usize * 4)) as u32
+    }
+
+    fn output_payload(&mut self, limit: u32, source_path: Option<String>) -> Result<crate::platform::writer::WritePayload, String> {
+        let height = self.height();
+        let (w, h) = super::output_dimensions(self.width, height, limit, true);
+        if w == self.width {
+            return super::clipboard_payload(&self.pixels, w, h, source_path);
+        }
+        // Borrow the stitched allocation for resizing and keep it for a possible copy retry.
+        let original = RgbaImage::from_raw(self.width, height, std::mem::take(&mut self.pixels))
+            .expect("stitch stores complete RGBA rows");
+        let original = image::DynamicImage::ImageRgba8(original);
+        let scaled = super::resize_output(&original, w, h);
+        self.pixels = original.into_bytes();
+        super::clipboard_payload(&scaled, w, h, source_path)
     }
 
     fn update(&mut self, frame: RgbaImage) -> Status {
@@ -317,6 +330,19 @@ mod tests {
             let [a, b, c, _] = (y + row).to_le_bytes();
             image::Rgba([a, b, c ^ x as u8, 255])
         })
+    }
+
+    #[test]
+    fn output_scales_by_width_and_keeps_the_full_stitch_for_retries() {
+        let mut stitch = Stitch::new(page(0, 120));
+        let result = stitch.output_payload(10, Some("Editor.exe".into())).unwrap();
+        let crate::platform::writer::WritePayload::Screenshot { png, dib, source_path } = result else {
+            panic!("expected screenshot");
+        };
+        assert_eq!(image::load_from_memory(&png).unwrap().into_rgba8().dimensions(), (10, 60));
+        assert_eq!(dib.unwrap().len(), 40 + 10 * 60 * 4);
+        assert_eq!(source_path.as_deref(), Some("Editor.exe"));
+        assert_eq!(stitch.pixels, page(0, 120).into_raw());
     }
 
     #[test]

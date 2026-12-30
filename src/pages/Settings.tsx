@@ -833,9 +833,14 @@ function GeneralSection({
       </div>
       <SectionTitle>更新</SectionTitle>
       <div className="settings-group">
-      <Row title="自动检查更新" desc="启动时和运行期间每 12 小时检查，下载前提醒">
+      <Row title="自动检查并下载更新" desc="定期检查新版本，在后台下载安装包并校验">
         <Toggle checked={s.autoCheckUpdate} onChange={(v) => void patch({ autoCheckUpdate: v })} />
       </Row>
+      {s.autoCheckUpdate && (
+        <Row title="空闲时自动安装" desc="收起窗口且电脑空闲 5 分钟后更新并重启 NexClip。截图、贴图、标注或传输期间会推迟安装">
+          <Toggle checked={s.autoInstallUpdate} onChange={(v) => void patch({ autoInstallUpdate: v })} />
+        </Row>
+      )}
       <Row title="更新下载来源">
         <Select
           size="small"
@@ -1583,6 +1588,49 @@ function ClipboardSection({
 
 // ---- 截图(独立分区) ----
 
+const resolutionPresets = [
+  { value: 0, label: "原始分辨率" },
+  { value: 3840, label: "3840 px · 4K" },
+  { value: 2560, label: "2560 px · QHD" },
+  { value: 1920, label: "1920 px · 全高清" },
+  { value: 1280, label: "1280 px · 高清" },
+];
+
+function ScreenshotResolution({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<number | null>(null);
+  const custom = !resolutionPresets.some(option => option.value === value);
+  const valid = draft !== null && Number.isInteger(draft) && draft >= 1 && draft <= 32768;
+  const apply = () => {
+    if (!valid) return;
+    setEditing(false);
+    onChange(draft);
+  };
+  return (
+    <Row title="截图输出分辨率" desc="复制和保存时按长边等比缩小，小图保持原尺寸。滚动长截图只限制宽度">
+      <Select
+        aria-label="截图输出分辨率"
+        style={{ width: 176 }}
+        value={custom ? -1 : value}
+        options={[...resolutionPresets, { value: -1, label: custom ? `自定义 · ${value} px` : "自定义…" }]}
+        onSelect={(edge) => {
+          if (edge !== -1) return onChange(edge);
+          setDraft(value || 1920);
+          setEditing(true);
+        }}
+      />
+      <Modal title="自定义截图分辨率" width={360} open={editing}
+        okText="应用" cancelText="取消" okButtonProps={{ disabled: !valid }}
+        onCancel={() => setEditing(false)} onOk={apply}>
+        <label htmlFor="screenshot-output-edge">长边上限（1–32768 像素）</label>
+        <InputNumber id="screenshot-output-edge" value={draft} onChange={setDraft}
+          onPressEnter={apply} style={{ display: "block", width: "100%", marginTop: 8 }}
+          status={valid ? undefined : "error"} suffix="px" />
+      </Modal>
+    </Row>
+  );
+}
+
 function ScreenshotSection({
   s, patch, applyPatch,
 }: {
@@ -1590,7 +1638,7 @@ function ScreenshotSection({
   patch: (p: SettingsPatch) => Promise<void>;
   applyPatch: (p: SettingsPatch) => Promise<boolean>;
 }) {
-  const prefs = s.captureOptions ?? { cursor: false, excludedApps: [], pinCorner: "", zoom: 8, grid: false };
+  const prefs = s.captureOptions ?? { cursor: false, outputMaxEdge: 0, excludedApps: [], pinCorner: "", zoom: 8, grid: false };
   const update = (change: Partial<SettingsDto["captureOptions"]>) =>
     void patch({ captureOptions: { ...prefs, ...change } });
   return (
@@ -1600,6 +1648,7 @@ function ScreenshotSection({
         <Row title="启用截图" desc="关闭后截图快捷键、托盘菜单与设置入口均不生效" emphasized>
           <Toggle checked={s.screenshotEnabled} onChange={(v) => void patch({ screenshotEnabled: v })} />
         </Row>
+        <ScreenshotResolution value={prefs.outputMaxEdge ?? 0} onChange={outputMaxEdge => update({ outputMaxEdge })} />
         <Row title="截取鼠标指针" desc="在选区、整屏和活动窗口截图中保留指针">
           <Toggle checked={prefs.cursor} onChange={cursor => update({ cursor })} />
         </Row>
@@ -1778,6 +1827,18 @@ function HotkeyInput({
 
 // ---- 关于 ----
 
+function updateStatus(dl: DownloadProgress | null, autoInstall: boolean) {
+  if (!dl) return null;
+  if (dl.error) return dl.error;
+  if (dl.phase === "installing") return "正在更新，完成后将重启 NexClip";
+  if (dl.phase === "cancelled") return "下载已取消";
+  if (dl.phase !== "ready") return null;
+  if (!dl.installedCopy) return "安装包已校验。当前运行的是独立副本，请打开下载目录手动安装";
+  return autoInstall
+    ? "安装包已校验。收起窗口且电脑空闲 5 分钟后自动更新并重启 NexClip"
+    : "安装包已校验，更新后将重启 NexClip";
+}
+
 function AboutSection({
   s, info,
 }: {
@@ -1787,44 +1848,42 @@ function AboutSection({
   const { message } = AntApp.useApp();
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<UpdateResult | null>(null);
-  // 内置下载状态:null 空闲 / 进度对象(进行中或已完成)
-  const [dl, setDl] = useState<DownloadProgress | null>(null);
-  const [dlPath, setDlPath] = useState<string | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
+  const dl = progress && progress.version === result?.latestVersion && progress.sha256 === result.sha256
+    ? progress : null;
+  const ready = dl?.phase === "ready" || dl?.phase === "installFailed";
+  const status = updateStatus(dl, s.autoCheckUpdate && s.autoInstallUpdate);
+  const directory = dl?.directory;
 
-  // 挂载时恢复下载状态(下载中切换设置页回来不丢进度)
   useEffect(() => {
-    let disposed = false;
-    void updateCheckState().then((r) => { if (!disposed) setResult(r); });
-    void updateDownloadState().then((st) => {
-      if (!disposed && st && !st.done) setDl(st);
+    let readResult = true;
+    let readProgress = true;
+    const stopCheck = subscribeEvent<UpdateResult>("update-available", ({ payload }) => {
+      readResult = false;
+      setResult(payload);
     });
-    const stop = subscribeEvent<UpdateResult>("update-available", (e) => setResult(e.payload));
-    return () => { disposed = true; stop(); };
-  }, []);
-
-  // 进度事件订阅
-  useEffect(() => {
-    return subscribeEvent<DownloadProgress>("update-download-progress", (e) => {
-          setDl(e.payload);
-          if (e.payload.done && e.payload.error == null) {
-            void message.success("安装包下载完成,可立即安装");
-          } else if (e.payload.done && e.payload.error != null) {
-            void message.error(`下载失败:${e.payload.error}`);
-          }
+    const stopDownload = subscribeEvent<DownloadProgress | null>("update-download-progress", ({ payload }) => {
+      readProgress = false;
+      setProgress(payload);
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    void updateCheckState().then((r) => { if (readResult) setResult(r); });
+    void updateDownloadState().then((p) => { if (readProgress) setProgress(p); });
+    return () => {
+      readResult = readProgress = false;
+      stopCheck();
+      stopDownload();
+    };
   }, []);
 
   const doCheck = async () => {
     setChecking(true);
-    setResult(null);
     try {
       const r = await checkUpdateApi();
-      setResult(r);
       if (!r.success) {
-        void message.error(`检查更新失败:${r.errorMessage ?? "未知错误"}`);
-      } else if (!r.hasUpdate) {
-        void message.success(`已是最新版本(v${r.latestVersion || r.currentVersion})`);
+        void message.error(r.errorMessage ?? "检查更新失败");
+      } else {
+        setResult(r);
+        if (!r.hasUpdate) void message.success("已是最新版本");
       }
     } catch (e) {
       void message.error(String(e));
@@ -1833,28 +1892,9 @@ function AboutSection({
     }
   };
 
-  const startDownload = async () => {
-    if (!result?.downloadUrl) return;
-    setDlPath(null);
-    setDl({ downloaded: 0, total: result.fileSize ?? null, percent: 0, done: false, error: null });
+  const runAction = async (action: () => Promise<void>) => {
     try {
-      const path = await downloadUpdate(result.downloadUrl, result.sha256);
-      setDlPath(path);
-    } catch (e) {
-      if (String(e).includes("__cancelled__")) {
-        void message.info("下载已取消");
-      } else {
-        void message.error(String(e));
-      }
-      setDl(null);
-    }
-  };
-
-  const doInstall = async () => {
-    if (!dlPath) return;
-    try {
-      await runUpdateInstaller(dlPath);
-      void message.success("安装程序已启动;建议退出 NexClip 后完成安装");
+      await action();
     } catch (e) {
       void message.error(String(e));
     }
@@ -1917,63 +1957,44 @@ function AboutSection({
               <ReactMarkdown remarkPlugins={[remarkGfm]}>{result.releaseNotes}</ReactMarkdown>
             </div>
           )}
-          {/* 操作区三态:空闲下载 / 进度中 / 已完成待安装 */}
-          {!dl && (
-            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-              <Button size="small" type="primary" onClick={() => void startDownload()}>
-                下载更新
-              </Button>
-              <Button size="small" onClick={() => void openInExplorer(result.releaseUrl)}>
-                发布页
-              </Button>
-            </div>
-          )}
-          {dl && !dl.done && (
+          {dl?.phase === "downloading" ? (
             <div style={{ marginTop: 10 }}>
-              <Progress
-                percent={dl.percent < 0 ? 0 : dl.percent}
-                size="small"
-                status="active"
-                format={(p) => `${p ?? 0}%`}
-              />
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
-                <span style={{ fontSize: 11, color: "var(--ant-color-text-tertiary, #999)" }}>
-                  {dl.total
-                    ? `${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)}`
-                    : formatBytes(dl.downloaded)}
+              <Progress percent={dl.percent} size="small" status="active" />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12 }}>
+                  {formatBytes(dl.downloaded)} / {formatBytes(dl.total)}
                 </span>
-                <Button
-                  size="small"
-                  type="text"
-                  danger
-                  onClick={() => void cancelUpdateDownload()}
-                >
+                <Button size="small" type="text" danger onClick={() => void runAction(cancelUpdateDownload)}>
                   取消
                 </Button>
               </div>
             </div>
-          )}
-          {dl?.done && dl.error == null && (
-            <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center" }}>
-              <Button size="small" type="primary" onClick={() => void doInstall()}>
-                立即安装
-              </Button>
-              <Button size="small" onClick={() => void openInExplorer(dlPath ?? "")}>
-                打开所在位置
-              </Button>
-              <span style={{ fontSize: 11, color: "var(--ant-color-text-tertiary, #999)" }}>
-                安装前建议退出 NexClip
-              </span>
-            </div>
-          )}
-          {dl?.done && dl.error != null && (
-            <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-              <Button size="small" onClick={() => void startDownload()}>
-                重试下载
-              </Button>
-              <Button size="small" onClick={() => void openInExplorer(result.releaseUrl)}>
-                发布页
-              </Button>
+          ) : (
+            <div style={{ marginTop: 10 }}>
+              {status && <div role="status" style={{ fontSize: 12, marginBottom: 8 }}>{status}</div>}
+              {dl?.phase !== "installing" && (
+                <div style={{ display: "flex", gap: 8 }}>
+                  {ready ? dl?.installedCopy && (
+                    <Button size="small" type="primary"
+                      onClick={() => void runAction(() => runUpdateInstaller(result.latestVersion))}>
+                      {dl.phase === "installFailed" ? "重试安装并重启" : "立即更新并重启"}
+                    </Button>
+                  ) : (
+                    <Button size="small" type="primary"
+                      onClick={() => void runAction(() => downloadUpdate(result.latestVersion))}>
+                      {dl?.phase === "failed" ? "重试下载" : "下载更新"}
+                    </Button>
+                  )}
+                  {ready && directory && (
+                    <Button size="small" onClick={() => void runAction(() => openInExplorer(directory))}>
+                      打开下载目录
+                    </Button>
+                  )}
+                  <Button size="small" onClick={() => void openInExplorer(result.releaseUrl)}>
+                    发布页
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </Card>
