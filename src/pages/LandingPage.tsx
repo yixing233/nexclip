@@ -74,7 +74,7 @@ export default function LandingPage() {
             </svg>
             <span>GitHub</span>
           </a>
-          <button type="button" className="theme-toggle" aria-label="切换明暗模式" title="切换明暗模式">
+          <button type="button" className="theme-toggle" aria-label="切换明暗模式" title="切换明暗模式" aria-pressed="false">
             <Moon size={16} /><Sun size={16} />
           </button>
           <a className="primary" href="/index"><LogIn size={15} />进入控制台</a>

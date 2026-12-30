@@ -11,8 +11,11 @@ export function setupLanding(root: HTMLElement) {
   const preferred = localStorage.getItem('clipsync_theme')
   const dark = preferred === 'dark' || (preferred === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
   root.dataset.mode = dark ? 'dark' : 'light'
+  toggle.setAttribute('aria-pressed', String(dark))
   toggle.addEventListener('click', () => {
-    root.dataset.mode = root.dataset.mode === 'dark' ? 'light' : 'dark'
+    const nextDark = root.dataset.mode !== 'dark'
+    root.dataset.mode = nextDark ? 'dark' : 'light'
+    toggle.setAttribute('aria-pressed', String(nextDark))
     localStorage.setItem('clipsync_theme', root.dataset.mode)
   }, { signal })
 
