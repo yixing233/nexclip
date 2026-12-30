@@ -33,6 +33,16 @@ export interface DeviceConnectionDto {
   online: boolean;
 }
 
+const SQL_CHUNK_SIZE = 500;
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export class SyncService {
   private maxHistoryCount: number;
   /** 当前进程内最近一次连接上报的端口/地址。设备行已有 IP 时仍优先使用设备行。 */
@@ -66,8 +76,26 @@ export class SyncService {
   // ---------- 查询 ----------
   getCurrent(userId: string | null): EntryRow | null {
     if (!userId) return null;
-    return this.db.prepare('SELECT e.* FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ? ORDER BY e."Id" DESC LIMIT 1')
-      .get(userId) as unknown as EntryRow | null;
+    return this.db.prepare(`
+      SELECT * FROM (
+        SELECT * FROM (
+          SELECT e.* FROM "Entries" e
+          WHERE e."UploadUserId" = ?
+          ORDER BY e."Id" DESC
+          LIMIT 1
+        )
+        UNION ALL
+        SELECT * FROM (
+          SELECT e.* FROM "Devices" d
+          CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+          WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
+          ORDER BY e."Id" DESC
+          LIMIT 1
+        )
+      )
+      ORDER BY "Id" DESC
+      LIMIT 1
+    `).get(userId, userId) as unknown as EntryRow | null;
   }
 
   getById(id: number): EntryRow | null {
@@ -77,8 +105,13 @@ export class SyncService {
   ownsRecord(userId: string | null, key: number | string): boolean {
     if (!userId) return false;
     const field = typeof key === 'number' ? 'Id' : 'ImageRef';
-    return !!this.db.prepare(`SELECT 1 FROM Entries e JOIN Devices d ON d.Id=e.DeviceId
-      WHERE e.${field}=? AND COALESCE(e.UploadUserId,d.UserId)=?`).get(key, userId);
+    return !!this.db.prepare(`
+      SELECT 1 FROM "Entries" e
+      JOIN "Devices" d ON d."Id" = e."DeviceId"
+      WHERE e."${field}" = ?
+        AND (e."UploadUserId" = ? OR (e."UploadUserId" IS NULL AND d."UserId" = ?))
+      LIMIT 1
+    `).get(key, userId, userId);
   }
 
   getHistory(offset: number, limit: number, userId: string | null, q: string | null = null): { items: EntryDto[]; total: number } {
@@ -87,17 +120,68 @@ export class SyncService {
     // 文本搜索:LIKE 转义 %/_
     const like = q && q.trim() ? '%' + q.trim().replace(/[\\%_]/g, ch => '\\' + ch) + '%' : null;
     if (!userId) return { items: [], total: 0 };
-    // 按用户过滤:条目来源设备归属该用户
+    const branchLimit = Math.min(offset + limit, Number.MAX_SAFE_INTEGER);
+    // 按用户过滤:优先命中 UploadUserId 索引,并兼容旧库 UploadUserId IS NULL 回退到 Devices.UserId
     const total = Number((this.db.prepare(
       like
-        ? 'SELECT COUNT(*) AS c FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ? AND e."Text" LIKE ? ESCAPE \'\\\''
-        : 'SELECT COUNT(*) AS c FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ?',
-    ).get(...(like ? [userId, like] : [userId])) as { c: number }).c);
+        ? `SELECT (
+            SELECT COUNT(*) FROM "Entries" e
+            WHERE e."UploadUserId" = ? AND e."Text" LIKE ? ESCAPE '\\'
+          ) + (
+            SELECT COUNT(*) FROM "Devices" d
+            CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+            WHERE d."UserId" = ? AND e."UploadUserId" IS NULL AND e."Text" LIKE ? ESCAPE '\\'
+          ) AS c`
+        : `SELECT (
+            SELECT COUNT(*) FROM "Entries" e
+            WHERE e."UploadUserId" = ?
+          ) + (
+            SELECT COUNT(*) FROM "Devices" d
+            CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+            WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
+          ) AS c`,
+    ).get(...(like ? [userId, like, userId, like] : [userId, userId])) as { c: number }).c);
     const rows = this.db.prepare(
       like
-        ? 'SELECT e.* FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ? AND e."Text" LIKE ? ESCAPE \'\\\' ORDER BY e."Id" DESC LIMIT ? OFFSET ?'
-        : 'SELECT e.* FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ? ORDER BY e."Id" DESC LIMIT ? OFFSET ?',
-    ).all(...(like ? [userId, like, limit, offset] : [userId, limit, offset])) as unknown as EntryRow[];
+        ? `SELECT * FROM (
+            SELECT * FROM (
+              SELECT e.* FROM "Entries" e
+              WHERE e."UploadUserId" = ? AND e."Text" LIKE ? ESCAPE '\\'
+              ORDER BY e."Id" DESC
+              LIMIT ?
+            )
+            UNION ALL
+            SELECT * FROM (
+              SELECT e.* FROM "Devices" d
+              CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+              WHERE d."UserId" = ? AND e."UploadUserId" IS NULL AND e."Text" LIKE ? ESCAPE '\\'
+              ORDER BY e."Id" DESC
+              LIMIT ?
+            )
+          )
+          ORDER BY "Id" DESC
+          LIMIT ? OFFSET ?`
+        : `SELECT * FROM (
+            SELECT * FROM (
+              SELECT e.* FROM "Entries" e
+              WHERE e."UploadUserId" = ?
+              ORDER BY e."Id" DESC
+              LIMIT ?
+            )
+            UNION ALL
+            SELECT * FROM (
+              SELECT e.* FROM "Devices" d
+              CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+              WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
+              ORDER BY e."Id" DESC
+              LIMIT ?
+            )
+          )
+          ORDER BY "Id" DESC
+          LIMIT ? OFFSET ?`,
+    ).all(...(like
+      ? [userId, like, branchLimit, userId, like, branchLimit, limit, offset]
+      : [userId, branchLimit, userId, branchLimit, limit, offset])) as unknown as EntryRow[];
     return { items: rows.map(r => this.toDto(r)), total };
   }
 
@@ -237,6 +321,83 @@ export class SyncService {
     return this.toDto(this.getById(id)!);
   }
 
+  batchSetStarred(userId: string | null, ids: readonly number[], starred: boolean): number {
+    if (!userId) return 0;
+    const uniqueIds = [...new Set(ids.filter(id => Number.isInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) return 0;
+    const starVal = starred ? 1 : 0;
+    let changed = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const chunk of chunkArray(uniqueIds, SQL_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const authorized = this.db.prepare(`
+          SELECT e."Id" FROM "Entries" e
+          JOIN "Devices" d ON d."Id" = e."DeviceId"
+          WHERE e."Id" IN (${placeholders})
+            AND (e."UploadUserId" = ? OR (e."UploadUserId" IS NULL AND d."UserId" = ?))
+        `).all(...chunk, userId, userId) as Array<{ Id: number }>;
+        if (authorized.length === 0) continue;
+        const authIds = authorized.map(r => r.Id);
+        const updatePlaceholders = authIds.map(() => '?').join(',');
+        const res = this.db.prepare(
+          `UPDATE "Entries" SET "Starred" = ? WHERE "Id" IN (${updatePlaceholders})`,
+        ).run(starVal, ...authIds);
+        changed += Number(res.changes);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return changed;
+  }
+
+  batchDeleteEntries(userId: string | null, ids: readonly number[]): number {
+    if (!userId) return 0;
+    const uniqueIds = [...new Set(ids.filter(id => Number.isInteger(id) && id > 0))];
+    if (uniqueIds.length === 0) return 0;
+    const imagesToDelete: string[] = [];
+    let changed = 0;
+    let firstDeviceName: string | null = null;
+    let firstDeviceId: string | null = null;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const chunk of chunkArray(uniqueIds, SQL_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const authorized = this.db.prepare(`
+          SELECT e."Id", e."ImageRef", e."DeviceId", e."DeviceName"
+          FROM "Entries" e
+          JOIN "Devices" d ON d."Id" = e."DeviceId"
+          WHERE e."Id" IN (${placeholders})
+            AND (e."UploadUserId" = ? OR (e."UploadUserId" IS NULL AND d."UserId" = ?))
+        `).all(...chunk, userId, userId) as Array<{ Id: number; ImageRef: string | null; DeviceId: string; DeviceName: string | null }>;
+        if (authorized.length === 0) continue;
+        if (firstDeviceId === null) {
+          firstDeviceId = authorized[0].DeviceId;
+          firstDeviceName = authorized[0].DeviceName;
+        }
+        for (const row of authorized) {
+          if (row.ImageRef) imagesToDelete.push(row.ImageRef);
+        }
+        const authIds = authorized.map(r => r.Id);
+        const delPlaceholders = authIds.map(() => '?').join(',');
+        const res = this.db.prepare(`DELETE FROM "Entries" WHERE "Id" IN (${delPlaceholders})`).run(...authIds);
+        changed += Number(res.changes);
+      }
+      if (changed > 0) {
+        this.addActivity('delete', firstDeviceName ?? '?', `删除了 ${changed} 条剪贴板记录`, dbNow(), firstDeviceId);
+        this.trimHistory(imagesToDelete);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    for (const rel of imagesToDelete) this.tryDeleteImage(rel);
+    return changed;
+  }
+
   deleteEntry(id: number): void {
     const e = this.db.prepare('SELECT * FROM "Entries" WHERE "Id" = ?').get(id) as unknown as EntryRow | null;
     if (!e) return;
@@ -249,11 +410,25 @@ export class SyncService {
   clearHistory(userId: string): void {
     if (!userId) throw new PairError(403, '请先配对');
     // 按用户清空:只删该用户名下设备产生的条目
-    const rows = this.db.prepare('SELECT e."ImageRef" FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ? AND e."ImageRef" IS NOT NULL')
-      .all(userId) as unknown as { ImageRef: string }[];
+    const rows = this.db.prepare(`
+      SELECT e."ImageRef" FROM "Entries" e
+      WHERE e."UploadUserId" = ? AND e."ImageRef" IS NOT NULL
+      UNION ALL
+      SELECT e."ImageRef" FROM "Devices" d
+      CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+      WHERE d."UserId" = ? AND e."UploadUserId" IS NULL AND e."ImageRef" IS NOT NULL
+    `).all(userId, userId) as unknown as { ImageRef: string }[];
     for (const r of rows) this.tryDeleteImage(r.ImageRef);
-    this.db.prepare('DELETE FROM "Entries" WHERE "Id" IN (SELECT e."Id" FROM "Entries" e JOIN "Devices" d ON d."Id" = e."DeviceId" WHERE COALESCE(e."UploadUserId", d."UserId") = ?)')
-      .run(userId);
+    this.db.prepare(`
+      DELETE FROM "Entries" WHERE "Id" IN (
+        SELECT e."Id" FROM "Entries" e
+        WHERE e."UploadUserId" = ?
+        UNION ALL
+        SELECT e."Id" FROM "Devices" d
+        CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
+        WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
+      )
+    `).run(userId, userId);
     this.hub.broadcastCleared(userId);
   }
 
@@ -264,15 +439,20 @@ export class SyncService {
    * `WHERE starred = 0 ... OFFSET @limit` 保持一致。否则收藏只是本地标记,
    * 服务端一旦到量就会把最旧的收藏连同图片一起删掉,用户看到的是"收藏的条目自己消失了"。
    */
-  private trimHistory(): void {
+  private trimHistory(deferredImageUnlinks?: string[]): void {
     const overflow = this.db.prepare(
-      'SELECT * FROM "Entries" WHERE COALESCE("Starred", 0) = 0 ORDER BY "Id" DESC LIMIT -1 OFFSET ?')
-      .all(this.maxHistoryCount) as unknown as EntryRow[];
+      'SELECT "Id", "ImageRef" FROM "Entries" WHERE COALESCE("Starred", 0) = 0 AND "Id" > 0 ORDER BY "Id" DESC LIMIT -1 OFFSET ?')
+      .all(this.maxHistoryCount) as unknown as Array<{ Id: number; ImageRef: string | null }>;
     if (overflow.length === 0) return;
-    for (const e of overflow) if (e.ImageRef) this.tryDeleteImage(e.ImageRef);
+    if (deferredImageUnlinks) {
+      for (const e of overflow) if (e.ImageRef) deferredImageUnlinks.push(e.ImageRef);
+    } else {
+      for (const e of overflow) if (e.ImageRef) this.tryDeleteImage(e.ImageRef);
+    }
     // 删除语句再带一次收藏条件:即便上方查询与删除之间条目被收藏,也不会误删
-    for (const e of overflow) {
-      this.db.prepare('DELETE FROM "Entries" WHERE "Id" = ? AND COALESCE("Starred", 0) = 0').run(e.Id);
+    for (const chunk of chunkArray(overflow.map(e => e.Id), SQL_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      this.db.prepare(`DELETE FROM "Entries" WHERE "Id" IN (${placeholders}) AND COALESCE("Starred", 0) = 0`).run(...chunk);
     }
   }
 

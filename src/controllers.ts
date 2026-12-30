@@ -549,23 +549,12 @@ export async function handleApi(ctx: Ctx): Promise<boolean> {
     const rawIds = Array.isArray(json.ids) ? json.ids : [];
     const ids = [...new Set(rawIds.filter((x): x is number => Number.isInteger(x) && x > 0))];
     if (action === 'star' || action === 'unstar') {
-      const starred = action === 'star';
-      let changed = 0;
-      for (const id of ids) {
-        if (!canAccessRecord(id) || !svc.getById(id)) continue;
-        svc.updateEntryMetadata(id, { starred });
-        changed++;
-      }
+      const changed = svc.batchSetStarred(groupId, ids, action === 'star');
       sendJson(res, 200, { changed });
       return true;
     }
     if (action === 'delete') {
-      let changed = 0;
-      for (const id of ids) {
-        if (!canAccessRecord(id) || !svc.getById(id)) continue;
-        svc.deleteEntry(id);
-        changed++;
-      }
+      const changed = svc.batchDeleteEntries(groupId, ids);
       sendJson(res, 200, { changed });
       return true;
     }
