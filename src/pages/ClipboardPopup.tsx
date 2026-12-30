@@ -560,7 +560,7 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
               : Math.max(0, idx <= 0 ? 0 : idx - 1);
           return items[next]?.id ?? null;
         });
-      } else if (e.key === "Enter" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey
+      } else if (e.key === "Enter" && !e.defaultPrevented && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey
         && selectedId != null) {
         if (target?.closest("button,a,[role=button],[role=menuitem],[role=tab],[role=radio],.ant-segmented-item")) {
           return;
@@ -1715,7 +1715,16 @@ function EntryCard({
         className="entry-card"
         data-id={item.id}
         data-index={index}
+        tabIndex={0}
         onClick={() => batchMode ? onToggleCheck() : onSelect()}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            if (batchMode) onToggleCheck();
+            else onSelect();
+          }
+        }}
         onDoubleClick={() => { if (!batchMode) onPaste(false); }}
         onMouseEnter={() => setHover(true)}
         onMouseLeave={() => setHover(false)}
@@ -1779,12 +1788,20 @@ function EntryCard({
                 className="entry-drag-handle"
                 draggable
                 role="button"
+                tabIndex={0}
                 aria-label="拖到其他应用"
                 title="按住拖到其他应用"
                 onDragStart={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
                   onDragOut();
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onDragOut();
+                  }
                 }}
                 onClick={(event) => event.stopPropagation()}
                 onDoubleClick={(event) => event.stopPropagation()}

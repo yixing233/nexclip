@@ -239,6 +239,7 @@ export function OcrEngineSwitcher({ tone, disabled = false, onSelectEngine }: Oc
       if (event.key === "Escape") {
         event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onPointerDown, true);
@@ -289,7 +290,7 @@ export function OcrEngineSwitcher({ tone, disabled = false, onSelectEngine }: Oc
       ref={menuRef}
       className={`ocr-engine-popover tone-${tone}${menuPos.above ? " is-above" : ""}`}
       data-screenshot-part="ocr-engine-menu"
-      role="menu"
+      role="region"
       aria-label="选择 OCR 识别模型"
       style={{ left: menuPos.left, top: menuPos.top }}
       onMouseDown={(event) => event.stopPropagation()}
@@ -299,11 +300,12 @@ export function OcrEngineSwitcher({ tone, disabled = false, onSelectEngine }: Oc
         <span>OCR 识别模型</span>
         <span className="ocr-engine-popover-sub">切换后立即重新识别</span>
       </div>
-      <div className="ocr-engine-list">
+      <div className="ocr-engine-list" role="list">
         {engines.map((engine) => {
           const selected = engine.id === currentEngine;
           const downloadingThis = download?.engineId === engine.id;
           const otherDownloading = isDownloading && !downloadingThis;
+          const canActivateRow = engine.installed && engine.supported && !disabled;
           const badgeText = engine.id === "rapidocr-v5-server"
             ? "旗舰 GPU"
             : engine.id === "rapidocr-v5"
@@ -315,11 +317,16 @@ export function OcrEngineSwitcher({ tone, disabled = false, onSelectEngine }: Oc
             <div
               key={engine.id}
               className={`ocr-engine-item${selected ? " is-selected" : ""}${!engine.supported ? " is-disabled" : ""}`}
-              role="menuitemradio"
-              aria-checked={selected}
+              role="listitem"
+              tabIndex={canActivateRow ? 0 : undefined}
               onClick={() => {
-                if (!engine.supported || disabled) return;
-                if (engine.installed) {
+                if (!canActivateRow) return;
+                void activateEngine(engine.id);
+              }}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget || !canActivateRow) return;
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
                   void activateEngine(engine.id);
                 }
               }}
@@ -401,12 +408,10 @@ export function OcrEngineSwitcher({ tone, disabled = false, onSelectEngine }: Oc
         type="button"
         className={`ocr-engine-trigger tone-${tone}${open ? " is-open" : ""}`}
         data-screenshot-part="ocr-engine-switcher"
-        aria-haspopup="menu"
         aria-expanded={open}
         title="切换或下载 OCR 识别模型"
         disabled={disabled && !isDownloading}
         onMouseDown={(event) => {
-          event.preventDefault();
           event.stopPropagation();
         }}
         onClick={(event) => {

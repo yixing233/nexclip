@@ -722,7 +722,7 @@ export default function ScreenOverlay() {
         && Boolean(e.target.closest('input,textarea,[contenteditable=true],[role=combobox]'));
       const colorOverlayVisible = picking || (phase === "committed" && pickedColor) || showMagnifier;
       if (!isEditableTarget && colorOverlayVisible && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        if (e.key === "Tab") {
+        if (e.key.toLowerCase() === "f" && !e.repeat) {
           e.preventDefault();
           setColorFormat(nextColorFormat);
           return;
@@ -1345,7 +1345,7 @@ export default function ScreenOverlay() {
           {picking ? (
             <>
               <span>点击屏幕任意位置取色</span>
-              <span style={{ opacity: 0.65, fontSize: 11 }}>Tab 切换 · C 复制</span>
+              <span style={{ opacity: 0.65, fontSize: 11 }}>F 切换 · C 复制</span>
             </>
           ) : (
             <>
@@ -1358,7 +1358,7 @@ export default function ScreenOverlay() {
               <button
                 type="button"
                 data-screenshot-part="color-format-switch"
-                title="切换颜色格式（Tab）"
+                title="切换颜色格式（F）"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setColorFormat(nextColorFormat)}
                 style={{
@@ -2161,7 +2161,7 @@ function Magnifier({
         color: copied ? "#86efac" : "rgba(203,213,225,0.72)",
         fontSize: 10.5, marginTop: 2, whiteSpace: "nowrap",
       }}>
-        <span>{failed ? "复制失败，请重试" : copied ? "已复制颜色代码" : `${colorFormatLabel(format)} · Tab 切换 · C 复制`}</span>
+        <span>{failed ? "复制失败，请重试" : copied ? "已复制颜色代码" : `${colorFormatLabel(format)} · F 切换 · C 复制`}</span>
       </div>
     </div>
   );
