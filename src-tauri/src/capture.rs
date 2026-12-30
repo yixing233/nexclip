@@ -45,7 +45,7 @@ fn replay_payload(
                 return Err("缓存与原图不一致".into());
             }
             Ok(if *screenshot {
-                writer::WritePayload::Screenshot { png }
+                writer::WritePayload::Screenshot { png, source_path: fresh.source_app_path }
             } else {
                 writer::WritePayload::Image { png }
             })
@@ -485,11 +485,12 @@ mod tests {
             text: None, html: None, image_path: Some(path.to_string_lossy().into_owned()),
             image_ref: None, file_paths_json: None, content_hash: Some(recent.hash.clone()),
             device_id: "PC".into(), device_name: None, source_app_name: None,
-            source_app_path: None, source_app_icon: None, created_at_ticks: recent.ticks,
+            source_app_path: Some(r"C:\Apps\Editor.exe".into()), source_app_icon: None, created_at_ticks: recent.ticks,
             origin: ORIGIN_LOCAL, starred: false, remark: None, oversized: false,
         };
         assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),
-            writer::WritePayload::Screenshot { png: bytes } if bytes == png));
+            writer::WritePayload::Screenshot { png: bytes, source_path }
+                if bytes == png && owner_process_name(&source_path).as_deref() == Some("Editor")));
         recent.kind = CopyKind::Image { screenshot: false };
         assert!(matches!(replay_payload(&recent, fresh.clone(), true).unwrap(),
             writer::WritePayload::Image { png: bytes } if bytes == png));

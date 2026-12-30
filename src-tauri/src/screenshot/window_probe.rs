@@ -19,11 +19,32 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, EnumWindows, GetAncestor, GetClassNameW, GetLayeredWindowAttributes,
+    ChildWindowFromPointEx, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetLayeredWindowAttributes,
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
     CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
+
+// 计算器等 UWP 应用由系统托管，实际应用进程属于其 CoreWindow 子窗口。
+pub(super) fn screenshot_source_path(hwnd: HWND) -> Option<String> {
+    use crate::platform::monitor::window_process_path;
+    let path = window_process_path(hwnd)?;
+    Some(resolve_frame_host(path, || {
+        let child = unsafe {
+            FindWindowExW(hwnd, None, windows::core::w!("Windows.UI.Core.CoreWindow"), None)
+        }.ok()?;
+        window_process_path(child)
+    }))
+}
+
+fn resolve_frame_host(path: String, child_path: impl FnOnce() -> Option<String>) -> String {
+    if std::path::Path::new(&path).file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+    {
+        return child_path().unwrap_or(path);
+    }
+    path
+}
 
 // DWM 始终返回物理像素，GetWindowRect / ScreenToClient 则由调用线程的 DPI 上下文决定。
 // 只在同步查询期间切换，返回线程池之前恢复。
@@ -269,6 +290,15 @@ pub fn module_handle() -> windows::Win32::Foundation::HINSTANCE {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
+
+    #[test]
+    fn only_uwp_frame_hosts_use_the_core_window_source() {
+        let host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+        let app = r"C:\Apps\CalculatorApp.exe";
+        assert_eq!(resolve_frame_host(host.into(), || Some(app.into())), app);
+        assert_eq!(resolve_frame_host(host.to_lowercase(), || None), host.to_lowercase());
+        assert_eq!(resolve_frame_host(app.into(), || panic!("unexpected lookup")), app);
+    }
 
     #[test]
     fn probing_restores_thread_dpi() {

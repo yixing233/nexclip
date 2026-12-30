@@ -33,7 +33,7 @@ pub enum WritePayload {
     /// PNG 字节(同时写 PNG 与 CF_DIB 两种格式,最大化兼容)
     Image { png: Vec<u8> },
     /// 截图和贴图额外提供文件格式。同步和历史回放仍沿用 Image。
-    Screenshot { png: Vec<u8> },
+    Screenshot { png: Vec<u8>, source_path: Option<String> },
 }
 
 /// 只有确认尚未打开剪贴板时，手动粘贴才可以选择直接输入。
@@ -142,6 +142,25 @@ impl HistoryWriteRegistry {
 }
 
 static HISTORY_WRITE_SEQUENCES: OnceLock<Mutex<HistoryWriteRegistry>> = OnceLock::new();
+
+// 应用路径仅在本进程内传给监听线程，不能放进可被其他应用读取的剪贴板格式。
+static SCREENSHOT_SOURCE: Mutex<Option<(u32, String)>> = Mutex::new(None);
+
+fn remember_screenshot_source(payload: &WritePayload, seq: u32) {
+    let mut source = SCREENSHOT_SOURCE.lock().unwrap_or_else(|p| p.into_inner());
+    *source = match payload {
+        WritePayload::Screenshot { source_path: Some(path), .. } if seq != 0 => Some((seq, path.clone())),
+        _ => None,
+    };
+}
+
+pub(super) fn screenshot_source(seq: u32, owned_by_writer: bool) -> Option<String> {
+    if !owned_by_writer {
+        return None;
+    }
+    SCREENSHOT_SOURCE.lock().unwrap_or_else(|p| p.into_inner())
+        .as_ref().filter(|(written, _)| *written == seq).map(|(_, path)| path.clone())
+}
 
 fn history_marker_format() -> u32 {
     static FORMAT: OnceLock<u32> = OnceLock::new();
@@ -338,6 +357,7 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
         if set_data(history_marker_format(), &[1]).is_ok() { written_seq = GetClipboardSequenceNumber(); }
         remember_history_write(written_seq);
     }
+    remember_screenshot_source(&job.payload, written_seq);
     // Windows may publish the final clipboard sequence while CloseClipboard runs.
     // After releasing the lock, only trust a changed sequence if our
     // listener window is still the owner. That keeps a racing external copy recordable.
@@ -348,8 +368,11 @@ unsafe fn write(job: &Job) -> Result<WriteOutcome, String> {
     let committed_seq = GetClipboardSequenceNumber();
     let still_owned_by_writer =
         GetClipboardOwner().is_ok_and(|owner| owner == monitor::listener_window());
-    if job.skip_capture && still_owned_by_writer && committed_seq != written_seq {
-        remember_history_write(committed_seq);
+    if still_owned_by_writer && committed_seq != written_seq {
+        if job.skip_capture {
+            remember_history_write(committed_seq);
+        }
+        remember_screenshot_source(&job.payload, committed_seq);
     }
     let validation_seq = committed_sequence(written_seq, committed_seq, still_owned_by_writer);
     Ok(WriteOutcome::Written(validation_seq))
@@ -588,7 +611,7 @@ fn prepare(payload: &WritePayload) -> Result<Vec<(u32, Vec<u8>)>, String> {
             }
             Ok(vec![(15, hdrop_bytes(&alive))])
         }
-        WritePayload::Image { png } | WritePayload::Screenshot { png } => {
+        WritePayload::Image { png } | WritePayload::Screenshot { png, .. } => {
             let dib = png_to_dib(png)?;
             let mut formats = vec![
                 (unsafe { register_format("PNG") }, png.clone()),
@@ -723,9 +746,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screenshot_source_follows_only_the_matching_writer_and_sequence() {
+        let shot = |path: &str| WritePayload::Screenshot {
+            png: vec![], source_path: Some(path.to_string()),
+        };
+        let editor = r"C:\Apps\Editor.exe";
+        let browser = r"C:\Apps\Browser.exe";
+        remember_screenshot_source(&shot(editor), 101);
+        assert_eq!(screenshot_source(101, true).as_deref(), Some(editor));
+        assert_eq!(screenshot_source(101, false), None);
+        assert_eq!(screenshot_source(102, true), None);
+        // CloseClipboard 可能生成最终序列号；重复读取同一截图不应丢掉来源。
+        remember_screenshot_source(&shot(editor), 102);
+        assert!(monitor::should_filter_process(screenshot_source(102, true).as_deref(), &["Editor".into()]));
+        assert_eq!(screenshot_source(102, true).as_deref(), Some(editor));
+        remember_screenshot_source(&shot(browser), 103);
+        assert_eq!(screenshot_source(102, true), None);
+        assert_eq!(screenshot_source(103, true).as_deref(), Some(browser));
+        remember_screenshot_source(&WritePayload::Image { png: vec![] }, 104);
+        assert_eq!(screenshot_source(103, true), None);
+        assert_eq!(screenshot_source(104, true), None);
+    }
+
+    #[test]
     fn screenshot_provides_identical_png_file_and_bitmap() {
         let png = crate::screenshot::encode_png(&image::RgbaImage::new(3, 2)).unwrap();
-        let formats = prepare(&WritePayload::Screenshot { png: png.clone() }).unwrap();
+        let formats = prepare(&WritePayload::Screenshot {
+            png: png.clone(), source_path: Some(r"C:\Apps\Editor.exe".into()),
+        }).unwrap();
+        assert_eq!(formats.len(), 4);
+        assert_eq!(formats[2].1, [1]);
         assert_eq!(formats[0].1, png);
         assert_eq!(formats[1].0, 8);
         assert_eq!(formats[2].0, unsafe { screenshot_format() });

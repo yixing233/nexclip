@@ -58,7 +58,7 @@ pub(super) fn cancel(revision: u64) -> Option<u32> {
 pub fn start(
     app: AppHandle,
     revision: u64,
-    frame: FrozenFrame,
+    mut frame: FrozenFrame,
     rect: Region,
 ) -> Result<(), String> {
     let monitor_id = frame.monitor_id;
@@ -88,8 +88,9 @@ pub fn start(
         .name("manual-scroll".into())
         .spawn(move || {
             let first = super::crop_rgba(&frame, rect).expect("validated capture region");
+            let source_path = frame.source_path.take();
             drop(frame);
-            run(&app, &label, revision, origin, rect, Stitch::new(first));
+            run(&app, &label, revision, origin, rect, Stitch::new(first), source_path);
         })
         .map_err(|e| {
             cancel(revision);
@@ -119,6 +120,7 @@ fn run(
     origin: (i32, i32),
     rect: Region,
     mut stitch: Stitch,
+    source_path: Option<String>,
 ) {
     let mut last = None;
     let mut report = |height, status| {
@@ -173,7 +175,7 @@ fn run(
                     return Err("截图已取消".into());
                 }
                 crate::platform::writer::submit(
-                    crate::platform::writer::WritePayload::Screenshot { png },
+                    crate::platform::writer::WritePayload::Screenshot { png, source_path: source_path.clone() },
                     8000,
                 )
             });

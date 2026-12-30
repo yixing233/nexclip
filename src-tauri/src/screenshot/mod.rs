@@ -20,11 +20,16 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
 use crate::settings;
+use window_probe::screenshot_source_path;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// 冻结帧:单显示器的 RGBA 截图(物理像素)。
 #[derive(Clone)]
 pub struct FrozenFrame {
     pub monitor_id: u32,
+    /// 覆盖窗获得焦点前的应用，随像素快照传递，不发送给 WebView。
+    pub(crate) source_path: Option<String>,
     // 会话快照只复制引用，避免每次查询显示器都拷贝全部屏幕的像素。
     pub rgba: Arc<Vec<u8>>,
     pub width: u32,
@@ -111,7 +116,8 @@ pub(crate) fn force_opaque(img: &mut image::RgbaImage) {
 }
 
 /// xcap Monitor → 冻结帧。xcap 的 x()/y() 是虚拟桌面物理坐标。
-fn capture_frames(include_cursor: bool) -> Result<Vec<FrozenFrame>, String> {
+fn capture_frames(include_cursor: bool, foreground: HWND) -> Result<Vec<FrozenFrame>, String> {
+    let source_path = screenshot_source_path(foreground);
     let cursor = include_cursor.then(crate::platform::app_icon::cursor_image).flatten();
     let monitors = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败: {e}"))?;
     if monitors.is_empty() {
@@ -132,6 +138,7 @@ fn capture_frames(include_cursor: bool) -> Result<Vec<FrozenFrame>, String> {
         }
         frames.push(FrozenFrame {
             monitor_id: idx as u32,
+            source_path: source_path.clone(),
             rgba: Arc::new(img.into_raw()),
             width: fw,
             height: fh,
@@ -291,8 +298,8 @@ fn capture_is_current(revision: u64) -> bool {
 
 fn run_capture(app: &AppHandle, revision: u64) -> Result<(), String> {
     let t0 = std::time::Instant::now();
-    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    let frames = capture_frames(crate::capture_options(app).cursor)?;
+    let foreground = unsafe { GetForegroundWindow() };
+    let frames = capture_frames(crate::capture_options(app).cursor, foreground)?;
     log::info!("[截图计时] 截屏: {:?} ({} 显示器)", t0.elapsed(), frames.len());
     if !capture_is_current(revision) {
         return Ok(());
@@ -426,7 +433,13 @@ pub async fn screenshot_refresh(app: AppHandle, revision: u64, monitor_id: u32) 
             .ok_or("显示器布局已改变，请重新截图")?;
         let cursor = crate::capture_options(&app).cursor;
         overlay::hide(&window)?;
-        let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let foreground = unsafe { GetForegroundWindow() };
+        // 刷新时覆盖窗可能尚未交还焦点，此时保留原截图的来源。
+        let mut pid = 0;
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+        if pid != 0 && pid != std::process::id() {
+            frame.source_path = screenshot_source_path(foreground);
+        }
         unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
         let image = monitor.capture_image();
         let windows = window_probe::visible_windows();
@@ -588,10 +601,9 @@ fn cursor_pos() -> (i32, i32) {
 }
 
 /// 前台窗口物理矩形(DWM 扩展边界优先)。
-fn foreground_window_rect() -> Option<RectI> {
+fn foreground_window_rect(hwnd: HWND) -> Option<RectI> {
     let _dpi = window_probe::PhysicalPixels::enter();
     unsafe {
-        let hwnd = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         if hwnd.is_invalid() {
             return None;
         }
@@ -617,6 +629,7 @@ pub fn quick_capture_screen(app: &AppHandle) {
     if in_session() {
         return;
     }
+    let source_path = screenshot_source_path(unsafe { GetForegroundWindow() });
     let (cx, cy) = cursor_pos();
     let monitors = match xcap::Monitor::all() {
         Ok(v) => v,
@@ -643,7 +656,7 @@ pub fn quick_capture_screen(app: &AppHandle) {
     match encode_png(&img) {
         Ok(png) => {
             let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Screenshot { png },
+                crate::platform::writer::WritePayload::Screenshot { png, source_path },
                 5000,
             );
         }
@@ -657,9 +670,11 @@ pub fn quick_capture_window(app: &AppHandle) {
     if in_session() {
         return;
     }
-    let Some(rect) = foreground_window_rect() else {
+    let foreground = unsafe { GetForegroundWindow() };
+    let Some(rect) = foreground_window_rect(foreground) else {
         return log::error!("快捷截窗:未获取前台窗口");
     };
+    let source_path = screenshot_source_path(foreground);
     let (cx, cy) = (rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2);
     let monitors = match xcap::Monitor::all() {
         Ok(v) => v,
@@ -704,7 +719,7 @@ pub fn quick_capture_window(app: &AppHandle) {
     match encode_png(&cropped) {
         Ok(png) => {
             let _ = crate::platform::writer::submit(
-                crate::platform::writer::WritePayload::Screenshot { png },
+                crate::platform::writer::WritePayload::Screenshot { png, source_path },
                 5000,
             );
         }
@@ -771,6 +786,7 @@ fn monitor_frame(monitor_id: u32) -> FrozenFrame {
         if let Ok(img) = m.capture_image() {
             return FrozenFrame {
                 monitor_id,
+                source_path: None,
                 rgba: Arc::default(),
                 width: img.width(),
                 height: img.height(),
@@ -782,6 +798,7 @@ fn monitor_frame(monitor_id: u32) -> FrozenFrame {
     }
     FrozenFrame {
         monitor_id,
+        source_path: None,
         rgba: Arc::default(),
         width: 1920,
         height: 1080,
@@ -1039,6 +1056,7 @@ fn monitor_geometries() -> Result<Vec<FrozenFrame>, String> {
         .enumerate()
         .map(|(idx, m)| FrozenFrame {
             monitor_id: idx as u32,
+            source_path: None,
             rgba: Arc::default(),
             width: m.width().unwrap_or(1920) as u32,
             height: m.height().unwrap_or(1080) as u32,
@@ -1056,6 +1074,7 @@ mod tests {
     fn frame(monitor_id: u32, x: i32, scale_factor: f64) -> FrozenFrame {
         FrozenFrame {
             monitor_id,
+            source_path: Some(r"C:\Apps\Editor.exe".into()),
             rgba: Arc::new((0..32).collect()),
             width: 4,
             height: 2,
@@ -1091,6 +1110,7 @@ mod tests {
     fn frame_snapshots_share_pixels_and_preserve_crop_and_png() {
         let original = frame(1, -4, 1.5);
         let snapshot = original.clone();
+        assert_eq!(snapshot.source_path.as_deref(), Some(r"C:\Apps\Editor.exe"));
         assert!(Arc::ptr_eq(&original.rgba, &snapshot.rgba));
         let rect = physical_crop_rect(&snapshot, 1.0, 0.0, 1.0, 1.0);
         let crop = crop_rgba(&snapshot, rect).unwrap();

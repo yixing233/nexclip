@@ -2467,7 +2467,7 @@ fn screenshot_crop(
     annotation_png: Option<&[u8]>,
     adjustments: Option<&crate::screenshot::Adjustments>,
     corner_radius: u32,
-) -> Result<image::RgbaImage, String> {
+) -> Result<(image::RgbaImage, Option<String>), String> {
     let sess = crate::screenshot::session_frames_public();
     let frame = sess
         .into_iter()
@@ -2484,7 +2484,7 @@ fn screenshot_crop(
     crate::screenshot::composite_annotation(&mut img, annotation_png, frame.scale_factor)?;
     let phys_radius = (corner_radius as f64 * frame.scale_factor).round() as u32;
     crate::screenshot::apply_corner_radius(&mut img, phys_radius);
-    Ok(img)
+    Ok((img, frame.source_path))
 }
 
 #[tauri::command]
@@ -2535,7 +2535,7 @@ pub async fn screenshot_copy(
                 }
             })
             .transpose()?;
-        let img = screenshot_crop(
+        let (img, source_path) = screenshot_crop(
             monitor_id,
             &rect,
             ann.as_deref(),
@@ -2543,7 +2543,7 @@ pub async fn screenshot_copy(
             corner_radius.unwrap_or(0),
         )?;
         let png = crate::screenshot::encode_png(&img)?;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png }, 5000)
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png, source_path }, 5000)
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -2568,7 +2568,7 @@ pub async fn screenshot_ocr(
     };
     drop(state);
     tauri::async_runtime::spawn_blocking(move || {
-        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
+        let (img, _) = screenshot_crop(monitor_id, &rect, None, None, 0)?;
         let png = crate::screenshot::encode_png(&img)?;
         crate::clipboard_tools::ocr_png(&engine, &png)
             .map_err(|error| format!("截图 OCR 失败: {error}"))
@@ -2583,7 +2583,7 @@ pub async fn screenshot_formula(
     rect: ScreenshotRect,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let img = screenshot_crop(monitor_id, &rect, None, None, 0)?;
+        let (img, _) = screenshot_crop(monitor_id, &rect, None, None, 0)?;
         crate::ocr_engines::recognize_formula(&img)
     })
     .await
@@ -2604,7 +2604,7 @@ pub fn screenshot_save(
     let ann = annotation_png.as_deref().and_then(|s| {
         if s.is_empty() { None } else { Some(decode_data_url(s)) }
     }).transpose()?;
-    let img = screenshot_crop(
+    let (img, _) = screenshot_crop(
         monitor_id,
         &rect,
         ann.as_deref(),
@@ -2701,13 +2701,13 @@ pub async fn screenshot_pin(
     // 裁剪 + 编码 + 写盘:CPU/IO 密集,放到阻塞线程池
     let pin_id = uuid::Uuid::new_v4().simple().to_string();
     let pin_id_task = pin_id.clone();
-    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<(u32, u32), String> {
-        let img = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0)?;
+    let (width, height, source_path) = tauri::async_runtime::spawn_blocking(move || {
+        let (img, source_path) = screenshot_crop(monitor_id, &rect, ann.as_deref(), None, 0)?;
         let path = crate::screenshot::pin_path(&pin_id_task);
         let png = crate::screenshot::encode_png(&img)?;
         std::fs::write(&path, png).map_err(|e| format!("贴图缓存写入失败: {e}"))?;
         log::info!("贴图缓存已写入: {} ({}x{})", path.display(), img.width(), img.height());
-        Ok((img.width(), img.height()))
+        Ok::<_, String>((img.width(), img.height(), source_path))
     })
     .await
     .map_err(|e| format!("贴图任务失败: {e}"))??;
@@ -2715,7 +2715,12 @@ pub async fn screenshot_pin(
     // 先结束截图会话(恢复覆盖窗/键盘钩子),再创建贴图窗口
     crate::screenshot::cancel(&app);
 
-    spawn_pin_windows(&app, &pin_id, screen_pos, prepared.0, prepared.1)
+    set_pin_source(&pin_id, source_path);
+    let result = spawn_pin_windows(&app, &pin_id, screen_pos, width, height);
+    if result.is_err() {
+        forget_pin_tools(&pin_id);
+    }
+    result
 }
 
 fn pin_outer_position_for_inner_origin(
@@ -3150,6 +3155,7 @@ where
         .await
         .map_err(|error| format!("替换贴图任务失败: {error}"))??;
 
+    set_pin_source(&pin_id, None);
     let new_size = fit_pin_size(current_bounds, image_w, image_h);
     pin.set_size(new_size)
         .map_err(|error| format!("调整贴图窗口尺寸失败: {error}"))?;
@@ -3352,6 +3358,8 @@ pub struct PinToolsState {
     scale_menu_open: bool,
     #[serde(skip)]
     presented_revision: Option<u64>,
+    #[serde(skip)]
+    source_path: Option<String>,
 }
 
 static PIN_TOOLS_STATES: std::sync::LazyLock<
@@ -3360,6 +3368,11 @@ static PIN_TOOLS_STATES: std::sync::LazyLock<
 
 pub(crate) fn forget_pin_tools(pin_id: &str) {
     PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner()).remove(pin_id);
+}
+
+fn set_pin_source(pin_id: &str, source_path: Option<String>) {
+    let mut states = PIN_TOOLS_STATES.lock().unwrap_or_else(|p| p.into_inner());
+    states.entry(pin_id.to_owned()).or_default().source_path = source_path;
 }
 
 /// 前端先订阅事件再读取快照，覆盖工具窗首次加载时错过的显示请求。
@@ -4451,7 +4464,8 @@ pub async fn pin_copy(pin_id: String) -> Result<(), String> {
         // 输出 = 原图 + 标注层合成
         let img = crate::screenshot::pin_composited(&pin_id)?;
         let png = crate::screenshot::encode_png(&img)?;
-        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png }, 5000)
+        let source_path = pin_tools_state(pin_id).source_path;
+        crate::platform::writer::submit(crate::platform::writer::WritePayload::Screenshot { png, source_path }, 5000)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -4484,6 +4498,20 @@ pub fn pin_save(pin_id: String) -> Result<Option<String>, String> {
 mod tests {
     use super::*;
     use crate::history::{HistoryItem, ORIGIN_LOCAL, ORIGIN_MANUAL, ORIGIN_REMOTE};
+
+    #[test]
+    fn pin_source_stays_with_its_image_and_is_not_exposed_to_the_toolbar() {
+        let pin = uuid::Uuid::new_v4().to_string();
+        let path = r"C:\Apps\Editor.exe";
+        set_pin_source(&pin, Some(path.into()));
+        let state = pin_tools_state(pin.clone());
+        assert_eq!(state.source_path.as_deref(), Some(path));
+        assert!(serde_json::to_value(state).unwrap().get("sourcePath").is_none());
+        set_pin_source(&pin, None);
+        assert!(pin_tools_state(pin.clone()).source_path.is_none());
+        forget_pin_tools(&pin);
+        assert!(!PIN_TOOLS_STATES.lock().unwrap().contains_key(&pin));
+    }
 
     fn item(origin: i32, device_id: &str, text: Option<&str>) -> HistoryItem {
         HistoryItem {

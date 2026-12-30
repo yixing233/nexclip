@@ -759,7 +759,9 @@ pub(crate) fn read_for_capture(
     rich_text: bool,
 ) -> CaptureRead {
     let owner = unsafe { GetClipboardOwner() }.unwrap_or_default();
-    let owner_path = window_process_path(owner);
+    let owned_by_writer = !owner.is_invalid() && owner == listener_window();
+    let owner_path = super::writer::screenshot_source(seq, owned_by_writer)
+        .or_else(|| window_process_path(owner));
     if filter.is_some_and(|custom| should_filter_process(owner_path.as_deref(), custom)) {
         let source = owner_path.as_deref().and_then(|p| p.rsplit(['/', '\\']).next());
         log::info!("已按来源过滤剪贴板更新(seq={seq}, source={})", source.unwrap_or("unknown"));
@@ -949,7 +951,7 @@ unsafe fn html_format_id() -> u32 {
 
 // ---- 来源应用(简化版 SourceAppDetector;图标缓存待后续) ----
 
-fn window_process_path(hwnd: HWND) -> Option<String> {
+pub(crate) fn window_process_path(hwnd: HWND) -> Option<String> {
     if hwnd.is_invalid() {
         return None;
     }
