@@ -495,19 +495,9 @@ pub fn chat_clear(
     include_transfer_files: Option<bool>,
 ) -> Result<usize, String> {
     let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-    let wave = crate::settings::resolve_storage_dir(&guard.settings.storage_dir)
-        .join("chat-cleared.wave");
-    // 记录"清空时的最大 server_id",防止下次连接服务器又把删掉的旧消息补齐回来。
-    let max_server_id = guard.history.max_chat_server_id().map_err(|e| e.to_string())?;
     let mut removed = guard.history.clear_chat().map_err(|e| e.to_string())?;
     if include_transfer_files.unwrap_or(true) {
         removed += guard.history.clear_transfer_files().map_err(|e| e.to_string())?;
-    }
-    if let Some(id) = max_server_id {
-        if let Some(dir) = wave.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&wave, id.to_string());
     }
     Ok(removed)
 }
@@ -966,10 +956,13 @@ pub fn settings_set(
         }
     }
 
-    if let Some(dir) = storage_dir_to_apply {
-        // 先切换历史库；切换失败时保留旧目录设置。
-        let resolved = settings::resolve_storage_dir(&dir);
-        if let Err(error) = history.reopen(&resolved) {
+    let reconnect = current.server_url != next.server_url || storage_dir_to_apply.is_some();
+    if reconnect {
+        let result = match storage_dir_to_apply {
+            Some(dir) => history.reopen_for_server(&settings::resolve_storage_dir(&dir), &next.server_url),
+            None => history.bind_server(&next.server_url),
+        };
+        if let Err(error) = result {
             if autostart_changed {
                 if let Err(restore_error) =
                     crate::platform::autostart::apply(current.boot_start_enabled)
@@ -978,7 +971,7 @@ pub fn settings_set(
                 }
             }
             restore_hotkeys(current, hotkeys_changed);
-            return Err(format!("切换储存目录失败: {error}"));
+            return Err(format!("切换同步服务器或储存目录失败: {error}"));
         }
     }
 
@@ -994,10 +987,16 @@ pub fn settings_set(
     }
 
     *current = next;
+    if reconnect {
+        crate::sync::engine::notify_settings_changed();
+    }
     settings::save_settings(current);
     crate::platform::hotkey::set_excluded_apps(&current.capture_options.excluded_apps);
     // The tray reads the current preferences; release AppState before rebuilding it.
     drop(guard);
+    if reconnect {
+        let _ = app.emit("history-refresh", ());
+    }
     if tray_needs_update {
         crate::update_tray_menu(&app);
     }
@@ -1611,9 +1610,9 @@ pub async fn sync_pair_confirm(
         }
         guard.settings.auth_token = token;
         guard.settings.is_paired = true;
+        crate::sync::engine::notify_settings_changed();
         crate::settings::save_settings(&guard.settings);
     }
-    crate::sync::engine::notify_settings_changed();
     let _ = app.emit("settings-changed", ());
     Ok(())
 }
@@ -1685,6 +1684,9 @@ pub async fn sync_send_text(
     };
     {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.settings.server_url != server_url || guard.settings.auth_token != token {
+            return Err("同步服务器已切换".into());
+        }
         // 手动互传条目绝不去重(旧版铁律):否则相同内容会合并到旧条目上,
         // 对话流丢消息,且 touch_by_hash 会把旧条目的 origin/device 改写。
         guard.history.insert(&item).map_err(|e| e.to_string())?;
@@ -4505,6 +4507,22 @@ mod tests {
             remark: None,
             oversized: false,
         }
+    }
+
+    #[test]
+    fn edited_rich_text_never_pastes_the_original_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::history::HistoryStore::open(dir.path()).unwrap();
+        let mut row = item(ORIGIN_LOCAL, "pc", Some("old"));
+        row.html = Some("<b>old</b>".into());
+        let id = store.insert_local(&row).unwrap();
+        store.update_text(id, "old").unwrap();
+        assert_eq!(store.find_by_id(id).unwrap().unwrap().html, row.html);
+        store.update_text(id, "new").unwrap();
+        let edited = store.find_by_id(id).unwrap().unwrap();
+        assert!(matches!(payload_from_item(&edited, true).unwrap(),
+            crate::platform::writer::WritePayload::Text { text, html: None } if text == "new"));
+        assert_eq!(store.pending_uploads(1).unwrap(), vec![(id, 2)]);
     }
 
     #[test]

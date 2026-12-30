@@ -107,6 +107,7 @@ async function openMockPage(label, options = {}, fixtureOptions = {}) {
         if (cmd === "pin_selection") state.emit("pin:selection", args.clear ? [] : ["transform", "other"]);
         if (cmd === "pin_image_path" && label === "pin-transform") return "test.png";
         if (cmd === "pin_text_get" && label === "pin-text") return "Sample text";
+        if (cmd === "pin_annotation_get") return [null, null];
         if (cmd === "plugin:window|scale_factor") return 1;
         if (cmd === "plugin:window|set_size") return null;
         if (cmd === "pin_tools_state") return { ...state.pinTools };
@@ -282,11 +283,11 @@ async function assertFullAnnotationRow(page) {
   assert.ok(await row.evaluate(el => {
     const bar = el.getBoundingClientRect();
     const buttons = [...el.querySelectorAll("button")];
-    return el.scrollWidth <= el.clientWidth && buttons.length === 15 && buttons.every(button => {
+    return el.scrollWidth <= el.clientWidth && buttons.length === 16 && buttons.every(button => {
       const rect = button.getBoundingClientRect();
       return rect.left >= bar.left && rect.right <= bar.right && rect.top === buttons[0].getBoundingClientRect().top;
     });
-  }), "all 15 tools fit on one row without scrolling");
+  }), "all 16 tools fit on one row without scrolling");
 }
 
 // 输入时文字在 DOM，确认后在画布。截取白色或蓝色底图上的红字，比较实际像素位置。
@@ -499,6 +500,79 @@ async function verifyTextBox() {
 
 async function verifyLayouts() {
   {
+    const page = await openOverlay(920, 680, 1);
+    await selectRect(page, [60, 90], [710, 450]);
+    const button = name => page.getByRole("button", { name, exact: true });
+    const region = () => bounds(page, '[data-screenshot-part="selection-border"]');
+    const original = await region();
+    const radius = page.getByRole("slider", { name: "圆角", exact: true });
+    await button("矩形").click();
+    await radius.press("End");
+    await dragMouse(page, 160, 160, 290, 280);
+    await radius.press("Home");
+    await dragMouse(page, 360, 160, 490, 280);
+    await page.mouse.click(225, 160);
+    await settleLayout(page);
+    assert.equal(await radius.inputValue(), "36", "clicking the outline reopens that object's style");
+    assert.equal(await button("选择").getAttribute("aria-pressed"), "true");
+    await radius.press("Home");
+    await page.mouse.click(560, 330);
+    assert.equal(await radius.count(), 0);
+    await button("箭头").click();
+    await button("选择").click();
+    await dragMouse(page, 220, 210, 250, 230);
+    assert.deepEqual(await region(), original, "dragging a hollow rectangle moves only the annotation");
+    const ink = () => page.locator(".konvajs-content canvas").last().evaluate(canvas => {
+      const ctx = canvas.getContext("2d");
+      return [[165,160], [195,180], [365,160]].map(([x,y]) => ctx.getImageData(x-60,y-90,1,1).data[3] > 0);
+    });
+    await page.mouse.click(560, 330);
+    await settleLayout(page);
+    assert.deepEqual(await ink(), [false, true, true], "moved rectangle has square corners and the second stays put");
+    await page.mouse.click(250, 180);
+    await page.keyboard.press("Delete");
+    await settleLayout(page);
+    assert.deepEqual(await ink(), [false, false, true]);
+    await page.keyboard.press("Control+z");
+    await settleLayout(page);
+    assert.deepEqual(await ink(), [false, true, true]);
+    await page.close();
+    passed.push("截图中直接重选矩形、恢复并修改样式、拖动空心区域、删除与撤销");
+  }
+  {
+    const pin = await openMockPage("pin-text", { viewport: { width: 480, height: 320 } });
+    const tools = await openMockPage("pin-tools-text", { viewport: { width: 640, height: 160 } }, {
+      pinTools: { revision: 1, visible: true, editing: true, scaleMenuOpen: false },
+    });
+    await waitForPinToolsReady(tools);
+    await pin.getByText("Sample text").waitFor();
+    await pin.evaluate(() => fixture.emit("pin:edit", { pinId: "text", editing: true }));
+    await pin.locator(".konvajs-content").waitFor({ timeout: 3000 });
+    const relay = async (from, to, event) => {
+      const message = await from.evaluate(event => fixture.calls.findLast(
+        c => c.cmd === "plugin:event|emit_to" && c.args.event === event)?.args, event);
+      assert.ok(message, event);
+      await to.evaluate(({ event, payload }) => fixture.emit(event, payload), message);
+      await settleLayout(to);
+    };
+    const button = name => tools.getByRole("button", { name, exact: true });
+    await button("箭头").click();
+    await relay(tools, pin, "pin:annotation-tool");
+    await dragMouse(pin, 70, 150, 340, 150);
+    await pin.mouse.click(200, 150);
+    await relay(pin, tools, "pin:annotation-selection");
+    assert.equal(await button("选择").getAttribute("aria-pressed"), "true");
+    await button("颜色 #0099ff").click();
+    await relay(tools, pin, "pin:selection-config");
+    await pin.keyboard.press("Control+Enter");
+    await pin.waitForFunction(() => fixture.calls.some(c => c.cmd === "pin_annotation_save"));
+    const nodes = await pin.evaluate(() => JSON.parse(fixture.calls.find(c => c.cmd === "pin_annotation_save").args.annotationJson).nodes);
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].children[0].attrs.stroke, "#0099ff");
+    await Promise.all([pin.close(), tools.close()]);
+    passed.push("贴图工具栏同步选中箭头的属性，改色后保存为单个可编辑对象");
+  }
+  {
     const page = await openOverlay(860, 580, 1, 1.25);
     const lastCopy = () => page.evaluate(() => fixture.calls.filter(call => call.cmd === "smart_exec").at(-1)?.args.action.arg);
     await selectRect(page, [100, 90], [540, 210]);
@@ -652,20 +726,18 @@ async function verifyLayouts() {
       c.cmd === "screenshot_cancel" || c.cmd === "plugin:window|close")), false);
     passed.push(mode + "调色板支持拖动选色、收藏和 Esc 收起");
 
-    if (mode !== "全局批注") {
-      await button("文字").click();
-      const font = page.getByRole("combobox", { name: "字体" });
-      await font.click();
-      const fonts = page.getByRole("listbox", { name: "字体" });
-      await fonts.waitFor();
-      assert.deepEqual(await fonts.getByRole("option").allTextContents(), [
-        "系统默认", "微软雅黑", "宋体", "黑体", "楷体", "仿宋", "Arial", "Consolas",
-      ]);
-      if (!pin) assert.ok(await fonts.evaluate(el => el.scrollHeight <= el.clientHeight));
-      await fonts.getByRole("option", { name: "仿宋" }).click();
-      assert.equal(await font.textContent(), "仿宋");
-      passed.push(mode + "仅显示 8 项常用字体，可切换为仿宋");
-    }
+    await button("文字").click();
+    const font = page.getByRole("combobox", { name: "字体" });
+    await font.click();
+    const fonts = page.getByRole("listbox", { name: "字体" });
+    await fonts.waitFor();
+    assert.deepEqual(await fonts.getByRole("option").allTextContents(), [
+      "系统默认", "微软雅黑", "宋体", "黑体", "楷体", "仿宋", "Arial", "Consolas",
+    ]);
+    if (!pin) assert.ok(await fonts.evaluate(el => el.scrollHeight <= el.clientHeight));
+    await fonts.getByRole("option", { name: "仿宋" }).click();
+    assert.equal(await font.textContent(), "仿宋");
+    passed.push(mode + "仅显示 8 项常用字体，可切换为仿宋");
     await page.close();
   }
 

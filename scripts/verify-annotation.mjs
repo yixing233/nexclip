@@ -282,6 +282,26 @@ try {
     assert.ok(Math.max(...(await page.evaluate(() => fixture.components())).map((dot) => dot.x)) > 580, "release position updates final endpoint");
     results.push(`${dpi}x display: freehand style isolation and final release position`);
 
+    await page.evaluate(() => fixture.reset({ lineStyle: "solid", strokeWidth: 4 }));
+    await draw(page, [60, 200], [620, 200]);
+    await page.evaluate(() => fixture.editor.setTool("eraser"));
+    await draw(page, [300, 150], [300, 250]);
+    assert.equal((await page.evaluate(() => fixture.components())).length, 2, "pixel eraser cuts the line");
+    await page.evaluate(() => fixture.reset({}, fixture.editor.serialize()));
+    assert.equal((await page.evaluate(() => fixture.components(2))).length, 2, "the cut survives reopening and export");
+    await page.evaluate(() => fixture.editor.setTool("select"));
+    await page.mouse.click(100, 200);
+    assert.ok(await page.evaluate(() => fixture.editor.hasSelection()), "remaining stroke stays selectable");
+    await page.evaluate(() => {
+      fixture.editor.setTool("eraser");
+      fixture.editor.setConfig({ eraserMode: "stroke" });
+    });
+    await page.mouse.click(500, 200);
+    assert.equal(await page.evaluate(() => fixture.editor.hasShapes()), false, "a leftover mask is not a visible annotation");
+    await page.evaluate(() => fixture.editor.undo());
+    assert.equal((await page.evaluate(() => fixture.components())).length, 2, "undo restores the cut line");
+    results.push(`${dpi}x display: pixel erasure, restore, selection, whole stroke erasure and undo`);
+
     await page.evaluate(() => fixture.reset());
     for (const [index, width] of [1, 4, 10, 20].entries()) {
       await page.evaluate((strokeWidth) => fixture.editor.setConfig({ strokeWidth }), width);

@@ -1658,7 +1658,7 @@ function ScreenshotSection({
             onCommit={(v) => applyPatch({ hotkeyScreenshotWindow: v })}
           />
         </Row>
-        <Row title="全局批注" desc="在光标所在屏幕上绘制或使用激光笔，再按快捷键或 Esc 清空并退出">
+        <Row title="全局批注" desc="在光标所在屏幕上绘图、添加文字或使用激光笔，再按快捷键或 Esc 清空并退出">
           <HotkeyInput
             value={s.hotkeyAnnotation}
             defaultValue="Ctrl+Alt+D"

@@ -727,6 +727,7 @@ pub fn run() {
             panic!("无法打开历史库: {e}");
         }
     };
+    history.bind_server(&settings.server_url).expect("初始化历史同步服务器失败");
     history.set_max_entries(settings.max_history);
     if settings.retention_days > 0 {
         if let Err(e) = history.prune_older_than(settings.retention_days) {

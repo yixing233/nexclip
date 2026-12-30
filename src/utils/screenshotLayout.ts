@@ -33,7 +33,7 @@ export const SCREENSHOT_LAYOUT = {
   actionPanelGap: 6,
   actionPanelMaxWidth: 260,
   annotationMaxWidth: 560,
-  annotationNaturalWidth: 524, // 15 个按钮（含关闭）、4 个分隔条及间距
+  annotationNaturalWidth: 539, // 16 个按钮（含选择和关闭）、4 个分隔条及间距
   annotationHeight: 40,
   annotationScrollBreakpoint: 489,
 } as const;

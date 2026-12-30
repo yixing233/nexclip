@@ -8,7 +8,7 @@
 //! - 过滤:UU 远程 + 用户自定义进程名。
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -59,6 +59,12 @@ const MAX_CLIPBOARD_HELPER_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 static MONITOR_TX: OnceLock<SyncSender<()>> = OnceLock::new();
 static LISTENER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LAST_CAPTURED_SEQ: AtomicU32 = AtomicU32::new(0);
+// 捕获有去抖和解码延迟。用户刚复制、历史还没入库时也要拦住迟到的推送。
+static LAST_EXTERNAL_CHANGE: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn last_external_change() -> i64 {
+    LAST_EXTERNAL_CHANGE.load(Ordering::SeqCst)
+}
 static UNOWNED_UPDATE_SEQ: AtomicU32 = AtomicU32::new(0);
 // Keep metadata only. A history row may be reused after another copy or a storage switch.
 static RECENT_COPY: Mutex<Option<CapturedCopy>> = Mutex::new(None);
@@ -388,7 +394,11 @@ unsafe extern "system" fn wnd_proc(
         // Sample here, before the debounce and helper process outlive the keystroke.
         let down = |key: VIRTUAL_KEY| GetAsyncKeyState(key.0.into()) < 0;
         let seq = GetClipboardSequenceNumber();
-        if GetClipboardOwner().is_err() {
+        let owner = GetClipboardOwner();
+        if !owner.as_ref().is_ok_and(|window| *window == hwnd) {
+            LAST_EXTERNAL_CHANGE.store(crate::history::now_ticks(), Ordering::SeqCst);
+        }
+        if owner.is_err() {
             let copying = down(VK_LBUTTON) || down(VK_RETURN)
                 || (down(VK_CONTROL) && (down(VK_C) || down(VK_X) || down(VK_INSERT)));
             UNOWNED_UPDATE_SEQ.store(if copying { 0 } else { seq }, Ordering::SeqCst);

@@ -486,7 +486,8 @@ async fn supervisor(
     loop {
         let params = match cmd_rx.recv().await {
             Some(PushCommand::Connect(p)) => p,
-            Some(PushCommand::Stop) | None => {
+            None => return,
+            Some(PushCommand::Stop) => {
                 let _ = state_tx.send(PushState::Disconnected).await;
                 continue;
             }
@@ -537,7 +538,14 @@ async fn supervisor(
                     };
                     attempt += 1;
                     let _ = state_tx.send(PushState::Reconnecting).await;
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        cmd = cmd_rx.recv() => match cmd {
+                            Some(PushCommand::Connect(p)) => { current = Some(p); attempt = 0; }
+                            Some(PushCommand::Stop) => break,
+                            None => return,
+                        }
+                    }
                 }
                 // 期间来了新指令:优先处理(新参数重连/停止)
                 Step::Cmd(Some(PushCommand::Connect(p))) => {
@@ -557,6 +565,27 @@ async fn supervisor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_old_session_interrupts_reconnect_backoff() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (cmd, rx) = mpsc::channel(1);
+        let (events, _events) = mpsc::channel(1);
+        let (states, mut status) = mpsc::channel(4);
+        let worker = tokio::spawn(supervisor(rx, events, states));
+        cmd.send(PushCommand::Connect(ConnParams {
+            server_url: url, device_id: "pc".into(), device_name: "pc".into(), token: "test".into(),
+            platform: "Windows".into(), version: "1".into(), transfer_port: 0,
+        })).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(status.recv().await, Some(PushState::Connecting));
+            drop(listener.accept().await.unwrap());
+            assert_eq!(status.recv().await, Some(PushState::Reconnecting));
+        }).await.unwrap();
+        drop(cmd);
+        tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap().unwrap();
+    }
 
     #[test]
     fn ws_url_building() {

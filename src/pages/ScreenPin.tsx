@@ -15,7 +15,7 @@ import { removePinFromGroup } from "../utils/pinGroups";
 import { PIN_OPACITY_MIN, PIN_OPACITY_STEP, usePinOpacity } from "../utils/usePinOpacity";
 import { Icon } from "../icons";
 
-type PinCommand = "commit" | "cancel" | "undo" | "redo";
+type PinCommand = "commit" | "cancel" | "undo" | "redo" | "delete";
 const PIN_DRAG_THRESHOLD = 4;
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -210,6 +210,9 @@ export default function ScreenPin() {
           e.preventDefault();
           if (e.shiftKey) editor?.redo();
           else editor?.undo();
+        } else if (e.key === "Delete" || e.key === "Backspace") {
+          e.preventDefault();
+          editor?.deleteSelected();
         }
         return;
       }
@@ -290,7 +293,10 @@ export default function ScreenPin() {
         canRedo: ed.canRedo(),
       }).catch(() => {});
     };
-    ed = new AnnotationEditor(host, base, w, h, 1, emitHistory);
+    ed = new AnnotationEditor(host, base, w, h, 1, emitHistory, selection => {
+      if (selection) setTool("select");
+      void getCurrentWindow().emitTo("pin-tools-" + pinId, "pin:annotation-selection", selection).catch(() => {});
+    });
     ed.setConfig({ ...annConfig });
     ed.setTool("select");
     setEditor(ed);
@@ -331,14 +337,18 @@ export default function ScreenPin() {
   useEffect(() => {
     if (!pinId) return;
     const unlistenTool = listen<Tool>("pin:annotation-tool", ({ payload }) => setTool(payload));
+    const unlistenSelection = getCurrentWindow().listen<Partial<AnnotationConfig>>("pin:selection-config", ({ payload }) => {
+      editor?.updateSelection(payload);
+    });
     const unlistenConfig = listen<Partial<AnnotationConfig>>("pin:annotation-config", ({ payload }) => {
       setAnnConfig((current) => ({ ...current, ...payload }));
     });
     return () => {
       void unlistenTool.then((unlisten) => unlisten());
+      void unlistenSelection.then((unlisten) => unlisten());
       void unlistenConfig.then((unlisten) => unlisten());
     };
-  }, [pinId]);
+  }, [pinId, editor]);
 
   const exitEdit = async (save: boolean) => {
     if (save && editor) {
@@ -485,7 +495,11 @@ export default function ScreenPin() {
   // 贴图工具条窗口持有焦点时，把需要编辑器数据的完成/取消动作转发到这里执行。
   useEffect(() => {
     if (!pinId) return;
-    const un = listen<PinCommand>("pin:command", ({ payload }) => {
+    const un = getCurrentWindow().listen<PinCommand>("pin:command", ({ payload }) => {
+      if (payload === "delete") {
+        editor?.deleteSelected();
+        return;
+      }
       if (payload === "undo") {
         editor?.undo();
         return;

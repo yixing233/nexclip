@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::clipboard::files_meta as file_meta;
 use crate::clipboard::hash;
-use crate::history::{now_ticks, HistoryItem, TouchResult, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
+use crate::history::{now_ticks, HistoryItem, ORIGIN_LOCAL, TYPE_FILE, TYPE_IMAGE, TYPE_TEXT};
 use crate::platform::{monitor, writer};
 use crate::platform::monitor::{CapturedCopy, CopyKind};
 use crate::AppState;
@@ -92,13 +92,13 @@ fn handle_replay(state: &Mutex<AppState>, seq: u32, incoming: &HistoryItem) -> b
 
 /// 捕获入口(剪贴板捕获工作线程内调用)。
 pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
+    let session = crate::sync::engine::session_id();
     let (
         monitor_enabled,
         app_filter_enabled,
         custom_filter,
         device_id,
         storage_dir,
-        max_entries,
         dev_name,
         rich_text_enabled,
         sensitive_clear_enabled,
@@ -111,7 +111,6 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
             guard.settings.custom_filtered_processes.clone(),
             guard.settings.device_id.clone(),
             crate::settings::resolve_storage_dir(&guard.settings.storage_dir),
-            guard.settings.max_history,
             guard.settings.device_name.clone(),
             guard.settings.rich_text_enabled,
             guard.settings.sensitive_clear_enabled,
@@ -314,22 +313,15 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
         return;
     }
 
-    let (touched, entry_id) = {
+    let (touched, entry_id, enqueue) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         if unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() } != seq {
             return;
         }
-        let stored = guard.history.touch_result(&item).and_then(|result| match result {
-            TouchResult::Updated(id) => Ok((true, id)),
-            TouchResult::Older => Ok((true, 0)),
-            TouchResult::Missing => {
-                let id = guard.history.insert_local(&item)?;
-                guard.history.set_max_entries(max_entries);
-                Ok((false, id))
-            }
-        });
-        match stored {
-            Ok(result) => result,
+        let enqueue = session == crate::sync::engine::session_id()
+            && crate::sync::engine::paired(&guard.settings);
+        match guard.history.record_capture(&item, enqueue) {
+            Ok((touched, id)) => (touched, id, enqueue),
             Err(e) => {
                 log::error!("历史入库失败: {e}");
                 return;
@@ -360,7 +352,7 @@ pub fn capture(app: &AppHandle, state: &Arc<Mutex<AppState>>, seq: u32) {
     monitor::mark_captured_with_copy(seq, recent);
     let changed_kind = if touched { "touch" } else { "insert" };
 
-    if entry_id > 0 && item.should_sync_capture() {
+    if enqueue && entry_id > 0 && item.should_sync_capture() {
         crate::sync::engine::submit_upload(entry_id);
     }
 

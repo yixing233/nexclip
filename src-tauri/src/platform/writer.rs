@@ -55,6 +55,7 @@ struct Job {
     payload: WritePayload,
     skip_capture: bool,
     initial_seq: u32,
+    remote_session: Option<u64>,
     reply: mpsc::Sender<Result<WriteOutcome, String>>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
@@ -63,6 +64,7 @@ struct Job {
 impl Job {
     fn expired(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+            || self.remote_session.is_some_and(|s| s != crate::sync::engine::session_id())
     }
 }
 
@@ -220,25 +222,29 @@ fn spawn_writer(generation: u64) {
 
 /// 提交一次写入,阻塞等待结果(带超时兜底,防止剪贴板被独占时调用方卡死)。
 pub fn submit(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, false, None)?.require_written()
+    enqueue(payload, timeout_ms, false, None, None)?.require_written()
 }
 
 /// 写回已有历史或已入库的远端内容,监听端不重复记录这次系统剪贴板写入。
 pub fn submit_history(payload: WritePayload, timeout_ms: u64) -> Result<(), String> {
-    enqueue(payload, timeout_ms, true, None)?.require_written()
+    enqueue(payload, timeout_ms, true, None, None)?.require_written()
+}
+
+pub(crate) fn submit_remote(payload: WritePayload, seq: u32, session: u64) -> Result<(), String> {
+    enqueue(payload, 3000, true, Some(seq), Some(session))?.require_written()
 }
 
 /// Use the sequence observed by the reader, including the time spent checking history.
 pub(crate) fn restore_if_unchanged(payload: WritePayload, observed_seq: u32) -> Result<u32, String> {
     let timeout = if matches!(payload, WritePayload::Text { .. }) { 1000 } else { 5000 };
-    match enqueue(payload, timeout, true, Some(observed_seq))? {
+    match enqueue(payload, timeout, true, Some(observed_seq), None)? {
         WriteOutcome::Written(seq) => Ok(seq),
         WriteOutcome::Busy(message) => Err(message),
     }
 }
 
 pub(super) fn submit_for_paste(payload: WritePayload) -> Result<WriteOutcome, String> {
-    enqueue(payload, 3000, true, None)
+    enqueue(payload, 3000, true, None, None)
 }
 
 fn enqueue(
@@ -246,6 +252,7 @@ fn enqueue(
     timeout_ms: u64,
     skip_capture: bool,
     observed_seq: Option<u32>,
+    remote_session: Option<u64>,
 ) -> Result<WriteOutcome, String> {
     let tx = WRITER_TX.get().ok_or("写入线程未启动")?;
     let gen_before = WRITER_GEN.load(Ordering::SeqCst);
@@ -255,6 +262,7 @@ fn enqueue(
         payload,
         skip_capture,
         initial_seq: observed_seq.unwrap_or_else(|| unsafe { GetClipboardSequenceNumber() }),
+        remote_session,
         reply: reply_tx,
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
         cancelled: cancelled.clone(),
@@ -862,11 +870,15 @@ mod tests {
             },
             skip_capture: false,
             initial_seq: 0,
+            remote_session: None,
             reply,
             deadline: Instant::now() + Duration::from_secs(1),
             cancelled: cancel.clone(),
         };
         assert!(!job.expired());
+        job.remote_session = Some(crate::sync::engine::session_id().wrapping_add(1));
+        assert!(job.expired());
+        job.remote_session = None;
         cancel.store(true, Ordering::SeqCst);
         assert!(job.expired());
         cancel.store(false, Ordering::SeqCst);

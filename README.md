@@ -3,9 +3,9 @@
 NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（前端）与 **Rust**（后端），
 替代此前的 WinUI 3 版本（WinUI 源码在 `Windows-WinUI` 分支留存）。
 
-当前正式版 **2.0.8.1**，适用于 Windows x64。
-[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.8.1_x64-setup.exe) ·
-[发布说明](docs/releases/v2.0.8.1.md)
+当前正式版 **2.0.8.2**，适用于 Windows x64。
+[下载安装包](https://update.157342.xyz/releases/NexClip_Tauri_2.0.8.2_x64-setup.exe) ·
+[发布说明](docs/releases/v2.0.8.2.md)
 
 安装前请退出旧 WinUI 客户端。Tauri 使用独立安装目录与卸载项，共用旧版的配置、历史与自启动设置；
 请一次只运行一个版本。卸载 Tauri 后返回 WinUI 时，请在旧版设置中重新开启需要的开机自启动。
@@ -21,7 +21,12 @@ NexClip Windows 桌面端的下一代实现：**Tauri 2 + React 18 + antd 5**（
 - **多设备同步**：REST + 原生 WebSocket 推送（协议见 `docs/ws-protocol.md`），
   支持配对码配对、文本与二进制文件互传、持久化消息记录。超过 10 MB 的图片保留本地提示，不自动同步。
 - **截图与贴图**：区域截图、标注编辑、滚动截图与桌面贴图。
-- **全局批注**　按 `Ctrl+Alt+D` 在光标所在屏幕上批注，快捷键可在「设置 → 截图 → 全局快捷键」修改。拖动工具栏左侧手柄可移动工具栏。选用椭圆时按住 `Shift` 可画正圆。激光笔随指针移动，按住左键拖动会留下自动淡出的轨迹。按 `Esc` 或再次按快捷键清空并退出。
+- **全局批注**　按 `Ctrl+Alt+D` 在光标所在屏幕上批注，快捷键可在「设置 → 截图 → 全局快捷键」修改。拖动工具栏左侧手柄可移动工具栏。未在输入时按 `Esc` 或再次按快捷键清空并退出。
+  - 点击「选择」后点选已有标注，可拖动、缩放或修改样式。点击空白处取消选择，按 `Delete` 或 `Backspace` 删除选中的标注。
+  - 点击「高亮」使用荧光笔，可切换手绘和直线。选择「标号」后逐次点击放置编号，编号从 1 自动递增。
+  - 点击「橡皮」可切换擦除模式。「像素擦除」只擦去圆形光标经过的部分，滚动范围按钮可调节大小。「整笔擦除」删除点中或划过的整个标注，按 `Ctrl+Z` 可撤销一次擦除。
+  - 选用椭圆时按住 `Shift` 可画正圆。激光笔随指针移动，按住左键拖动会留下自动淡出的轨迹。
+  - 选择「文字」后拖出文本框，按 `Shift+Enter` 换行，按 `Enter` 确认，双击文字可重新编辑。输入时按 `Esc` 取消本次编辑。
 - **智能直达 (SmartAction)**：链接 / 网盘 / 色值 / 本地路径 / 提取码识别与一键直达。
 - **拼音与全文检索**：拼音首字母与全拼模糊搜索历史记录。
 - **应用内更新**：双通道更新检查（GitHub Releases / 直连服务器），下载进度事件、SHA-256 校验、一键安装。
@@ -138,7 +143,7 @@ GitHub Release 发布后，还需要将同一安装包同步到直连服务器�
 
 ```bash
 node --test scripts/publish-direct.test.mjs
-node scripts/publish-direct.mjs --publish 2.0.8.1
+node scripts/publish-direct.mjs --publish 2.0.8.2
 ```
 
 脚本使用已登录的 `gh` 校对 GitHub 资产摘要，再通过 SSH 上传并校验安装包，备份并原子替换

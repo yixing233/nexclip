@@ -7,7 +7,7 @@
 //! - DevicesChanged → GET /api/devices 刷新 devices_cache.json(与旧版同格式)。
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 use std::collections::{HashMap, HashSet};
 
 use super::api;
-use super::push::{self, PushCommand, PushEvent, PushState};
+use super::push::{self, PushCommand, PushEvent};
 use crate::clipboard::hash;
 use crate::history::{millis_to_ticks, HistoryItem, ORIGIN_REMOTE};
 use crate::AppState;
@@ -41,17 +41,20 @@ pub enum EngineMsg {
     RemoteFileDeleted(String),
     /// 远端推送:设备列表变化
     DevicesChanged,
-    /// 设置变化(服务器/凭证/开关)→ 重新评估连接
-    SettingsChanged,
     /// 推送通道状态变化(connecting/connected/reconnecting/disconnected)
     PushState(super::push::PushState),
 }
 
-static ENGINE_TX: OnceLock<mpsc::Sender<EngineMsg>> = OnceLock::new();
-/// 历史补齐互斥:连接抖动/多次 Connected 不应并发扫描全量历史。
-static HISTORY_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
-/// 本进程是否已做过一次「互传发送方对账」(启动后仅首次连接执行)。
-static IDENTITY_RECONCILED: AtomicBool = AtomicBool::new(false);
+static SESSION: AtomicU64 = AtomicU64::new(0);
+static SETTINGS_CHANGED: Notify = Notify::const_new();
+
+pub(crate) fn session_id() -> u64 {
+    SESSION.load(Ordering::SeqCst)
+}
+
+pub(crate) fn paired(s: &crate::settings::Settings) -> bool {
+    s.is_paired && !s.auth_token.trim().is_empty() && !s.server_url.trim().is_empty()
+}
 
 /// 发送端等待目标设备响应的 offer。按 fileId 建立索引，避免服务端响应太快时
 /// 在拿到 offerId 前错过事件。
@@ -257,126 +260,69 @@ static UPLOAD_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// 设置变化后调用(重评估连接:配对状态/服务器地址/令牌)。
 pub fn notify_settings_changed() {
-    if let Some(tx) = ENGINE_TX.get() {
-        let _ = tx.try_send(EngineMsg::SettingsChanged);
-    }
+    SESSION.fetch_add(1, Ordering::SeqCst);
+    SETTINGS_CHANGED.notify_one();
+    UPLOAD_WAKE.notify_one();
 }
 
 /// 启动引擎(设置/监听就绪后调用一次)。
 pub fn start(app: AppHandle, state: Arc<Mutex<AppState>>) {
     super::local_transfer::ensure_started(app.clone(), Arc::clone(&state));
-    let (tx, rx) = mpsc::channel(128);
-    let _ = ENGINE_TX.set(tx.clone());
-    let upload_app = app.clone();
-    let upload_state = state.clone();
-    tauri::async_runtime::spawn(async move { run_upload_queue(upload_app, upload_state).await; });
-
-    let handle = push::start();
-    let push::PushHandle { commands: push_commands, events: push_events, states: push_states } = handle;
     tauri::async_runtime::spawn(async move {
-        run_engine(app, state, push_commands, push_events, push_states, tx, rx).await;
+        loop {
+            let session = session_id();
+            // 每次更换连接都丢弃原有事件通道，及时取消退避、补齐和上传任务。
+            tokio::select! {
+                biased;
+                _ = SETTINGS_CHANGED.notified() => {}
+                _ = run_engine(&app, &state, session) => {}
+            }
+        }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_engine(
-    app: AppHandle,
-    state: Arc<Mutex<AppState>>,
-    push_commands: mpsc::Sender<PushCommand>,
-    mut push_events: mpsc::Receiver<PushEvent>,
-    mut push_states: mpsc::Receiver<PushState>,
-    tx: mpsc::Sender<EngineMsg>,
-    mut rx: mpsc::Receiver<EngineMsg>,
-) {
-    // 推送事件 → 引擎消息(此前无人消费,推送形同虚设——修复)
-    {
-        let tx = tx.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(ev) = push_events.recv().await {
-                let msg = match ev {
-                    PushEvent::EntryReceived(v) => EngineMsg::RemoteEntry(v),
-                    PushEvent::FileTransferred(v) => EngineMsg::RemoteFile(v),
-                    PushEvent::FileTransferOffer(v) => EngineMsg::FileTransferOffer(v),
-                    PushEvent::FileTransferResponded(v) => EngineMsg::FileTransferResponded(v),
-                    PushEvent::FileDeleted(id) => EngineMsg::RemoteFileDeleted(id),
-                    PushEvent::DevicesChanged => EngineMsg::DevicesChanged,
-                };
-                if tx.send(msg).await.is_err() {
-                    break;
-                }
-            }
+async fn run_engine(app: &AppHandle, state: &Arc<Mutex<AppState>>, session: u64) {
+    let params = {
+        let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if session != session_id() { return; }
+        let s = &guard.settings;
+        let params = paired(s).then(|| push::ConnParams {
+            server_url: s.server_url.clone(), device_id: s.device_id.clone(),
+            device_name: s.device_name.clone(), token: s.auth_token.clone(),
+            platform: "Windows".into(), version: crate::VERSION.into(),
+            transfer_port: super::local_transfer::local_port().unwrap_or(0),
         });
-    }
-    // 推送状态 → 引擎(connected 时刷新设备列表:REST 真值覆盖本地缓存)
-    {
-        let tx = tx.clone();
-        tauri::async_runtime::spawn(async move {
-            while let Some(st) = push_states.recv().await {
-                if tx.send(EngineMsg::PushState(st)).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    let mut status = String::from("not_configured");
-    // 断线通知去抖:只在状态翻转时发一次
+        let status = if params.is_some() { "connecting" } else { "not_configured" };
+        *guard.sync_status.lock().unwrap_or_else(|p| p.into_inner()) = status.into();
+        let _ = app.emit("sync-state", status);
+        params
+    };
+    let Some(params) = params else { return std::future::pending().await };
+    let push::PushHandle { commands, mut events, mut states } = push::start();
+    if commands.send(PushCommand::Connect(params)).await.is_err() { return; }
+    let mut jobs = tokio::task::JoinSet::new();
+    jobs.spawn(run_upload_queue(app.clone(), state.clone(), session));
+    let mut backfill = tokio::task::JoinSet::new();
+    let mut first_connection = true;
     let mut was_disconnected = false;
-
-    // 启动即评估一次(已配对则直接连接):通过独立任务重投递
-    {
-        let tx2 = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx2.send(EngineMsg::SettingsChanged).await;
-        });
-    }
-
+    refresh_devices(app, state).await;
     loop {
-        let msg = match rx.recv().await {
-            Some(m) => m,
-            None => return,
+        let msg = tokio::select! {
+            Some(st) = states.recv() => EngineMsg::PushState(st),
+            Some(event) = events.recv() => match event {
+                PushEvent::EntryReceived(v) => EngineMsg::RemoteEntry(v),
+                PushEvent::FileTransferred(v) => EngineMsg::RemoteFile(v),
+                PushEvent::FileTransferOffer(v) => EngineMsg::FileTransferOffer(v),
+                PushEvent::FileTransferResponded(v) => EngineMsg::FileTransferResponded(v),
+                PushEvent::FileDeleted(id) => EngineMsg::RemoteFileDeleted(id),
+                PushEvent::DevicesChanged => EngineMsg::DevicesChanged,
+            },
+            else => return,
         };
+        if session != session_id() { return; }
         match msg {
-            EngineMsg::SettingsChanged => {
-                let (paired, token, server_url, device_id, device_name, platform, version) = {
-                    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-                    let s = &guard.settings;
-                    (
-                        s.is_paired, s.auth_token.clone(), s.server_url.clone(),
-                        s.device_id.clone(), s.device_name.clone(),
-                        "Windows".to_string(),
-                        crate::VERSION.to_string(),
-                    )
-                };
-                if paired && !token.trim().is_empty() && !server_url.trim().is_empty() {
-                    status = "connecting".into();
-                    if let Ok(g) = state.lock() {
-                        *g.sync_status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
-                    }
-                    let _ = app.emit("sync-state", status.clone());
-                    let _ = push_commands
-                        .send(PushCommand::Connect(push::ConnParams {
-                            server_url,
-                            device_id,
-                            device_name,
-                            platform,
-                            version,
-                            token,
-                            transfer_port: super::local_transfer::local_port().unwrap_or(0),
-                        }))
-                        .await;
-                    // REST 拉设备真值(不依赖 WS;清掉本地缓存里的僵尸设备)
-                    refresh_devices(&app, &state).await;
-                } else {
-                    status = "not_configured".into();
-                    if let Ok(g) = state.lock() {
-                        *g.sync_status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
-                    }
-                    let _ = app.emit("sync-state", status.clone());
-                    let _ = push_commands.send(PushCommand::Stop).await;
-                }
-            }
             EngineMsg::RemoteEntry(v) => {
-                if let Err(e) = handle_remote_entry(&app, &state, &v).await {
+                if let Err(e) = handle_remote_entry(app, state, &v, session).await {
                     log::warn!("远端条目处理失败: {e}");
                 }
             }
@@ -426,57 +372,70 @@ async fn run_engine(
                 }
             }
             EngineMsg::DevicesChanged => {
-                refresh_devices(&app, &state).await;
+                refresh_devices(app, state).await;
             }
             EngineMsg::PushState(st) => {
-                status = st.as_str().to_string();
+                let status = st.as_str().to_string();
                 if let Ok(g) = state.lock() {
+                    if session != session_id() { return; }
                     *g.sync_status.lock().unwrap_or_else(|p| p.into_inner()) = status.clone();
                 }
+                let _ = app.emit("sync-state", status);
                 if st == super::push::PushState::Connected {
                     let _ = state.lock().unwrap_or_else(|p| p.into_inner()).history.resume_uploads();
                     UPLOAD_WAKE.notify_one();
-                    refresh_devices(&app, &state).await;
-                    // 推送可能漏帧(重连/短暂断线),用 REST 历史补齐本地缺失条目。
-                    // 独立任务执行,避免阻塞引擎消息循。
-                    let sync_app = app.clone();
-                    let sync_state = Arc::clone(&state);
-                    tauri::async_runtime::spawn(async move {
-                        sync_remote_history(&sync_app, &sync_state).await;
-                    });
+                    refresh_devices(app, state).await;
+                    if backfill.is_empty() || backfill.try_join_next().is_some() {
+                        let sync_app = app.clone();
+                        let sync_state = Arc::clone(state);
+                        let deep = first_connection;
+                        first_connection = false;
+                        backfill.spawn(async move {
+                            sync_remote_history(&sync_app, &sync_state, session, deep).await;
+                        });
+                    }
                     // 重连成功提示(从断线恢复时,一次性)
                     if was_disconnected {
-                        crate::notify(&app, &state, "NexClip 同步", "推送通道已重新连接");
+                        crate::notify(app, state, "NexClip 同步", "推送通道已重新连接");
                         was_disconnected = false;
                     }
                 }
                 if st == super::push::PushState::Disconnected {
                     // 断线通知(只在状态翻转时发一次,重连过程中的 Reconnecting 不发)
                     if !was_disconnected {
-                        crate::notify(&app, &state, "NexClip 同步", "与同步服务器的连接已断开,将自动重连");
+                        crate::notify(app, state, "NexClip 同步", "与同步服务器的连接已断开,将自动重连");
                         was_disconnected = true;
                     }
                 }
             }
         }
-        let _ = app.emit("sync-state", status.clone());
     }
 }
 
-/// 上传一条本地条目(文本/图片;文件条目永不经过服务端)。
+fn read_upload_image(path: Option<&str>) -> Result<Vec<u8>, String> {
+    let png = std::fs::read(path.ok_or("缺少图片缓存路径")?).map_err(|e| e.to_string())?;
+    if png.is_empty() || png.len() > crate::capture::MAX_IMAGE_BYTES {
+        return Err("图片缓存为空或超过同步上限".into());
+    }
+    Ok(png)
+}
+
 async fn upload_entry(
-    app: AppHandle,
-    state: Arc<Mutex<AppState>>,
-    sem: Arc<Semaphore>,
+    state: &Mutex<AppState>,
     id: i64,
+    revision: i64,
+    session: u64,
+    offline: impl Fn(),
 ) -> bool {
-    let _permit = sem.acquire().await;
     for (attempt, delay_ms) in UPLOAD_RETRY_MS.iter().enumerate() {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
         }
         let item = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if session != session_id() || !guard.history.upload_pending(id, revision).unwrap_or(false) {
+                return false;
+            }
             match guard.history.find_by_id(id) {
                 Ok(row) => match row {
                     Some(i) => i,
@@ -499,6 +458,7 @@ async fn upload_entry(
         }
         let (server_url, token, device_id, device_name, platform, version, rich_text) = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if session != session_id() || !paired(&guard.settings) { return false; }
             let s = &guard.settings;
             (
                 s.server_url.clone(), s.auth_token.clone(), s.device_id.clone(),
@@ -524,18 +484,13 @@ async fn upload_entry(
                 .await
             }
             "Image" => {
-                let Some(path) = item.image_path.as_deref() else { return true };
-                let png = match std::fs::read(path) {
+                let png = match read_upload_image(item.image_path.as_deref()) {
                     Ok(b) => b,
                     Err(e) => {
-                        log::warn!("图片缓存读取失败({path}): {e}");
-                        return true;
+                        log::warn!("图片缓存读取失败，稍后重试(id={id}): {e}");
+                        return false;
                     }
                 };
-                if png.len() > crate::capture::MAX_IMAGE_BYTES {
-                    log::warn!("图片缓存超过 10MB,跳过同步(id={id})");
-                    return true;
-                }
                 api::upload_image(
                     &server_url, &token, png, &device_id, &device_name,
                     &platform, &version, item.is_manual(), &copy_id,
@@ -554,7 +509,7 @@ async fn upload_entry(
                 if e.is_credential_dead() {
                     // 凭证失效/被移除:停止重试并标离线(不清 token,由用户重新配对)
                     log::error!("上传失败(凭证失效): {e}");
-                    let _ = app.emit("sync-state", "offline");
+                    if session == session_id() { offline(); }
                     return false;
                 }
                 log::warn!("上传失败(第 {} 次): {e}", attempt + 1);
@@ -564,15 +519,31 @@ async fn upload_entry(
     false
 }
 
+async fn process_upload(
+    state: &Mutex<AppState>,
+    id: i64,
+    revision: i64,
+    session: u64,
+    offline: impl Fn(),
+) {
+    let success = upload_entry(state, id, revision, session, offline).await;
+    let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+    if session != session_id() { return; }
+    let result = if success { guard.history.complete_upload(id, revision) }
+        else { guard.history.defer_upload(id, revision) };
+    if let Err(error) = result { log::warn!("Upload queue update failed: {error}"); }
+}
+
 /// At most four live upload tasks; failures stay on disk, never in an expanding retry heap.
-async fn run_upload_queue(app: AppHandle, state: Arc<Mutex<AppState>>) {
+async fn run_upload_queue(app: AppHandle, state: Arc<Mutex<AppState>>, session: u64) {
     let semaphore = Arc::new(Semaphore::new(UPLOAD_CONCURRENCY));
     let mut running = HashSet::new();
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         let pending = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.settings.is_paired && !guard.settings.auth_token.trim().is_empty() {
+            if session != session_id() { return; }
+            if paired(&guard.settings) {
                 guard.history.pending_uploads((UPLOAD_CONCURRENCY * 2) as i64).unwrap_or_default()
             } else { Vec::new() }
         };
@@ -583,11 +554,10 @@ async fn run_upload_queue(app: AppHandle, state: Arc<Mutex<AppState>>) {
             let upload_app = app.clone();
             let sem = semaphore.clone();
             jobs.spawn(async move {
-                let success = upload_entry(upload_app, upload_state.clone(), sem, id).await;
-                let guard = upload_state.lock().unwrap_or_else(|p| p.into_inner());
-                let result = if success { guard.history.complete_upload(id, revision) }
-                    else { guard.history.defer_upload(id, revision) };
-                if let Err(error) = result { log::warn!("Upload queue update failed: {error}"); }
+                let _permit = sem.acquire().await;
+                process_upload(&upload_state, id, revision, session, || {
+                    let _ = upload_app.emit("sync-state", "offline");
+                }).await;
                 id
             });
         }
@@ -610,10 +580,12 @@ async fn handle_remote_entry(
     app: &AppHandle,
     state: &Arc<Mutex<AppState>>,
     v: &serde_json::Value,
+    session: u64,
 ) -> Result<(), String> {
+    let observed_seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
     let entry: api::ClipboardEntry = serde_json::from_value(v.clone())
         .map_err(|e| format!("条目解析失败: {e}"))?;
-    let change = store_remote_entry(state, entry, true).await?;
+    let change = store_remote_entry(state, entry, true, session).await?;
     if matches!(change, RemoteChange::Unchanged) {
         return Ok(());
     }
@@ -621,7 +593,11 @@ async fn handle_remote_entry(
     let RemoteChange::Stored { item, touched, created_ticks } = change else { return Ok(()); };
     let (auto_paste, rich_text) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.settings.auto_paste, guard.settings.rich_text_enabled)
+        if session != session_id() { return Ok(()); }
+        let newest = guard.history.latest_copy_ticks().map_err(|e| e.to_string())?
+            .max(crate::platform::monitor::last_external_change());
+        (should_write_remote(guard.settings.auto_paste, created_ticks, crate::history::now_ticks(), newest),
+            guard.settings.rich_text_enabled)
     };
 
     // 新内容通知(开关控制;自动粘贴的不再弹,避免噪声)
@@ -642,11 +618,13 @@ async fn handle_remote_entry(
     }
 
     // Write recent pushes to the clipboard only; receiving content must not type into an app.
-    if should_write_remote(auto_paste, created_ticks, crate::history::now_ticks()) {
+    if auto_paste {
         if let Some(payload) = payload_for_remote(&item, rich_text) {
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 // 接收侧已入库并置顶,这次系统剪贴板写入不能再被当成本机外部复制。
-                crate::platform::writer::submit_history(payload, 3000)
+                if let Err(e) = crate::platform::writer::submit_remote(payload, observed_seq, session) {
+                    log::debug!("跳过远端剪贴板写回: {e}");
+                }
             }).await;
         }
     }
@@ -671,20 +649,25 @@ async fn store_remote_entry(
     state: &Arc<Mutex<AppState>>,
     entry: api::ClipboardEntry,
     live: bool,
+    session: u64,
 ) -> Result<RemoteChange, String> {
-    if entry.is_manual && state.lock().unwrap_or_else(|p| p.into_inner())
-        .history.is_chat_deleted(entry.id).map_err(|e| e.to_string())? {
-        return Ok(RemoteChange::Unchanged);
-    }
 
     // 自己上传内容的回显:服务端会把本机刚上传的条目再广播回来。
     // 旧版 SyncEngine.HandlePushAsync 的铁律 —— DeviceId 等于本机就直接返回,
     // 只做 UI 提示,绝不再当成远端条目入库。否则会出现:
     // 本机复制一条内容,列表里立刻多出一条 origin=1(远端)的重复记录,
     // 且 device_id 却是本机自己,UI 上看起来像「别的设备同步过来的」。
-    let self_id = {
+    let (self_id, known_item) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.settings.device_id.clone()
+        if session != session_id() { return Ok(RemoteChange::Unchanged); }
+        let known = if guard.history.seen_remote(entry.id).map_err(|e| e.to_string())? {
+            if !live || entry.entry_type != "Image" { return Ok(RemoteChange::Unchanged); }
+            let Some(row) = guard.history.find_by_server_id(entry.id).map_err(|e| e.to_string())?
+                else { return Ok(RemoteChange::Unchanged); };
+            if row.image_ref != entry.image_ref { return Ok(RemoteChange::Unchanged); }
+            Some(row)
+        } else { None };
+        (guard.settings.device_id.clone(), known)
     };
     if !self_id.is_empty() && entry.device_id.eq_ignore_ascii_case(&self_id) {
         log::debug!("忽略本机上传条目的服务端回显(server_id={})", entry.id);
@@ -692,12 +675,13 @@ async fn store_remote_entry(
     }
 
     // created_at:ISO → .NET Ticks(本地历史统一用 Ticks)
-    let created_ticks = entry
+    let server_ticks = entry
         .created_at
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| millis_to_ticks(d.with_timezone(&chrono::Utc).timestamp_millis()))
-        .unwrap_or_else(|| crate::history::now_ticks());
+        .map(|d| millis_to_ticks(d.timestamp_millis()));
+    // 无有效时间戳的消息可入历史，但不自动替换剪贴板。
+    let created_ticks = server_ticks.unwrap_or(0);
 
     // Backfill stores metadata only. Live pushes still need the original for clipboard writeback.
     let mut image_path: Option<String> = None;
@@ -711,25 +695,20 @@ async fn store_remote_entry(
             .map(str::to_ascii_lowercase);
     } else if entry.entry_type == "Image" {
         // 实时推送可能重放，已有原图时跳过。
-        let known_item = {
-            let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .history
-                .find_by_server_id(entry.id)
-                .map_err(|e| e.to_string())?
-        };
         if known_item.as_ref().and_then(|item| item.image_path.as_deref()).is_some_and(|path| std::path::Path::new(path).is_file()) {
             return Ok(RemoteChange::Unchanged);
         }
         let Some(r) = entry.image_ref.as_deref().filter(|r| !r.is_empty()) else {
             return Err("图片条目缺少 image_ref".into());
         };
-        let (server_url, device_id, token) = {
+        let (server_url, device_id, token, storage) = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if session != session_id() { return Ok(RemoteChange::Unchanged); }
             (
                 guard.settings.server_url.clone(),
                 guard.settings.device_id.clone(),
                 guard.settings.auth_token.clone(),
+                guard.settings.storage_dir.clone(),
             )
         };
         let png = api::download_image(&server_url, &device_id, &token, r)
@@ -737,10 +716,8 @@ async fn store_remote_entry(
             .map_err(|e| format!("图片下载失败: {e}"))?
             .ok_or("图片在服务端已不存在")?;
         content_hash = Some(hash::hash_bytes(&png));
-        let dir = crate::settings::resolve_storage_dir(
-            &state.lock().unwrap_or_else(|p| p.into_inner()).settings.storage_dir,
-        )
-        .join("images");
+        if session != session_id() { return Ok(RemoteChange::Unchanged); }
+        let dir = crate::settings::resolve_storage_dir(&storage).join("images");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{}.png", content_hash.as_deref().unwrap_or("img")));
         if !path.exists() {
@@ -749,6 +726,7 @@ async fn store_remote_entry(
         image_path = Some(path.to_string_lossy().into_owned());
         if known_item.is_some() {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if session != session_id() { return Ok(RemoteChange::Unchanged); }
             guard.history.restore_remote_image_cache(entry.id, content_hash.as_deref().unwrap_or_default(), image_path.as_deref().unwrap_or_default())
                 .map_err(|e| e.to_string())?;
             return Ok(RemoteChange::CacheRestored);
@@ -777,7 +755,7 @@ async fn store_remote_entry(
         source_app_name: if is_manual { Some("即时互传".into()) } else { None },
         source_app_path: None,
         source_app_icon: None,
-        created_at_ticks: if live && !is_manual { crate::history::now_ticks() } else { created_ticks },
+        created_at_ticks: server_ticks.unwrap_or_else(crate::history::now_ticks).min(crate::history::now_ticks()),
         origin: ORIGIN_REMOTE,
         starred: entry.starred,
         remark: entry.remark.clone(),
@@ -789,16 +767,7 @@ async fn store_remote_entry(
     {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         // A user can delete/clear while an image download is in flight.
-        if is_manual && guard.history.is_chat_deleted(entry.id).map_err(|e| e.to_string())? {
-            return Ok(RemoteChange::Unchanged);
-        }
-        if guard
-            .history
-            .find_by_server_id(entry.id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        if session != session_id() || guard.history.seen_remote(entry.id).map_err(|e| e.to_string())? {
             return Ok(RemoteChange::Unchanged);
         }
         // 旧版铁律:手动互传条目**绝不去重**,必须每次插入新记录,
@@ -806,7 +775,7 @@ async fn store_remote_entry(
         // device_id/device_name 覆盖成远端设备,导致自己发的消息在互传页
         // 显示成"对方发的"。只有普通剪贴板内容才按 hash 置顶。
         if !is_manual && !hash.is_empty() {
-            touched = match guard.history.touch_result(&item).map_err(|e| e.to_string())? {
+            touched = match guard.history.touch_remote(&item, server_ticks.is_some()).map_err(|e| e.to_string())? {
                 crate::history::TouchResult::Older => return Ok(RemoteChange::Unchanged),
                 crate::history::TouchResult::Updated(_) => true,
                 crate::history::TouchResult::Missing => false,
@@ -834,32 +803,19 @@ async fn store_remote_entry(
 /// WebSocket 推送没有重放语义:断线、后台挂起或服务端漏发时,
 /// 仅靠 `ClipboardUpdated` 会永久丢消息。这里按 server_id 补齐,
 /// 已有条目由 UNIQUE(server_id) 自动跳过。
-async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
-    if HISTORY_SYNC_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    struct SyncGuard;
-    impl Drop for SyncGuard {
-        fn drop(&mut self) {
-            HISTORY_SYNC_RUNNING.store(false, Ordering::SeqCst);
-        }
-    }
-    let _guard = SyncGuard;
-
+async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>, session: u64, full_reconcile: bool) {
     const PAGE: i64 = 100;
     // 只补最近一段缺口:命中整页已存在即停止,不会每次启动都扫全量历史。
     const MAX_PAGES: usize = 3;
     // 每个进程启动后的第一次连接做一次较深的历史对账(修正被本机采集
     // 覆盖掉的互传发送方),之后回到浅扫以控制请求量。
     const RECONCILE_PAGES: usize = 6;
-    let full_reconcile = !IDENTITY_RECONCILED.swap(true, Ordering::SeqCst);
+
     let max_pages = if full_reconcile { RECONCILE_PAGES } else { MAX_PAGES };
 
     let (server_url, device_id, token, paired) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        if session != session_id() { return; }
         (
             guard.settings.server_url.clone(),
             guard.settings.device_id.clone(),
@@ -874,12 +830,7 @@ async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
     // 用户清空互传记录时写入的水位:低于它的旧消息不再从服务端补回。
     let chat_cleared_wave: i64 = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        let p = crate::settings::resolve_storage_dir(&guard.settings.storage_dir)
-            .join("chat-cleared.wave");
-        std::fs::read_to_string(p)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0)
+        guard.history.chat_wave().unwrap_or_default()
     };
 
     for page in 0..max_pages {
@@ -903,7 +854,8 @@ async fn sync_remote_history(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
             return;
         }
         let page_len = entries.len();
-        let all_known = apply_history_page(state, entries, chat_cleared_wave, || {
+        if session != session_id() { return; }
+        let all_known = apply_history_page(state, entries, chat_cleared_wave, session, || {
             let _ = app.emit("clipboard-changed", ());
         }).await;
         if page_len < PAGE as usize || (all_known && !full_reconcile) {
@@ -916,6 +868,7 @@ async fn apply_history_page(
     state: &Arc<Mutex<AppState>>,
     entries: Vec<api::ClipboardEntry>,
     chat_cleared_wave: i64,
+    session: u64,
     notify: impl FnOnce(),
 ) -> bool {
     let page_len = entries.len();
@@ -929,17 +882,22 @@ async fn apply_history_page(
         }
         // 不能按“最大 server_id”提前跳过:本地可能有较新的条目,
         // 而中间仍存在空洞(某次推送漏掉)。逐条精确判断。
-        let (known_item, deleted) = {
+        let (known_item, seen) = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
-            (guard.history.find_by_server_id(entry.id).ok().flatten(),
-                entry.is_manual && guard.history.is_chat_deleted(entry.id).unwrap_or(false))
+            if session != session_id() { return true; }
+            let seen = guard.history.seen_remote(entry.id).unwrap_or(false);
+            let known = if entry.is_manual && seen {
+                guard.history.find_by_server_id(entry.id).ok().flatten()
+            } else { None };
+            (known, seen)
         };
-        if deleted || known_item.is_some() {
+        if seen {
             // 对账:本机采集去重可能把远端互传消息的发送方改写成本机,
             // 以服务端为准恢复,否则互传页会显示成「自己发的」或名字错乱。
-            if entry.is_manual && !deleted && known_item.as_ref().is_some_and(|item|
+            if entry.is_manual && known_item.as_ref().is_some_and(|item|
                 item.is_manual() && item.device_id != entry.device_id && !entry.device_id.is_empty()) {
                 let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                if session != session_id() { return true; }
                 if let Err(e) = guard.history.set_device_by_server_id(
                     entry.id,
                     &entry.device_id,
@@ -953,7 +911,7 @@ async fn apply_history_page(
             known_in_page += 1;
             continue;
         }
-        match store_remote_entry(state, entry, false).await {
+        match store_remote_entry(state, entry, false, session).await {
             Ok(RemoteChange::Unchanged) => known_in_page += 1,
             Ok(_) => changed += 1,
             Err(e) => log::warn!("远端历史条目补齐失败: {e}"),
@@ -967,13 +925,173 @@ async fn apply_history_page(
 }
 
 /// 仅实时推送会检查自动写回开关和消息时效。
-fn should_write_remote(enabled: bool, created: i64, now: i64) -> bool {
-    enabled && now.abs_diff(created) <= 5 * 60 * 10_000_000
+fn should_write_remote(enabled: bool, created: i64, now: i64, newest: i64) -> bool {
+    enabled && created >= newest && now.abs_diff(created) <= 5 * 60 * 10_000_000
 }
 
 #[cfg(test)]
 mod remote_write_tests {
     use super::*;
+
+    fn test_state(dir: &tempfile::TempDir) -> Arc<Mutex<AppState>> {
+        let settings = crate::settings::Settings { device_id: "pc".into(), ..Default::default() };
+        let history = crate::history::HistoryStore::open(dir.path()).unwrap();
+        history.bind_server(&settings.server_url).unwrap();
+        Arc::new(Mutex::new(AppState { history, settings, sync_status: Mutex::new(String::new()) }))
+    }
+
+    fn remote(id: i64, text: &str, age_seconds: i64) -> api::ClipboardEntry {
+        api::ClipboardEntry {
+            id, entry_type: "Text".into(), device_id: "phone".into(), text: Some(text.into()),
+            created_at: Some((chrono::Utc::now() - chrono::Duration::seconds(age_seconds)).to_rfc3339()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_live_copy_preserves_local_source_upload_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let session = session_id();
+        let RemoteChange::Stored { mut item, .. } = store_remote_entry(&state, remote(1,"same",60),true,session)
+            .await.unwrap() else { panic!() };
+        item.server_id = None;
+        item.origin = crate::history::ORIGIN_LOCAL;
+        item.device_id = "pc".into();
+        item.created_at_ticks = crate::history::now_ticks();
+        let (_, id) = state.lock().unwrap().history.record_capture(&item, true).unwrap();
+        assert!(matches!(store_remote_entry(&state, remote(2,"same",20),true,session).await.unwrap(), RemoteChange::Unchanged));
+        let mut undated = remote(4, "same", 0);
+        undated.created_at = None;
+        assert!(matches!(store_remote_entry(&state, undated, true, session).await.unwrap(), RemoteChange::Unchanged));
+        let RemoteChange::Stored { created_ticks, .. } = store_remote_entry(&state, remote(3,"different",20),true,session)
+            .await.unwrap() else { panic!() };
+        let guard = state.lock().unwrap();
+        let rows = guard.history.query(None,None,false,false,10,0).unwrap();
+        assert_eq!(rows[0].device_id, "pc");
+        assert_eq!(rows[1].text.as_deref(), Some("different"));
+        assert_eq!(guard.history.pending_uploads(8).unwrap(), [(id,1)]);
+        assert!(!should_write_remote(true, created_ticks, crate::history::now_ticks(), guard.history.latest_copy_ticks().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn deleted_clipboard_stays_deleted_across_backfill_replay_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let s = session_id();
+        let page = vec![remote(2,"same",1), remote(1,"same",10)];
+        apply_history_page(&state, page.clone(), 0, s, || {}).await;
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.history.count(),1);
+            let id = g.history.find_by_server_id(2).unwrap().unwrap().id;
+            let token = g.history.delete_batch(&[id]).unwrap();
+            assert!(g.history.seen_remote(2).unwrap());
+            g.history.undo_delete(&token).unwrap();
+            assert_eq!(g.history.find_by_server_id(2).unwrap().unwrap().id,id);
+            g.history.delete(id).unwrap();
+        }
+        drop(state);
+        let state = test_state(&dir);
+        assert!(apply_history_page(&state, page.clone(), 0, s, || panic!()).await);
+        for row in page {
+            assert!(matches!(store_remote_entry(&state, row, true, s).await.unwrap(), RemoteChange::Unchanged));
+        }
+        assert_eq!(state.lock().unwrap().history.count(),0);
+        store_remote_entry(&state, remote(3,"same",0),true,s).await.unwrap();
+        assert_eq!(state.lock().unwrap().history.count(),1);
+        state.lock().unwrap().history.clear(false).unwrap();
+        assert!(apply_history_page(&state, vec![remote(3,"same",0)], 0, s, || panic!()).await);
+        assert_eq!(state.lock().unwrap().history.count(),0);
+    }
+
+    #[tokio::test]
+    async fn previous_session_events_cannot_cross_server_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let s = session_id();
+        let old = s.wrapping_sub(1);
+        store_remote_entry(&state,remote(42,"A",0),true,s).await.unwrap();
+        {
+            let mut g = state.lock().unwrap();
+            g.settings.server_url = "https://b.invalid".into();
+            g.history.bind_server(&g.settings.server_url).unwrap();
+        }
+        assert!(matches!(store_remote_entry(&state,remote(42,"old",0),true,old).await.unwrap(), RemoteChange::Unchanged));
+        apply_history_page(&state, vec![remote(42,"old",0)], 0, old, || panic!()).await;
+        store_remote_entry(&state,remote(42,"B",0),true,s).await.unwrap();
+        assert_eq!(state.lock().unwrap().history.find_by_server_id(42).unwrap().unwrap().text.as_deref(),Some("B"));
+    }
+
+    #[test]
+    fn missing_or_empty_cache_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        assert!(read_upload_image(None).is_err());
+        assert!(read_upload_image(path.to_str()).is_err());
+        std::fs::write(&path, []).unwrap();
+        assert!(read_upload_image(path.to_str()).is_err());
+        std::fs::write(&path, b"recovered").unwrap();
+        assert_eq!(read_upload_image(path.to_str()).unwrap(), b"recovered");
+    }
+
+    #[tokio::test]
+    async fn recovered_image_uploads_only_to_its_original_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(&dir);
+        let path = dir.path().join("image.png");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let session = session_id();
+        let RemoteChange::Stored { mut item, .. } = store_remote_entry(&state, remote(123, "sample", 10),true,session)
+            .await.unwrap() else { panic!() };
+        item.origin = crate::history::ORIGIN_LOCAL;
+        item.server_id = None;
+        item.entry_type = "Image".into();
+        item.image_path = Some(path.to_string_lossy().into_owned());
+        item.text = None;
+        item.content_hash = Some(hash::hash_bytes(b"recovered"));
+        let id = {
+            let mut g = state.lock().unwrap();
+            g.settings.server_url = url.clone();
+            g.settings.is_paired = true;
+            g.settings.auth_token = "test".into();
+            g.history.bind_server(&url).unwrap();
+            g.history.insert_local(&item).unwrap()
+        };
+        process_upload(&state, id, 1, session, || panic!()).await;
+        {
+            let g = state.lock().unwrap();
+            assert_eq!(g.history.upload_counts().unwrap(), (1,1));
+            assert!(g.history.pending_uploads(1).unwrap().is_empty());
+            g.history.bind_server("https://b.invalid").unwrap();
+            assert_eq!(g.history.upload_counts().unwrap(), (0,0));
+            g.history.bind_server(&url).unwrap();
+            g.history.resume_uploads().unwrap();
+        }
+        std::fs::write(path, b"recovered").unwrap();
+        let receive = async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut data = vec![];
+            loop {
+                let mut buf = [0;4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&buf[..n]);
+                let message = String::from_utf8_lossy(&data);
+                if message.contains("recovered") && message.contains("clipboard.png") {
+                    assert!(message.starts_with("POST /api/clipboard/image "));
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(receive, process_upload(&state, id, 1, session, || panic!()));
+        }).await.unwrap();
+        assert_eq!(state.lock().unwrap().history.upload_counts().unwrap(), (0,0));
+    }
 
     #[tokio::test]
     async fn repeated_remote_copy_refreshes_once_without_echoing() {
@@ -988,11 +1106,11 @@ mod remote_write_tests {
             ..Default::default()
         };
         for (id, touched) in [(1, false), (2, true)] {
-            let change = store_remote_entry(&state, push(id, "phone"), true).await.unwrap();
+            let change = store_remote_entry(&state, push(id, "phone"), true, session_id()).await.unwrap();
             assert!(matches!(change, RemoteChange::Stored { touched: actual, .. } if actual == touched));
         }
         for entry in [push(2, "phone"), push(3, "pc")] {
-            assert!(matches!(store_remote_entry(&state, entry, true).await.unwrap(), RemoteChange::Unchanged));
+            assert!(matches!(store_remote_entry(&state, entry, true, session_id()).await.unwrap(), RemoteChange::Unchanged));
         }
         let guard = state.lock().unwrap();
         let rows = guard.history.query(None, None, false, false, 10, 0).unwrap();
@@ -1021,8 +1139,8 @@ mod remote_write_tests {
                     ..Default::default()
                 }
             }).collect();
-            assert!(!apply_history_page(&state, entries.clone(), 0, || refreshes += 1).await);
-            assert!(apply_history_page(&state, entries, 0, || refreshes += 1).await);
+            assert!(!apply_history_page(&state, entries.clone(), 0, session_id(), || refreshes += 1).await);
+            assert!(apply_history_page(&state, entries, 0, session_id(), || refreshes += 1).await);
         }
         assert_eq!(refreshes, 6);
         let images = state.lock().unwrap().history.query(None, Some("Image"), false, false, 600, 0).unwrap();
@@ -1050,7 +1168,7 @@ mod remote_write_tests {
             image_ref: Some("sample.png".into()), content_hash: Some(hash::hash_bytes(b"original")),
             ..Default::default()
         };
-        apply_history_page(&state, vec![entry], 0, || {}).await;
+        apply_history_page(&state, vec![entry], 0, session_id(), || {}).await;
         let id = state.lock().unwrap().history.find_by_server_id(42).unwrap().unwrap().id;
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1070,10 +1188,12 @@ mod remote_write_tests {
     #[test]
     fn only_recent_enabled_pushes_write_the_clipboard() {
         let now = crate::history::now_ticks();
-        assert!(should_write_remote(true, now - 60 * 10_000_000, now));
-        assert!(!should_write_remote(true, now - 301 * 10_000_000, now));
-        assert!(!should_write_remote(false, now, now));
-        assert!(should_write_remote(true, now, now));
+        assert!(should_write_remote(true, now - 60 * 10_000_000, now, 0));
+        assert!(!should_write_remote(true, now - 301 * 10_000_000, now, 0));
+        assert!(!should_write_remote(false, now, now, 0));
+        assert!(should_write_remote(true, now, now, now));
+        assert!(!should_write_remote(true, now - 1, now, now));
+        assert!(!should_write_remote(true, 0, now, 0));
     }
 
     #[test]
@@ -1107,6 +1227,7 @@ fn payload_for_remote(item: &HistoryItem, rich_text: bool) -> Option<crate::plat
 
 /// 刷新设备列表缓存(devices_cache.json,与旧版 PascalCase 格式一致)。
 pub async fn refresh_devices(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
+    let session = session_id();
     let (server_url, device_id, token, storage_dir, paired) = {
         let guard = state.lock().unwrap_or_else(|p| p.into_inner());
         let dir = crate::settings::resolve_storage_dir(&guard.settings.storage_dir);
@@ -1124,6 +1245,7 @@ pub async fn refresh_devices(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
     }
     match api::get_devices(&server_url, &device_id, &token).await {
         Ok(mut devices) => {
+            if session != session_id() { return; }
             // 本地兜底判定"本机":服务端 IsCurrent 不可靠,按本机 device_id 强制标记
             for d in devices.iter_mut() {
                 if d.id == device_id {

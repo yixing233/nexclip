@@ -4,29 +4,33 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorPopover as Popover, EditorTooltip as Tooltip } from "./EditorPopup";
 import { Icon, type IconName } from "../../icons";
 import { Palette, isColor, TextStyle } from "./Palette";
-import { AnnotationEditor, DEFAULT_CONFIG, type AnnotationConfig, type Tool } from "./editor";
+import { AnnotationEditor, DEFAULT_CONFIG, ERASER_SCALE, type AnnotationConfig, type AnnotationSelection, type Tool } from "./editor";
 import { FONT_OPTIONS } from "./fonts";
 import { SCREENSHOT_LAYOUT } from "../../utils/screenshotLayout";
 import ToolDropdown from "./ToolDropdown";
 
 /// flashot TOOLS 顺序与图标(图标为语义名,四库 MAP 提供)
-const TOOLS: { id: Tool; icon: IconName | null; label: string }[] = [
+const TOOLS: { id: Tool; icon: IconName | null; label: string; captureOnly?: boolean }[] = [
   { id: "draw", icon: "draw", label: "画笔" },
   { id: "line", icon: "line", label: "直线" },
   { id: "arrow", icon: "arrowUpRight", label: "箭头" },
   { id: "rect", icon: "square", label: "矩形" },
   { id: "ellipse", icon: "circle", label: "椭圆" },
   { id: "text", icon: "type", label: "文字" },
-  { id: "blur", icon: "blur", label: "模糊" },
+  { id: "blur", icon: "blur", label: "模糊", captureOnly: true },
   { id: "highlight", icon: "highlight", label: "高亮" },
-  { id: "spotlight", icon: "spotlight", label: "聚光灯" },
+  { id: "spotlight", icon: "spotlight", label: "聚光灯", captureOnly: true },
   { id: "marker", icon: null, label: "标号" }, // 数字徽章图标
-  { id: "magnifier", icon: "search" as IconName, label: "放大镜" },
-  { id: "eraser", icon: "eraser", label: "橡皮" },
+  { id: "magnifier", icon: "search" as IconName, label: "放大镜", captureOnly: true },
 ];
 
-const TOOL_GROUPS = [TOOLS.slice(0, 5), TOOLS.slice(5, 11), TOOLS.slice(11)];
-const DRAWING_GROUPS = [[...TOOL_GROUPS[0], { id: "laser", icon: "laser", label: "激光笔" } as const]];
+const SELECT_TOOL = { id: "select", icon: "select", label: "选择" } as const;
+const ERASER_TOOL = { id: "eraser", icon: "eraser", label: "橡皮" } as const;
+const TOOL_GROUPS = [[SELECT_TOOL, ...TOOLS.slice(0, 5)], TOOLS.slice(5), [ERASER_TOOL]];
+const DRAWING_GROUPS = [[
+  SELECT_TOOL, ...TOOLS.filter(tool => !tool.captureOnly), ERASER_TOOL,
+  { id: "laser", icon: "laser", label: "激光笔" } as const,
+]];
 
 const penKey = (tool: Tool) => `annotation.pen.${tool}`;
 
@@ -46,6 +50,8 @@ interface Props {
   drawingOnly?: boolean;
   dragHandle?: React.ReactNode;
   editor: AnnotationEditor | null;
+  selection?: AnnotationSelection | null;
+  onSelectionConfigChange?: (patch: Partial<AnnotationConfig>) => void;
   tool: Tool;
   maxWidth?: number;
   overflowMode?: "wrap" | "scroll";
@@ -65,7 +71,7 @@ interface Props {
 export default function AnnotationToolbar({
   editor, tool, maxWidth = SCREENSHOT_LAYOUT.annotationMaxWidth, overflowMode, settingsAbove = false,
   tooltipPlacement = "top", canUndo, canRedo, onUndo, onRedo, onCommit, onCancel,
-  onToolChange, config, onConfigChange, drawingOnly, dragHandle,
+  onToolChange, config, onConfigChange, drawingOnly, dragHandle, selection, onSelectionConfigChange,
 }: Props) {
   const safeMaxWidth = Math.max(0, maxWidth);
   const layoutMode = overflowMode
@@ -78,7 +84,7 @@ export default function AnnotationToolbar({
 
   // flashot handleToolClick:再点当前工具回 select
   const handleToolClick = (t: Tool) => {
-    if (t === tool) {
+    if (t === "select" || t === tool) {
       onToolChange("select");
       return;
     }
@@ -98,8 +104,9 @@ export default function AnnotationToolbar({
     } catch { /* 忽略存储失败，保留本次修改。 */ }
   };
 
-  // flashot:橡皮也有属性(擦除模式);仅 select 无面板
-  const showPanel = tool !== "select";
+  const selected = tool === "select" ? selection : null;
+  const panelTool = selected?.tool ?? tool;
+  const editSelection = onSelectionConfigChange ?? ((patch: Partial<AnnotationConfig>) => editor?.updateSelection(patch));
   const undoEnabled = canUndo ?? !!editor?.canUndo();
   const redoEnabled = canRedo ?? !!editor?.canRedo();
 
@@ -138,7 +145,8 @@ export default function AnnotationToolbar({
                   icon={t.icon}
                   markerNumber={t.id === "marker" ? 1 : undefined}
                   label={t.label}
-                  hint={drawingOnly && t.id === "ellipse" ? "椭圆（按住 Shift 画正圆）" : undefined}
+                  hint={drawingOnly && t.id === "ellipse" ? "椭圆（按住 Shift 画正圆）"
+                    : drawingOnly && t.id === "text" ? "文字（拖出文本框，双击重新编辑）" : undefined}
                   active={tool === t.id}
                   onClick={() => handleToolClick(t.id)}
                   tooltipPlacement={tooltipPlacement}
@@ -180,15 +188,15 @@ export default function AnnotationToolbar({
           </div>
         )}
       </div>
-      {showPanel && (
+      {panelTool !== "select" && (
         <PropertyPanel
-          key={tool}
+          key={panelTool}
           maxWidth={safeMaxWidth}
           above={settingsAbove}
           centered={drawingOnly}
-          tool={tool}
-          config={config}
-          onChange={updateConfig}
+          tool={panelTool}
+          config={selected?.config ?? config}
+          onChange={selected ? editSelection : updateConfig}
         />
       )}
     </div>
@@ -227,10 +235,11 @@ function PropertyPanel({
           <DividerV />
         </>
       )}
-      {/* 笔宽 1-20(橡皮=擦除范围;模糊无粗细) */}
-      {tool !== "blur" && (
+      {/* 整笔擦除只看笔迹命中，不使用像素擦除的范围。 */}
+      {tool !== "blur" && (tool !== "eraser" || config.eraserMode === "pixel") && (
         <StrokeWidth
           label={tool === "eraser" ? "擦除范围" : "粗细"}
+          scale={tool === "eraser" ? ERASER_SCALE : 1}
           value={config.strokeWidth}
           onChange={(strokeWidth) => onChange({ strokeWidth })}
         />
@@ -359,7 +368,7 @@ function PropertyPanel({
       )}
       {tool === "eraser" && (
         <>
-          <DividerV />
+          {config.eraserMode === "pixel" && <DividerV />}
           <ToolDropdown
             label="擦除模式"
             options={[{ v: "pixel", label: "像素擦除" }, { v: "stroke", label: "整笔擦除" }]}
@@ -376,9 +385,10 @@ function stopControlKey(e: React.KeyboardEvent) {
   if (e.key === "Enter" || e.key === " ") e.stopPropagation();
 }
 
-function StrokeWidth({ label, value, onChange }: {
+function StrokeWidth({ label, value, scale, onChange }: {
   label: string;
   value: number;
+  scale: number;
   onChange: (width: number) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -419,24 +429,24 @@ function StrokeWidth({ label, value, onChange }: {
   return (
     <Popover
       trigger="click" placement="bottom" color="#292c31"
-      hint={`${label} ${value} px，滚轮调节，点击展开`}
+      hint={`${label} ${value * scale} px，滚轮调节，点击展开`}
       open={open} onOpenChange={setOpen} destroyOnHidden
       styles={{ body: { padding: "9px 12px", borderRadius: 10 } }}
       content={
         <div className="annotation-width-card" onKeyDown={stopControlKey}>
           <span>{label}</span>
           <input
-            type="range" aria-label={label} min={1} max={20} value={value}
-            onChange={(e) => onChange(e.target.valueAsNumber)}
+            type="range" aria-label={label} min={scale} max={20 * scale} step={scale} value={value * scale}
+            onChange={(e) => onChange(e.target.valueAsNumber / scale)}
           />
-          <output>{value} px</output>
+          <output>{value * scale} px</output>
         </div>
       }
     >
       <button
         ref={button} type="button" className="annotation-toolbar-button annotation-width-dot"
         aria-label={label} aria-expanded={open} onKeyDown={stopControlKey}
-        aria-description={`${value} px，滚轮调节，点击展开`}
+        aria-description={`${value * scale} px，滚轮调节，点击展开`}
       >
         <span aria-hidden="true" style={{ transform: `scale(${value / 20})` }} />
       </button>
@@ -570,7 +580,7 @@ const iconButtonVariants = {
 const labelStyle: React.CSSProperties = { color: "#a8adb6", fontSize: 11 };
 const valueStyle: React.CSSProperties = { width: 24, color: "#dce1e8", textAlign: "right", fontSize: 11, fontVariantNumeric: "tabular-nums" };
 const DividerV = () => <div aria-hidden="true" style={{ width: 1, height: 18, background: "rgba(255,255,255,0.1)", flexShrink: 0 }} />;
-const Divider = () => <div aria-hidden="true" style={{ width: 1, height: 16, background: "rgba(255,255,255,0.12)", margin: "0 4px", flexShrink: 0 }} />;
+const Divider = () => <div aria-hidden="true" style={{ width: 1, height: 16, background: "rgba(255,255,255,0.12)", margin: "0 2px", flexShrink: 0 }} />;
 
 // 默认配置供外部初始化
 export { DEFAULT_CONFIG as DEFAULT_ANNOTATION_CONFIG };

@@ -38,7 +38,7 @@ import {
   type FormulaState,
   type LatexWrapMode,
 } from "../components/FormulaCard";
-import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
+import { AnnotationEditor, DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type AnnotationSelection, type Tool } from "../components/annotation/editor";
 import AnnotationToolbar from "../components/annotation/Toolbar";
 import SelectionSize from "../components/SelectionSize";
 import { inside, useSmartSelection, type SmartSelection } from "../utils/useSmartSelection";
@@ -139,6 +139,7 @@ export default function ScreenOverlay() {
   const [magnifier, setMagnifier] = useState({ zoom: 8, grid: false });
   const [tool, setTool] = useState<Tool | null>(null); // null=未开启标注
   const [annEditor, setAnnEditor] = useState<AnnotationEditor | null>(null);
+  const [annSelection, setAnnSelection] = useState<AnnotationSelection | null>(null);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [annConfig, setAnnConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
@@ -878,7 +879,10 @@ export default function ScreenOverlay() {
         setCanUndo(ed.canUndo());
         setCanRedo(ed.canRedo());
       };
-      const ed = new AnnotationEditor(annHostRef.current, cc, sel0.width, sel0.height, scale, syncHistory);
+      const ed = new AnnotationEditor(annHostRef.current, cc, sel0.width, sel0.height, scale, syncHistory, selection => {
+        setAnnSelection(selection);
+        if (selection) setTool("select");
+      });
       syncHistory();
       ed.setConfig(annConfig);
       ed.setTool(tool ?? "select");
@@ -1003,7 +1007,7 @@ export default function ScreenOverlay() {
   const committed = committedSelection !== null
     && committedSelection.width >= MIN_SELECT
     && committedSelection.height >= MIN_SELECT;
-  const settingsHeight = tool && tool !== "select" ? 54 : 0;
+  const settingsHeight = tool && (tool !== "select" || annSelection) ? 54 : 0;
   const screenBounds = { width: logicalSize.w, height: logicalSize.h };
   const positionedOcr = ocrState?.status === "success" && ocrState.lines.length > 0;
   const onImage = positionedOcr || (ocrState?.status === "loading" && !scanningCode);
@@ -1434,6 +1438,7 @@ export default function ScreenOverlay() {
         >
           <AnnotationToolbar
             editor={annEditor}
+            selection={annSelection}
             canUndo={!!annEditor && canUndo}
             canRedo={!!annEditor && canRedo}
             tool={tool ?? "select"}

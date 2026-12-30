@@ -76,6 +76,7 @@ struct OutboxSnapshot {
     entry_id: i64,
     revision: i64,
     available_at: i64,
+    server: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +91,7 @@ struct UndoBatch {
     entries: Vec<HistoryItem>,
     tags: Vec<TagSnapshot>,
     outbox: Vec<OutboxSnapshot>,
-    added_tombstones: Vec<i64>,
+    server: String,
     images: BTreeMap<PathBuf, String>,
 }
 
@@ -222,8 +223,9 @@ pub(crate) enum TouchResult {
 fn queue_capture(tx: &rusqlite::Transaction<'_>, id: i64) -> rusqlite::Result<()> {
     // A later copy supersedes backoff and must survive completion of an in-flight upload.
     tx.execute(
-        "INSERT INTO upload_outbox (entry_id, revision, available_at) VALUES (?1, 1, 0)
-         ON CONFLICT(entry_id) DO UPDATE SET revision = revision + 1, available_at = 0",
+        "INSERT INTO upload_outbox (entry_id, revision, available_at, server)
+         VALUES (?1, 1, 0, (SELECT server FROM sync_context))
+         ON CONFLICT(entry_id) DO UPDATE SET revision = revision + 1, available_at = 0, server = excluded.server",
         params![id],
     )?;
     Ok(())
@@ -247,10 +249,16 @@ impl HistoryStore {
 
     /// 切换数据储存目录(设置页"修改"储存位置):关闭旧库,在新目录重建连接。
     pub fn reopen(&self, storage_dir: &Path) -> Result<(), rusqlite::Error> {
+        let server = self.with_inner(|inner| current_server(&inner.conn))?;
+        self.reopen_for_server(storage_dir, &server)
+    }
+
+    pub(crate) fn reopen_for_server(&self, storage_dir: &Path, server: &str) -> rusqlite::Result<()> {
         map_io(storage_dir_creation(storage_dir))?;
         let db_path = storage_dir.join("history.db");
-        let conn = open_connection(&db_path)?;
+        let mut conn = open_connection(&db_path)?;
         ensure_schema(&conn)?;
+        bind_server(&mut conn, server, storage_dir)?;
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let old_batches = std::mem::take(&mut guard.undo_batches);
         let old_cache_dir = image_cache_dir(&guard.db_path);
@@ -262,6 +270,29 @@ impl HistoryStore {
         guard.db_path = db_path;
         guard.conn = conn;
         Ok(())
+    }
+
+    pub(crate) fn bind_server(&self, server: &str) -> rusqlite::Result<()> {
+        self.with_inner(|inner| bind_server(&mut inner.conn, server, inner.db_path.parent().unwrap()))
+    }
+
+    pub(crate) fn chat_wave(&self) -> rusqlite::Result<i64> {
+        self.with_inner(|inner| inner.conn.query_row(
+            "SELECT COALESCE((SELECT wave FROM chat_waves WHERE server=(SELECT server FROM sync_context)), 0)",
+            [], |row| row.get(0)))
+    }
+
+    // 链接保留已合并的旧编号和已删除的编号。撤销恢复原行 id 后自动重新关联。
+    pub(crate) fn seen_remote(&self, server_id: i64) -> rusqlite::Result<bool> {
+        self.with_inner(|inner| inner.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_links WHERE server=(SELECT server FROM sync_context) AND server_id=?1)",
+            [server_id], |row| row.get(0)))
+    }
+
+    pub(crate) fn latest_copy_ticks(&self) -> rusqlite::Result<i64> {
+        self.with_inner(|inner| inner.conn.query_row(
+            "SELECT COALESCE(MAX(created_at),0) FROM entries WHERE origin != 2
+             AND COALESCE(source_app_name,'') NOT IN ('即时互传','手动推送')", [], |row| row.get(0)))
     }
 
     /// 数据库文件路径(数据管理页展示)。
@@ -545,7 +576,8 @@ impl HistoryStore {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         purge_expired_undo(&mut guard);
 
-        let (entries, tags, outbox, added_tombstones, unique_images) = {
+        let server = current_server(&guard.conn)?;
+        let (entries, tags, outbox, unique_images) = {
             let tx = guard.conn.transaction()?;
             let entries = load_items_by_ids(&tx, &ids)?;
             if entries.is_empty() {
@@ -561,11 +593,11 @@ impl HistoryStore {
                         tags: item_tags,
                     });
                 }
-                if let Some((revision, available_at)) = tx
+                if let Some((revision, available_at, server)) = tx
                     .query_row(
-                        "SELECT revision, available_at FROM upload_outbox WHERE entry_id = ?1",
+                        "SELECT revision, available_at, server FROM upload_outbox WHERE entry_id = ?1",
                         params![item.id],
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get(2)?)),
                     )
                     .optional()?
                 {
@@ -573,31 +605,8 @@ impl HistoryStore {
                         entry_id: item.id,
                         revision,
                         available_at,
+                        server,
                     });
-                }
-            }
-
-            let mut added_tombstones = Vec::new();
-            for item in &entries {
-                if !is_chat_tombstone_entry(item) {
-                    continue;
-                }
-                let Some(server_id) = item.server_id else {
-                    continue;
-                };
-                let existed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chat_deleted_entries WHERE server_id = ?1)",
-                    params![server_id],
-                    |row| row.get(0),
-                )?;
-                if !existed {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO chat_deleted_entries (server_id) VALUES (?1)",
-                        params![server_id],
-                    )?;
-                    if tx.changes() > 0 {
-                        added_tombstones.push(server_id);
-                    }
                 }
             }
 
@@ -608,7 +617,7 @@ impl HistoryStore {
                 .collect();
 
             tx.commit()?;
-            (entries, tags, outbox, added_tombstones, unique_images)
+            (entries, tags, outbox, unique_images)
         };
 
         let root = std::fs::canonicalize(image_cache_dir(&guard.db_path)).ok();
@@ -626,7 +635,7 @@ impl HistoryStore {
                 entries,
                 tags,
                 outbox,
-                added_tombstones,
+                server,
                 images,
             },
         );
@@ -766,11 +775,23 @@ impl HistoryStore {
 
     /// Compatibility helper for callers that only need to know whether the row existed.
     pub fn touch_by_hash(&self, item: &HistoryItem) -> Result<bool, rusqlite::Error> {
-        Ok(self.touch_result(item)? != TouchResult::Missing)
+        Ok(self.touch_for_capture(item, true, true)? != TouchResult::Missing)
     }
 
     /// 本机外部复制和远端推送都可置顶，只有前者重新入队。历史回写由监听层过滤。
-    pub(crate) fn touch_result(&self, item: &HistoryItem) -> Result<TouchResult, rusqlite::Error> {
+    pub(crate) fn record_capture(&self, item: &HistoryItem, enqueue: bool) -> rusqlite::Result<(bool, i64)> {
+        match self.touch_for_capture(item, enqueue, true)? {
+            TouchResult::Updated(id) => Ok((true, id)),
+            TouchResult::Older => Ok((true, 0)),
+            TouchResult::Missing => Ok((false, self.insert_impl(item, enqueue)?)),
+        }
+    }
+
+    pub(crate) fn touch_remote(&self, item: &HistoryItem, has_timestamp: bool) -> rusqlite::Result<TouchResult> {
+        self.touch_for_capture(item, false, has_timestamp)
+    }
+
+    fn touch_for_capture(&self, item: &HistoryItem, enqueue: bool, has_timestamp: bool) -> rusqlite::Result<TouchResult> {
         if item.is_manual() {
             return Ok(TouchResult::Missing);
         }
@@ -781,13 +802,13 @@ impl HistoryStore {
             let conn = &mut inner.conn;
             let tx = conn.transaction()?;
 
-            let row: Option<(i64, i64, Option<String>)> = tx
+            let row: Option<(i64, i64, Option<String>, i32)> = tx
                 .query_row(
-                    "SELECT id, created_at, html FROM entries WHERE content_hash = ?1
+                    "SELECT id, created_at, html, origin FROM entries WHERE content_hash = ?1
                      AND origin != 2 AND COALESCE(source_app_name, '') NOT IN ('即时互传', '手动推送')
                      ORDER BY created_at DESC LIMIT 1",
                     params![content_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
             // 旧版文本哈希包含 HTML;新身份只含文本,按同文本回退匹配旧行。
@@ -798,23 +819,30 @@ impl HistoryStore {
                         return Ok(TouchResult::Missing);
                     };
                     tx.query_row(
-                        "SELECT id, created_at, html FROM entries WHERE type = 'Text'
+                        "SELECT id, created_at, html, origin FROM entries WHERE type = 'Text'
                          AND text = ?1
                          AND origin != 2 AND COALESCE(source_app_name, '') NOT IN ('即时互传', '手动推送')
                          ORDER BY created_at DESC LIMIT 1",
                         params![text],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?
                 }
                 None => None,
             };
-            let (id, old_created_at, existing_html) = match row {
+            let (id, old_created_at, existing_html, old_origin) = match row {
                 Some(v) => v,
                 None => return Ok(TouchResult::Missing),
             };
             // 补齐旧历史和迟到的捕获结果不能覆盖更新的来源或倒退排序。
-            if item.created_at_ticks < old_created_at {
+            // 旧版推送可能没有时间戳，接收时间不能证明它比本机复制更新。
+            if item.created_at_ticks < old_created_at || (!has_timestamp && old_origin == ORIGIN_LOCAL) {
+                // 同一段内容可能对应多个远端编号。补齐遇到更早的副本时只记编号。
+                if let Some(sid) = item.server_id {
+                    tx.execute("INSERT OR IGNORE INTO remote_links VALUES
+                        ((SELECT server FROM sync_context), ?1, ?2, ?3, 0)", params![sid, id, item.image_ref])?;
+                    tx.commit()?;
+                }
                 return Ok(TouchResult::Older);
             }
 
@@ -850,8 +878,11 @@ impl HistoryStore {
                     params![item.image_path, item.oversized, id],
                 )?;
             }
-            if item.should_sync_capture() {
+            if enqueue && item.should_sync_capture() {
                 queue_capture(&tx, id)?;
+            } else {
+                // 行已被另外一次复制替换，旧请求不能读取替换后的内容。
+                tx.execute("DELETE FROM upload_outbox WHERE entry_id=?1", [id])?;
             }
             // server_id 单独更新:若与其它行 UNIQUE 冲突(极端情况)则保留原值
             if let Some(sid) = item.server_id {
@@ -899,7 +930,8 @@ impl HistoryStore {
     /// A nonzero retry time is set only after the immediate retry budget was exhausted.
     pub fn upload_counts(&self) -> Result<(i64, i64), rusqlite::Error> {
         self.with_inner(|inner| inner.conn.query_row(
-            "SELECT COUNT(*), COUNT(*) FILTER (WHERE available_at > 0) FROM upload_outbox",
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE available_at > 0) FROM upload_outbox
+             WHERE server=(SELECT server FROM sync_context)",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         ))
     }
@@ -908,22 +940,30 @@ impl HistoryStore {
         self.with_inner(|inner| {
             inner.conn.execute("DELETE FROM upload_outbox WHERE entry_id NOT IN (SELECT id FROM entries)", [])?;
             let mut stmt = inner.conn.prepare("SELECT entry_id, revision FROM upload_outbox
-                WHERE available_at <= ?1 ORDER BY entry_id LIMIT ?2")?;
+                WHERE server=(SELECT server FROM sync_context) AND available_at <= ?1 ORDER BY entry_id LIMIT ?2")?;
             let rows = stmt.query_map(params![now_ticks(), limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
             rows.collect()
         })
     }
 
+    pub(crate) fn upload_pending(&self, id: i64, revision: i64) -> rusqlite::Result<bool> {
+        self.with_inner(|inner| inner.conn.query_row("SELECT EXISTS(SELECT 1 FROM upload_outbox
+            WHERE entry_id=?1 AND revision=?2 AND server=(SELECT server FROM sync_context))",
+            [id, revision], |r| r.get(0)))
+    }
+
     pub fn complete_upload(&self, id: i64, revision: i64) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            inner.conn.execute("DELETE FROM upload_outbox WHERE entry_id = ?1 AND revision = ?2", params![id, revision])?;
+            inner.conn.execute("DELETE FROM upload_outbox WHERE entry_id = ?1 AND revision = ?2
+                AND server=(SELECT server FROM sync_context)", params![id, revision])?;
             Ok(())
         })
     }
 
     pub fn defer_upload(&self, id: i64, revision: i64) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            inner.conn.execute("UPDATE upload_outbox SET available_at = ?3 WHERE entry_id = ?1 AND revision = ?2",
+            inner.conn.execute("UPDATE upload_outbox SET available_at = ?3 WHERE entry_id = ?1 AND revision = ?2
+                AND server=(SELECT server FROM sync_context)",
                 params![id, revision, now_ticks() + 60 * 10_000_000])?;
             Ok(())
         })
@@ -931,7 +971,7 @@ impl HistoryStore {
 
     pub fn resume_uploads(&self) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
-            inner.conn.execute("UPDATE upload_outbox SET available_at = 0", [])?;
+            inner.conn.execute("UPDATE upload_outbox SET available_at = 0 WHERE server=(SELECT server FROM sync_context)", [])?;
             Ok(())
         })
     }
@@ -1109,9 +1149,6 @@ impl HistoryStore {
                 )
                 .optional()?
                 .flatten();
-            tx.execute("INSERT OR IGNORE INTO chat_deleted_entries (server_id)
-                SELECT server_id FROM entries WHERE id = ?1 AND server_id IS NOT NULL
-                AND type IN ('Text', 'Image') AND (origin = 2 OR source_app_name IN ('即时互传', '手动推送'))", params![id])?;
             tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
             tx.commit()?;
             if let Some(path) = image_path {
@@ -1143,7 +1180,8 @@ impl HistoryStore {
 
     pub fn is_chat_deleted(&self, server_id: i64) -> Result<bool, rusqlite::Error> {
         self.with_inner(|inner| inner.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_deleted_entries WHERE server_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM remote_links r WHERE server=(SELECT server FROM sync_context)
+             AND server_id=?1 AND manual=1 AND NOT EXISTS(SELECT 1 FROM entries WHERE id=r.entry_id))",
             params![server_id], |row| row.get(0),
         ))
     }
@@ -1196,8 +1234,9 @@ impl HistoryStore {
             let tx = conn.transaction()?;
             const CHAT_WHERE: &str =
                 "type IN ('Text', 'Image') AND (origin = 2 OR source_app_name IN ('即时互传', '手动推送'))";
-            tx.execute(&format!("INSERT OR IGNORE INTO chat_deleted_entries (server_id)
-                SELECT server_id FROM entries WHERE server_id IS NOT NULL AND {CHAT_WHERE}"), [])?;
+            tx.execute(&format!("INSERT INTO chat_waves(server,wave)
+                SELECT (SELECT server FROM sync_context), COALESCE(MAX(server_id),0) FROM entries WHERE {CHAT_WHERE}
+                ON CONFLICT(server) DO UPDATE SET wave=MAX(wave,excluded.wave)"), [])?;
 
             let doomed_paths: Vec<String> = {
                 let mut stmt = tx.prepare(&format!(
@@ -1247,8 +1286,11 @@ impl HistoryStore {
     pub fn update_text(&self, id: i64, text: &str) -> Result<(), rusqlite::Error> {
         self.with_inner(|inner| {
             let tx = inner.conn.transaction()?;
-            let html: Option<String> = tx.query_row("SELECT html FROM entries WHERE id = ?1", params![id], |row| row.get(0)).optional()?.flatten();
-            tx.execute("UPDATE entries SET text = ?1, content_hash = ?3 WHERE id = ?2", params![text, id, hash::hash_text(text, html.as_deref())])?;
+            if tx.execute("UPDATE entries SET text = ?1, html = NULL, content_hash = ?3
+                WHERE id = ?2 AND type = 'Text' AND text IS NOT ?1", params![text, id, hash::hash_text(text, None)])? == 0 {
+                return Ok(());
+            }
+            tx.execute("DELETE FROM upload_outbox WHERE entry_id=?1 AND server IS NOT (SELECT server FROM sync_context)", [id])?;
             // An edit during an in-flight upload invalidates that upload's acknowledgement.
             tx.execute("UPDATE upload_outbox SET revision = revision + 1, available_at = 0 WHERE entry_id = ?1", params![id])?;
             // 文本是拼音检索的主要来源,改完必须重算检索串,否则新内容用拼音搜不到
@@ -1356,10 +1398,6 @@ fn delete_entries_by_ids(conn: &Connection, ids: &[i64]) -> Result<usize, rusqli
         )?;
     }
     Ok(removed)
-}
-
-fn is_chat_tombstone_entry(item: &HistoryItem) -> bool {
-    matches!(item.entry_type.as_str(), TYPE_TEXT | TYPE_IMAGE) && item.is_manual()
 }
 
 fn purge_expired_undo(inner: &mut Inner) {
@@ -1506,6 +1544,9 @@ fn restore_undo_batch(
     batch: &UndoBatch,
 ) -> Result<(), HistoryUndoError> {
     let tx = conn.transaction()?;
+    if current_server(&tx)? != batch.server {
+        return Err(HistoryUndoError::Conflict("同步服务器已切换".into()));
+    }
     for item in &batch.entries {
         let same_id: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE id = ?1)",
@@ -1552,19 +1593,14 @@ fn restore_undo_batch(
         }
         for snapshot in &batch.outbox {
             tx.execute(
-                "INSERT OR REPLACE INTO upload_outbox (entry_id, revision, available_at)
-                 VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO upload_outbox (entry_id, revision, available_at, server)
+                 VALUES (?1, ?2, ?3, ?4)",
                 params![
                     snapshot.entry_id,
                     snapshot.revision,
-                    snapshot.available_at
+                    snapshot.available_at,
+                    snapshot.server
                 ],
-            )?;
-        }
-        for server_id in &batch.added_tombstones {
-            tx.execute(
-                "DELETE FROM chat_deleted_entries WHERE server_id = ?1",
-                params![server_id],
             )?;
         }
     }
@@ -1609,6 +1645,65 @@ fn open_connection(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
+}
+
+fn current_server(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT server FROM sync_context", [], |row| row.get(0))
+}
+
+// 保留旧库的 UNIQUE(server_id)。entries 只展示当前服务器的编号，切换时恢复对应的关联。
+fn bind_server(conn: &mut Connection, server: &str, dir: &Path) -> rusqlite::Result<()> {
+    let server = crate::sync::route::canonical(server);
+    let server = if server.is_empty() { ":unconfigured" } else { server };
+    let tx = conn.transaction()?;
+    let previous = current_server(&tx)?;
+    if previous == server { return Ok(()); }
+    tx.execute("UPDATE sync_context SET server=?1", [server])?;
+    if previous.is_empty() {
+        // 升级时只接管已有历史。旧队列没有目标信息，server 为 NULL，禁止自动补发。
+        tx.execute("UPDATE remote_links SET server=?1 WHERE server=''", [server])?;
+        if let Some(wave) = std::fs::read_to_string(dir.join("chat-cleared.wave")).ok()
+            .and_then(|s| s.trim().parse::<i64>().ok()) {
+            tx.execute("INSERT OR IGNORE INTO chat_waves VALUES (?1,?2)", params![server, wave])?;
+        }
+    } else {
+        tx.execute("UPDATE entries SET server_id=NULL, image_ref=NULL WHERE server_id IS NOT NULL", [])?;
+        tx.execute("UPDATE entries AS e SET server_id=r.server_id, image_ref=r.image_ref
+            FROM remote_links r WHERE r.server=?1 AND r.entry_id=e.id
+            AND r.server_id=(SELECT MAX(server_id) FROM remote_links WHERE server=?1 AND entry_id=e.id)", [server])?;
+    }
+    tx.commit()
+}
+
+fn ensure_sync_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_outbox') WHERE name='server')",
+        [], |row| row.get::<_, bool>(0))? {
+        tx.execute_batch("ALTER TABLE upload_outbox ADD COLUMN server TEXT;")?;
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_context (server TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_waves (server TEXT PRIMARY KEY, wave INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS remote_links (
+            server TEXT NOT NULL, server_id INTEGER NOT NULL, entry_id INTEGER NOT NULL,
+            image_ref TEXT, manual INTEGER NOT NULL, PRIMARY KEY(server,server_id)
+        );
+        CREATE INDEX IF NOT EXISTS remote_links_entry ON remote_links(server,entry_id,server_id);")?;
+    if tx.execute("INSERT INTO sync_context SELECT '' WHERE NOT EXISTS(SELECT 1 FROM sync_context)", [])? > 0 {
+        tx.execute_batch("INSERT INTO remote_links
+            SELECT '',server_id,id,image_ref,origin=2 OR COALESCE(source_app_name,'') IN ('即时互传','手动推送')
+            FROM entries WHERE server_id IS NOT NULL;
+            INSERT OR IGNORE INTO remote_links SELECT '', server_id, 0, NULL, 1 FROM chat_deleted_entries;")?;
+    }
+    for (name, event) in [("insert","INSERT"), ("update","UPDATE OF server_id")] {
+        tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS link_remote_{name} AFTER {event} ON entries
+            WHEN NEW.server_id IS NOT NULL BEGIN
+                INSERT OR IGNORE INTO remote_links VALUES (
+                    (SELECT server FROM sync_context), NEW.server_id, NEW.id, NEW.image_ref,
+                    NEW.origin=2 OR COALESCE(NEW.source_app_name,'') IN ('即时互传','手动推送')
+                );
+            END;"))?;
+    }
+    tx.commit()
 }
 
 /// 建表 + 兼容迁移。
@@ -1663,6 +1758,7 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     ensure_column(conn, "pinyin_blob", "TEXT")?;
     ensure_column(conn, "initials_blob", "TEXT")?;
     ensure_column(conn, "oversized", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_sync_schema(conn)?;
     backfill_content_hashes(conn)?;
     backfill_search_blobs(conn)?;
     ensure_search_index(conn)?;
@@ -2257,6 +2353,66 @@ mod tests {
             store.insert(&next).unwrap();
             assert_eq!(lookup(digest, &old), None);
         }
+    }
+
+    #[test]
+    fn queue_tracks_target_and_never_sends_unpaired_or_legacy_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Connection::open(dir.path().join("history.db")).unwrap();
+        old.execute_batch("CREATE TABLE upload_outbox (entry_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, available_at INTEGER NOT NULL);
+            INSERT INTO upload_outbox VALUES(1,1,0);").unwrap();
+        drop(old);
+        let db = HistoryStore::open(dir.path()).unwrap();
+        let a = "https://a.invalid";
+        let b = "https://b.invalid";
+        db.bind_server(a).unwrap();
+        let mut local = item(TYPE_TEXT, Some("unpaired"), "pc");
+        local.content_hash = Some(hash::hash_text("unpaired", None));
+        assert_eq!(db.record_capture(&local, false).unwrap(), (false, 1));
+        assert!(db.pending_uploads(10).unwrap().is_empty());
+        assert_eq!(db.record_capture(&local, false).unwrap(), (true, 1));
+        assert!(db.pending_uploads(10).unwrap().is_empty());
+        let (_, id) = db.record_capture(&item(TYPE_TEXT, Some("A"), "pc"), true).unwrap();
+        db.bind_server(b).unwrap();
+        assert_eq!(db.upload_counts().unwrap(), (0, 0));
+        assert!(!db.upload_pending(id, 1).unwrap());
+        db.complete_upload(id, 1).unwrap();
+        let (_, b_id) = db.record_capture(&item(TYPE_TEXT, Some("B"), "pc"), true).unwrap();
+        assert_eq!(db.pending_uploads(10).unwrap(), [(b_id, 1)]);
+        drop(db);
+        let db = HistoryStore::open(dir.path()).unwrap();
+        db.bind_server(a).unwrap();
+        assert_eq!(db.pending_uploads(10).unwrap(), [(id, 1)]);
+        assert_eq!(db.count(), 3);
+    }
+
+    #[test]
+    fn switching_servers_restores_image_links_and_chat_clear_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = HistoryStore::open(dir.path()).unwrap();
+        let mut image = item(TYPE_IMAGE, None, "phone");
+        image.server_id = Some(42);
+        image.origin = ORIGIN_REMOTE;
+        for server in ["https://a.invalid", "https://b.invalid"] {
+            db.bind_server(server).unwrap();
+            assert!(!db.seen_remote(42).unwrap());
+            image.image_ref = Some(format!("{server}/sample"));
+            assert!(db.insert(&image).unwrap() > 0);
+        }
+        let mut chat = item(TYPE_TEXT, Some("manual"), "peer");
+        chat.origin = ORIGIN_MANUAL;
+        chat.server_id = Some(43);
+        db.insert(&chat).unwrap();
+        db.clear_chat().unwrap();
+        assert_eq!(db.chat_wave().unwrap(), 43);
+        db.bind_server("https://a.invalid/").unwrap();
+        assert_eq!(db.chat_wave().unwrap(), 0);
+        assert!(!db.seen_remote(43).unwrap());
+        assert_eq!(db.find_by_server_id(42).unwrap().unwrap().image_ref.as_deref(), Some("https://a.invalid/sample"));
+        db.bind_server("https://b.invalid").unwrap();
+        assert_eq!(db.find_by_server_id(42).unwrap().unwrap().image_ref, image.image_ref);
+        assert!(db.is_chat_deleted(43).unwrap());
+        assert_eq!(db.chat_wave().unwrap(), 43);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Konva 标注编辑器:严格对齐 flashot(src/annotation/types.ts + Toolbar.tsx)。
-// (select 为默认态,不在工具条中;再次点击当前工具回 select)。
+// select 为默认态，再次点击当前工具也可回到选择态。
 // 底图:选区物理像素画布(用于马赛克/模糊/放大镜烘焙)。
 // 导出:stage.toDataURL 含效果层,隐藏节点自动跳过,透明 PNG 供 Rust 合成。
 import Konva from "konva";
@@ -20,6 +20,11 @@ export type Tool =
   | "marker"
   | "magnifier"
   | "eraser";
+
+export interface AnnotationSelection {
+  tool: Tool;
+  config: AnnotationConfig;
+}
 
 /// flashot AnnotationStyle 的对齐子集
 export interface AnnotationConfig {
@@ -133,9 +138,11 @@ function markerCursor(num: number, color: string): string {
   return `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}") 14 14, crosshair`;
 }
 
-/// 像素擦除光标:空心圆,直径跟随笔宽(擦除范围 = strokeWidth*4,与绘制一致)
+export const ERASER_SCALE = 4;
+
+/// 像素擦除的光标、面板和绘制使用同一直径。
 function eraserCircleCursor(strokeWidth: number): string {
-  const d = Math.min(120, Math.max(10, strokeWidth * 4)); // 直径 CSS 像素
+  const d = strokeWidth * ERASER_SCALE;
   const pad = 2;
   const size = d + pad * 2;
   const c = size / 2;
@@ -164,9 +171,9 @@ function cursorForTool(tool: Tool): string {
 }
 
 type ShapeRecord =
-  | { node: Konva.Node; kind: "add" | "del" }
+  | { node: Konva.Node; kind: "add" }
   | { node: Konva.Text; kind: "editText"; before: string; after: string }
-  | { nodes: Konva.Node[]; kind: "clear" };
+  | { nodes: Konva.Node[]; kind: "hide" };
 
 export class AnnotationEditor {
   private stage: Konva.Stage;
@@ -189,13 +196,15 @@ export class AnnotationEditor {
   private blurPx = 0;
   private transformer: Konva.Transformer;
   private selected: Konva.Node | null = null;
+  private selection: AnnotationSelection | null = null;
+  private clickTarget: Konva.Node | null = null;
   private textInput: HTMLTextAreaElement | null = null;
   private overflowHint: HTMLDivElement | null = null;
   private overflowFrame = 0;
   private activeText: Konva.Text | null = null;
   private markerCounter = 1;
-  /// 整笔擦除进行中(拖动连续命中)
-  private erasing = false;
+  /// 单次整笔擦除命中的对象，松手时合成一条撤销记录。
+  private erasedNodes: Konva.Node[] = [];
   /// 整笔擦除的虚线轨迹(记录拖动路径,松手即消失;不入撤销/导出)
   private eraserTrail: Konva.Line | null = null;
   private onShapeEnd?: () => void;
@@ -207,6 +216,7 @@ export class AnnotationEditor {
     height: number,
     scale: number,
     onShapeEnd?: () => void,
+    private onSelectionChange?: (selection: AnnotationSelection | null) => void,
   ) {
     this.baseCanvas = baseCanvas;
     this.scale = scale;
@@ -239,7 +249,7 @@ export class AnnotationEditor {
     // 拖到截图边界外也要收到松手事件。
     const content = this.stage.getContent();
     content.addEventListener("pointerdown", e => {
-      if (this.tool === "text" && e.button === 0) content.setPointerCapture(e.pointerId);
+      if ((this.tool === "text" || this.tool === "eraser") && e.button === 0) content.setPointerCapture(e.pointerId);
     });
     this.stage.on("dblclick dbltap", e => {
       if ((this.tool === "text" || this.tool === "select") && e.target instanceof Konva.Text
@@ -250,7 +260,7 @@ export class AnnotationEditor {
     this.stage.on("mousedown touchstart", (e) => this.onDown(e));
     this.stage.on("mousemove touchmove", (e) => this.onMove(e));
     this.stage.on("mouseup touchend", (e) => {
-      if ((this.tool === "line" || this.tool === "text") && this.drawing) this.onMove(e);
+      if (this.tool === "eraser" || ((this.tool === "line" || this.tool === "text") && this.drawing)) this.onMove(e);
       this.onUp();
     });
     this.stage.on("contextmenu", (e) => e.evt.preventDefault());
@@ -294,6 +304,7 @@ export class AnnotationEditor {
 
   setTool(tool: Tool) {
     if (tool !== this.tool) {
+      if (this.tool === "eraser") this.onUp();
       this.textInput?.blur();
       if (this.tool === "text") this.clearSelection();
       this.activeText = tool === "text" && this.selected instanceof Konva.Text ? this.selected : null;
@@ -338,7 +349,7 @@ export class AnnotationEditor {
     // 光标随工具状态更新(标号编号/颜色、橡皮模式)
     if (this.tool === "marker" || this.tool === "eraser") this.refreshCursor();
     // 选中图形时实时应用样式
-    if (this.selected && this.selected !== this.activeText) this.applyStyleToNode(this.selected);
+    if (this.selected && !this.selection && this.selected !== this.activeText) this.applyStyleToNode(this.selected);
     if (this.textInput && this.activeText) this.styleInput(this.textInput, this.activeText);
   }
 
@@ -405,7 +416,7 @@ export class AnnotationEditor {
     const shaftEnd = filled ? { x: bx, y: by } : { x: x1, y: y1 };
     const trim = both && filled ? headLen : 0;
     shaft.points([x0 + ux * trim, y0 + uy * trim, shaftEnd.x, shaftEnd.y]);
-    shaft.setAttrs(this.lineStrokeStyle("arrow"));
+    shaft.setAttrs(this.lineStrokeStyle("arrow", cfg));
     shaft.stroke(cfg.color);
     shaft.strokeWidth(cfg.strokeWidth);
     head.points(filled
@@ -417,6 +428,7 @@ export class AnnotationEditor {
     head.strokeWidth(filled ? 0 : Math.max(1.5, cfg.strokeWidth * 0.8));
     // 第二个箭头以线段中点为中心旋转 180 度。
     const parent = head.getParent() as Konva.Group;
+    parent.setAttr("__arrowDirection", cfg.arrowDirection);
     let tail = parent.getChildren()[2] as Konva.Line | undefined;
     if (both) {
       if (!tail) {
@@ -437,8 +449,8 @@ export class AnnotationEditor {
     this.checkTextOverflow();
   }
 
-  private styleText(text: Konva.Text) {
-    const { textBackground, outlineWidth, outlineColor } = this.config;
+  private styleText(text: Konva.Text, config = this.config) {
+    const { textBackground, outlineWidth, outlineColor } = config;
     text.setAttrs({ __background: textBackground, stroke: outlineWidth ? outlineColor : undefined,
       strokeWidth: outlineWidth, fillAfterStrokeEnabled: true });
     this.attachTextBackground(text);
@@ -460,13 +472,13 @@ export class AnnotationEditor {
     });
   }
 
-  private applyStyleToNode(node: Konva.Node) {
-    const c = this.config;
+  private applyStyleToNode(node: Konva.Node, c = this.config) {
     if (node instanceof Konva.Text) {
       node.fontSize(c.fontSize);
       node.fill(c.color);
       node.fontFamily(resolveFontStack(c.fontFamily));
-      this.styleText(node);
+      this.styleText(node, c);
+      if (this.textInput && this.activeText === node) this.styleInput(this.textInput, node);
     } else if (node instanceof Konva.Group && node.getAttr("__nodeType") === "arrow") {
       const shaft = node.getChildren()[0] as Konva.Line;
       const head = node.getChildren()[1] as Konva.Line;
@@ -476,30 +488,47 @@ export class AnnotationEditor {
       }
       node.getLayer()?.batchDraw();
     } else if (node instanceof Konva.Group && node.getAttr("__nodeType") === "marker") {
-      // 标号:更新气泡底色(文字保持白色居中)
-      const bubble = node.getChildren()[0];
-      if (bubble instanceof Konva.Circle) bubble.fill(c.color);
-      node.getLayer()?.batchDraw();
+      const [bubble, label] = node.getChildren();
+      node.setAttr("__penWidth", c.strokeWidth);
+      const r = Math.max(12, c.strokeWidth * 3);
+      bubble.setAttrs({ fill: c.color, radius: r });
+      label.setAttrs({ x: -r, y: -r, width: r * 2, height: r * 2, fontSize: Math.round(r * 1.15) });
     } else if (node instanceof Konva.Rect || node instanceof Konva.Ellipse) {
       if (node.getLayer() === this.layer) {
         node.stroke(c.color);
         node.strokeWidth(c.strokeWidth);
-          node.setAttrs(this.lineStrokeStyle(node instanceof Konva.Rect ? "rect" : "ellipse"));
-          if (node instanceof Konva.Rect) node.cornerRadius(c.rectRadius);
+        node.setAttrs(this.lineStrokeStyle(node instanceof Konva.Rect ? "rect" : "ellipse", c));
+        if (node instanceof Konva.Rect) node.cornerRadius(c.rectRadius);
         node.fill(c.fill === "solid" ? c.color : undefined);
       }
     } else if (node instanceof Konva.Line && node.getLayer() === this.layer) {
       node.stroke(c.color);
-      node.strokeWidth(c.strokeWidth);
       const tool = node.getAttr("__tool");
-      if (tool === "line" || tool === "draw") node.setAttrs(this.lineStrokeStyle(tool));
+      node.strokeWidth(tool === "highlight" ? Math.max(16, c.strokeWidth * 4) : c.strokeWidth);
+      if (tool === "line" || tool === "draw") node.setAttrs(this.lineStrokeStyle(tool, c));
+      if (tool === "line") {
+        const pts = node.points();
+        node.points(this.linePoints(pts[0], pts[1], pts[pts.length - 2], pts[pts.length - 1], c));
+      }
+      if (tool === "highlight") {
+        node.setAttrs({ __penWidth: c.strokeWidth, __highlightMode: c.highlightMode });
+        const path: number[] | undefined = node.getAttr("__path");
+        if (c.highlightMode === "straight" && node.points().length > 4) {
+          const pts = node.points();
+          node.setAttr("__path", pts);
+          node.points([...pts.slice(0, 2), ...pts.slice(-2)]);
+        } else if (c.highlightMode === "freehand" && path) {
+          node.points(path);
+          node.setAttr("__path", undefined);
+        }
+      }
     }
     this.layer.batchDraw();
   }
 
-  private lineStrokeStyle(tool: Tool = "line") {
-    const w = Math.max(1, this.config.strokeWidth);
-    const style = tool === "line" ? this.config.lineStyle : this.config.shapeLines?.[tool] ?? "solid";
+  private lineStrokeStyle(tool: Tool = "line", config = this.config) {
+    const w = Math.max(1, config.strokeWidth);
+    const style = tool === "line" ? config.lineStyle : config.shapeLines?.[tool] ?? "solid";
     const dotted = style === "dotted";
     return {
       // 零长度虚线段配圆端点生成正圆;空数组显式清除旧线型。
@@ -532,13 +561,13 @@ export class AnnotationEditor {
     });
   }
 
-  private linePoints(x0: number, y0: number, x1: number, y1: number): number[] {
+  private linePoints(x0: number, y0: number, x1: number, y1: number, config = this.config): number[] {
     // Canvas 不描画完全重合的端点;极短路径让单击也留下一个圆点。
-    if (x0 === x1 && y0 === y1 && this.config.lineStyle === "dotted") {
+    if (x0 === x1 && y0 === y1 && config.lineStyle === "dotted") {
       return [x0, y0, x0 + 0.01, y0];
     }
-    return this.config.lineShape === "wavy"
-      ? this.wavyPoints(x0, y0, x1, y1)
+    return config.lineShape === "wavy"
+      ? this.wavyPoints(x0, y0, x1, y1, config.strokeWidth)
       : [x0, y0, x1, y1];
   }
 
@@ -581,6 +610,79 @@ export class AnnotationEditor {
 
   // ---- 选择/删除 ----
 
+  // 从对象本身读回样式，切换选中对象不改变下一笔的工具配置。
+  private readSelection(node: Konva.Node): AnnotationSelection {
+    const tool: Tool = node.getAttr("__tool") ?? node.getAttr("__nodeType");
+    const config = { ...DEFAULT_CONFIG };
+    const shape = (node instanceof Konva.Group ? node.getChildren()[0] : node) as Konva.Shape;
+    if (node instanceof Konva.Text) {
+      config.color = node.fill() as string;
+      config.fontFamily = node.fontFamily().replace(/^"(.+)", sans-serif$/, "$1");
+      config.fontSize = node.fontSize();
+      config.textBackground = node.getAttr("__background") ?? "transparent";
+      config.outlineWidth = node.strokeWidth();
+      const outline = node.stroke();
+      if (typeof outline === "string") config.outlineColor = outline;
+    } else if (shape instanceof Konva.Circle) {
+      config.color = shape.fill() as string;
+      config.strokeWidth = node.getAttr("__penWidth") ?? Math.round(shape.radius() / 3);
+    } else {
+      const stroke = shape.stroke();
+      if (typeof stroke === "string") config.color = stroke;
+      config.strokeWidth = shape.strokeWidth();
+      const dash = shape.dash();
+      const style = !dash?.length ? "solid" : dash[0] === 0 ? "dotted" : "dashed";
+      if (tool === "line" && node instanceof Konva.Line) {
+        config.lineStyle = style;
+        config.lineShape = node.points().length > 4 ? "wavy" : "straight";
+      } else if (tool === "highlight" && node instanceof Konva.Line) {
+        config.strokeWidth = node.getAttr("__penWidth") ?? shape.strokeWidth() / 4;
+        config.highlightMode = node.getAttr("__highlightMode") ?? (node.points().length === 4 ? "straight" : "freehand");
+      } else {
+        config.shapeLines = { [tool]: style };
+        if (node instanceof Konva.Rect || node instanceof Konva.Ellipse) {
+          config.fill = node.fill() ? "solid" : "hollow";
+          if (node instanceof Konva.Rect) config.rectRadius = Number(node.cornerRadius());
+        } else if (node instanceof Konva.Group) {
+          const [, head, tail] = node.getChildren();
+          config.arrowStyle = head instanceof Konva.Line && head.closed() ? "filled-triangle" : "v-shape";
+          config.arrowDirection = node.getAttr("__arrowDirection") ?? (tail?.visible() ? "both" : "forward");
+        }
+      }
+    }
+    return { tool, config };
+  }
+
+  updateSelection(patch: Partial<AnnotationConfig>) {
+    if (!this.selected || !this.selection) return;
+    const { tool, config } = this.selection;
+    this.selection = { tool, config: { ...config, ...patch } };
+    this.applyStyleToNode(this.selected, this.selection.config);
+    this.transformer.forceUpdate();
+    this.onSelectionChange?.(this.selection);
+  }
+
+  private selectionTarget(target: Konva.Node, pos: { x: number; y: number }): Konva.Node | null {
+    // 优先命中真实笔迹。选中整组箭头、标号，跳过擦除轨迹和底图。
+    if (target.getLayer() === this.layer) {
+      const parent = target.getParent();
+      const node: Konva.Node = parent instanceof Konva.Group ? parent : target;
+      const tool = node.getAttr("__tool") ?? node.getAttr("__nodeType");
+      if (tool && !["eraser", "magnifier", "spotlight", "blur"].includes(tool)) return node;
+    }
+    // 空心图形没有填充命中区。只在按下时按逆变换检查内部，保留橡皮的精确命中。
+    const nodes = this.layer.getChildren();
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      if (!(node instanceof Konva.Rect || node instanceof Konva.Ellipse) || !node.visible()) continue;
+      const { x, y } = node.getAbsoluteTransform().copy().invert().point(pos);
+      if (node instanceof Konva.Rect
+        ? x >= -3 && y >= -3 && x <= node.width() + 3 && y <= node.height() + 3
+        : Math.hypot(x / (node.radiusX() + 3), y / (node.radiusY() + 3)) <= 1) return node;
+    }
+    return null;
+  }
+
   private selectShape(node: Konva.Node) {
     if (this.selected && this.selected !== node) this.selected.draggable(false);
     this.selected = node;
@@ -592,6 +694,10 @@ export class AnnotationEditor {
     this.transformer.ignoreStroke(!!boxed);
     this.transformer.rotateEnabled(node instanceof Konva.Text || node instanceof Konva.Rect || node instanceof Konva.Ellipse);
     this.transformer.nodes([node]);
+    if (this.tool === "select" && this.onSelectionChange) {
+      this.selection = this.readSelection(node);
+      this.onSelectionChange(this.selection);
+    }
     this.layer.batchDraw();
   }
 
@@ -599,12 +705,16 @@ export class AnnotationEditor {
     // 取消残留的 draggable,避免绘制/擦除模式下误拖图形
     this.selected?.draggable(false);
     this.selected = null;
+    if (this.selection) {
+      this.selection = null;
+      this.onSelectionChange?.(null);
+    }
     this.transformer.nodes([]);
     this.layer.batchDraw();
   }
 
   /// 整笔擦除虚线轨迹:把拖动路径画成虚线,松手后销毁
-  private pushEraserTrail(x: number, y: number) {
+  private eraseAlongTrail(x: number, y: number) {
     if (!this.eraserTrail) {
       this.eraserTrail = new Konva.Line({
         points: [x, y],
@@ -618,60 +728,33 @@ export class AnnotationEditor {
         shadowOpacity: 0.8,
       });
       this.layer.add(this.eraserTrail);
+      this.eraseAt(x, y);
     } else {
-      const pts = this.eraserTrail.points() as number[];
+      const pts = this.eraserTrail.points();
+      const x0 = pts[pts.length - 2], y0 = pts[pts.length - 1];
+      // 快速划过细线时，相邻的指针事件可能落在笔迹两侧。
+      const steps = Math.ceil(Math.max(Math.abs(x - x0), Math.abs(y - y0)));
+      if (!steps) return;
+      for (let i = 1; i <= steps; i++) {
+        this.eraseAt(x0 + (x - x0) * i / steps, y0 + (y - y0) * i / steps);
+      }
       pts.push(x, y);
-      this.eraserTrail.points(pts as never);
+      this.eraserTrail.points(pts);
     }
     this.layer.batchDraw();
   }
 
-  private clearEraserTrail() {
-    this.eraserTrail?.destroy();
-    this.eraserTrail = null;
-    this.layer.batchDraw();
-  }
-
-  /// 整笔擦除:命中坐标处的图形并隐藏(进撤销栈,del 语义)。
-  /// 命中检测用 Konva 的 client 坐标 + 节点精确 hit;效果层(马赛克/模糊)也可擦。
+  /// 每个采样点只查一次命中图，沿父节点找到完整标注（例如箭头和标号）。
   private eraseAt(x: number, y: number) {
-    const all = [
-      ...this.layer.getChildren(),
-      ...this.effectsLayer.getChildren(),
-    ];
-    const hits: Konva.Node[] = [];
-    for (const node of all) {
-      // 跳过 transformer / 已隐藏 / 载入的背景标注层
-      if (node === (this.transformer as unknown as Konva.Node)) continue;
-      if (!node.visible()) continue;
-      if (node.hasName("loaded-annotation")) continue;
-      if (node.hasName("eraser-trail")) continue;
-      if (this.isHit(node, x, y)) hits.push(node);
-    }
-    for (const node of hits) {
-      node.hide();
-      this.records.push({ node, kind: "del" });
-    }
-    if (hits.length) {
-      this.redoStack = [];
-      this.layer.batchDraw();
-      this.effectsLayer.batchDraw();
-      this.onShapeEnd?.();
-    }
-  }
-
-  /// 节点命中检测:严格按 Konva hit 图判断该点是否真的落在图形笔迹上。
-  /// 不使用包围盒容差 —— 必须"轨迹碰到真实笔迹"才擦除。
-  private isHit(node: Konva.Node, x: number, y: number): boolean {
-    // Konva:getIntersection 接收 stage 坐标,内部换算;这里直接用 stage 坐标
-    const hit = this.stage.getIntersection({ x, y });
-    if (!hit) return false;
-    let p: Konva.Node | null = hit;
-    while (p) {
-      if (p === node) return true;
-      p = p.getParent() as Konva.Node | null;
-    }
-    return false;
+    const pos = { x, y };
+    let node: Konva.Node | null = this.layer.getIntersection(pos)
+      ?? (this.effectsLayer.hasChildren() ? this.effectsLayer.getIntersection(pos) : null);
+    if (!node) return;
+    while (node.getParent() instanceof Konva.Group) node = node.getParent()!;
+    if (!node.visible() || node === this.transformer || node.hasName("loaded-annotation")
+      || node.getAttr("__tool") === "eraser") return;
+    node.hide();
+    this.erasedNodes.push(node);
   }
 
   deleteSelected() {
@@ -679,32 +762,36 @@ export class AnnotationEditor {
     const node = this.selected;
     this.clearSelection();
     node.hide();
-    this.records.push({ node, kind: "del" });
-    this.redoStack = [];
-    this.onShapeEnd?.();
+    this.recordHidden([node]);
   }
 
   // ---- 绘制事件 ----
 
   private onDown(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
+    if (e.evt instanceof MouseEvent && e.evt.button !== 0) return;
     if (this.transformer.isAncestorOf(e.target)) {
       if (this.textInput && e.evt.cancelable) e.evt.preventDefault();
       return;
     }
-    if (this.tool === "select") {
-      const target = e.target;
+    const pos = this.stage.getPointerPosition();
+    if (!pos) return;
+    const target = this.tool === "select" || (this.onSelectionChange && this.tool !== "eraser")
+      ? this.selectionTarget(e.target, pos) : null;
+    if (this.tool === "select" || (this.tool === "marker" && target && e.target !== this.stage)) {
       this.textInput?.blur();
-      if (target === this.stage || target.getLayer() === this.effectsLayer || target === (this.transformer as unknown as Konva.Node)) {
+      if (!target) {
         this.clearSelection();
       } else {
-        const parent = target.getParent();
-        this.selectShape(parent instanceof Konva.Group ? parent : target);
+        this.setTool("select");
+        const dragRegistered = target.draggable() && (target === e.target || target.isAncestorOf(e.target));
+        this.selectShape(target);
+        // 按下事件已冒泡至 Stage，首次选中时补登记拖动，仍沿用 Konva 的起拖阈值。
+        if (!dragRegistered) target._createDragElement(e);
       }
       return;
     }
-    if (e.evt instanceof MouseEvent && e.evt.button !== 0) return;
-    const pos = this.stage.getPointerPosition();
-    if (!pos) return;
+    // 绘制工具下单击旧对象进入选择，拖动仍能从原有笔迹上开始新标注。
+    this.clickTarget = target;
     this.drawStart = { x: pos.x, y: pos.y };
 
     switch (this.tool) {
@@ -786,7 +873,7 @@ export class AnnotationEditor {
       case "marker": {
         // 编号气泡:点击放置,自动递增(flashot marker)
         const n = this.markerCounter++;
-        const group = new Konva.Group({ x: pos.x, y: pos.y, draggable: true });
+        const group = new Konva.Group({ x: pos.x, y: pos.y, __penWidth: this.config.strokeWidth });
         const r = Math.max(12, this.config.strokeWidth * 3);
         const bubble = new Konva.Circle({ radius: r, fill: this.config.color, stroke: "#fff", strokeWidth: 2 });
         // 编号居中:用 width/height + align/verticalAlign(offset 是锚点位秷,不是居中)
@@ -845,18 +932,16 @@ export class AnnotationEditor {
         break;
       }
       case "eraser": {
+        if (!this.hasShapes()) return;
         if (this.config.eraserMode === "stroke") {
-          // 整笔擦除:按下即命中检测,命中者隐藏(可撤销);显示虚线指示圈
-          this.pushEraserTrail(pos.x, pos.y);
-          this.eraseAt(pos.x, pos.y);
-          this.erasing = true;
+          this.eraseAlongTrail(pos.x, pos.y);
           return;
         }
         // 像素擦除:destination-out 笔画
         const line = new Konva.Line({
           points: [pos.x, pos.y],
           stroke: "rgba(0,0,0,1)",
-          strokeWidth: this.config.strokeWidth * 4,
+          strokeWidth: this.config.strokeWidth * ERASER_SCALE,
           globalCompositeOperation: "destination-out",
           lineCap: "round",
           lineJoin: "round",
@@ -937,13 +1022,13 @@ export class AnnotationEditor {
   }
 
   /** 波形线点生成(flashot lineShape=wavy 的等价实现) */
-  private wavyPoints(x0: number, y0: number, x1: number, y1: number): number[] {
+  private wavyPoints(x0: number, y0: number, x1: number, y1: number, strokeWidth: number): number[] {
     const dx = x1 - x0, dy = y1 - y0;
     const len = Math.hypot(dx, dy) || 1;
     const nx = -dy / len, ny = dx / len;
-    const seg = Math.max(10, this.config.strokeWidth * 3);
+    const seg = Math.max(10, strokeWidth * 3);
     const n = Math.max(4, Math.round(len / seg) * 2);
-    const amp = Math.max(2, this.config.strokeWidth);
+    const amp = Math.max(2, strokeWidth);
     const pts: number[] = [x0, y0];
     for (let i = 1; i < n; i++) {
       const t = i / n;
@@ -956,12 +1041,9 @@ export class AnnotationEditor {
 
   private onMove(e?: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
     // 整笔擦除:拖动时连续命中
-    if (this.erasing) {
+    if (this.eraserTrail) {
       const p = this.stage.getPointerPosition();
-      if (p) {
-        this.pushEraserTrail(p.x, p.y);
-        this.eraseAt(p.x, p.y);
-      }
+      if (p) this.eraseAlongTrail(p.x, p.y);
       return;
     }
     if (!this.drawing) return;
@@ -969,6 +1051,7 @@ export class AnnotationEditor {
     if (!pos) return;
     const shiftKey = e?.evt instanceof MouseEvent ? e.evt.shiftKey : false;
     const s = this.drawStart;
+    if (this.clickTarget && Math.hypot(pos.x - s.x, pos.y - s.y) >= 3) this.clickTarget = null;
     const node = this.drawing;
 
     if (node instanceof Konva.Group && node.getAttr("__magnifierStart")) {
@@ -1077,14 +1160,26 @@ export class AnnotationEditor {
   }
 
   private onUp() {
-    if (this.erasing) {
-      this.erasing = false;
-      this.clearEraserTrail();
+    if (this.eraserTrail) {
+      this.eraserTrail.destroy();
+      this.eraserTrail = null;
+      if (this.erasedNodes.length) {
+        this.recordHidden(this.erasedNodes);
+        this.erasedNodes = [];
+      }
       return;
     }
     if (!this.drawing) return;
     const node = this.drawing;
     this.drawing = null;
+    if (this.clickTarget) {
+      const target = this.clickTarget;
+      this.clickTarget = null;
+      node.destroy();
+      this.setTool("select");
+      this.selectShape(target);
+      return;
+    }
     if (this.tool === "text" && node instanceof Konva.Rect) {
       node.destroy();
       if (node.width() < 3 && node.height() < 3) return;
@@ -1128,6 +1223,9 @@ export class AnnotationEditor {
     }
     // 标记工具类型(序列化恢复用)
     (node as Konva.Node).setAttr("__tool", this.tool);
+    if (this.tool === "highlight") {
+      node.setAttrs({ __penWidth: this.config.strokeWidth, __highlightMode: this.config.highlightMode });
+    }
     this.records.push({ node, kind: "add" });
     this.redoStack = [];
     this.onShapeEnd?.();
@@ -1252,7 +1350,7 @@ export class AnnotationEditor {
     ta.focus({ preventScroll: true });
   }
 
-  // ---- 撤销/重做(命令语义:add 显示↔隐藏;del 隐藏↔显示;隐藏节点不导出) ----
+  // ---- 撤销/重做：删除、整笔擦除和清空共用一次隐藏操作 ----
 
   private visibleShapes() {
     return this.records.flatMap(r => r.kind === "add" && r.node.visible() ? [r.node] : []);
@@ -1264,7 +1362,11 @@ export class AnnotationEditor {
     if (!nodes.length) return;
     this.clearSelection();
     nodes.forEach(node => node.hide());
-    this.records.push({ kind: "clear", nodes });
+    this.recordHidden(nodes);
+  }
+
+  private recordHidden(nodes: Konva.Node[]) {
+    this.records.push({ kind: "hide", nodes });
     this.redoStack = [];
     this.onShapeEnd?.();
   }
@@ -1275,10 +1377,9 @@ export class AnnotationEditor {
     this.clearSelection();
     const rec = this.records.pop();
     if (!rec) return;
-    if (rec.kind === "clear") rec.nodes.forEach(node => node.show());
+    if (rec.kind === "hide") rec.nodes.forEach(node => node.show());
     else if (rec.kind === "editText") rec.node.text(rec.before);
-    else if (rec.kind === "add") rec.node.hide();
-    else rec.node.show();
+    else rec.node.hide();
     this.redoStack.push(rec);
     this.layer.batchDraw();
     this.effectsLayer.batchDraw();
@@ -1289,10 +1390,11 @@ export class AnnotationEditor {
     this.textInput?.blur();
     const rec = this.redoStack.pop();
     if (!rec) return;
-    if (rec.kind === "clear") rec.nodes.forEach(node => node.hide());
+    this.activeText = null;
+    this.clearSelection();
+    if (rec.kind === "hide") rec.nodes.forEach(node => node.hide());
     else if (rec.kind === "editText") rec.node.text(rec.after);
-    else if (rec.kind === "add") rec.node.show();
-    else rec.node.hide();
+    else rec.node.show();
     this.records.push(rec);
     this.layer.batchDraw();
     this.effectsLayer.batchDraw();
@@ -1317,7 +1419,8 @@ export class AnnotationEditor {
   }
 
   hasShapes(): boolean {
-    return this.records.some((r) => r.kind === "add" && r.node.visible())
+    // 只剩像素擦除轨迹时，贴图无需保存空白标注层。
+    return this.records.some((r) => r.kind === "add" && r.node.visible() && r.node.getAttr("__tool") !== "eraser")
       || this.hasLoadedAnnotation();
   }
 
@@ -1363,7 +1466,7 @@ export class AnnotationEditor {
           this.effectsLayer.add(tmp);
         } else this.layer.add(tmp as Konva.Shape);
         // 保持可选中/可删除语义
-        if (!(tmp instanceof Konva.Group)) tmp.draggable(false);
+        tmp.draggable(false);
         this.records.push({ node: tmp, kind: "add" });
       }
       this.layer.batchDraw();
@@ -1385,6 +1488,7 @@ export class AnnotationEditor {
   }
 
   destroy() {
+    if (this.selection) this.onSelectionChange?.(null);
     this.removeTextInput();
     this.activeText = null;
     this.stage.destroy();

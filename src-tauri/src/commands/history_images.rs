@@ -13,6 +13,7 @@ pub(super) async fn resolve(
     id: i64,
     thumbnail: bool,
 ) -> Result<String, String> {
+    let session = crate::sync::engine::session_id();
     let _permit = if thumbnail {
         Some(THUMBNAILS.acquire().await.map_err(|e| e.to_string())?)
     } else {
@@ -33,6 +34,9 @@ pub(super) async fn resolve(
         let server_id = item.server_id.ok_or("图片缺少远端记录")?;
         let (server, device, token, storage) = {
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            if session != crate::sync::engine::session_id() {
+                return Err("同步服务器已切换".into());
+            }
             let s = &guard.settings;
             if !s.is_paired || s.auth_token.is_empty() {
                 return Err("请先连接同步服务器".into());
@@ -49,6 +53,9 @@ pub(super) async fn resolve(
                 .await
                 .map_err(|e| format!("图片下载失败: {e}"))?
                 .ok_or("图片在服务端已不存在")?;
+        if session != crate::sync::engine::session_id() {
+            return Err("同步服务器已切换".into());
+        }
         if small {
             if !thumbnail {
                 return Err("未收到原图".into());
@@ -75,7 +82,8 @@ pub(super) async fn resolve(
             staged.write_all(&bytes).map_err(|e| e.to_string())?;
             let guard = state.lock().unwrap_or_else(|p| p.into_inner());
             let current = guard.history.find_by_id(id).map_err(|e| e.to_string())?;
-            if guard.settings.storage_dir != storage
+            if session != crate::sync::engine::session_id()
+                || guard.settings.storage_dir != storage
                 || guard.settings.server_url != server
                 || guard.settings.auth_token != token
                 || !current.is_some_and(|row| {

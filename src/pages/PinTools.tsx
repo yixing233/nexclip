@@ -12,13 +12,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { removePinFromGroup } from "../utils/pinGroups";
 import { FloatingToolButton, FloatingToolDivider, FloatingToolRail } from "../components/FloatingToolRail";
 import AnnotationToolbar from "../components/annotation/Toolbar";
-import { DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type Tool } from "../components/annotation/editor";
+import { DEFAULT_ANNOTATION_CONFIG, type AnnotationConfig, type AnnotationSelection, type Tool } from "../components/annotation/editor";
 
 const SCALES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 /// 可见竖条宽度(与 Rust TOOLS_W 中的左半部分对应)
 const RAIL_W = 44;
 const RAIL_H = 256;
-type PinCommand = "commit" | "cancel" | "undo" | "redo";
+type PinCommand = "commit" | "cancel" | "undo" | "redo" | "delete";
 
 type AnnotationState = {
   tool: Tool;
@@ -54,6 +54,7 @@ export default function PinTools() {
   const [copied, setCopied] = useState(false);
   const [tip, setTip] = useState<{ text: string; y: number } | null>(null);
   const [annotationTool, setAnnotationTool] = useState<Tool>("select");
+  const [annotationSelection, setAnnotationSelection] = useState<AnnotationSelection | null>(null);
   const [annotationConfig, setAnnotationConfig] = useState<AnnotationConfig>({ ...DEFAULT_ANNOTATION_CONFIG });
   const [annotationHistory, setAnnotationHistory] = useState({ canUndo: false, canRedo: false });
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -192,15 +193,21 @@ export default function PinTools() {
 
   useEffect(() => {
     const unState = listen<AnnotationState>("pin:annotation-state", ({ payload }) => {
+      setAnnotationSelection(null);
       setAnnotationTool(payload.tool);
       setAnnotationConfig(payload.config);
       setAnnotationHistory({ canUndo: payload.canUndo, canRedo: payload.canRedo });
+    });
+    const unSelection = getCurrentWindow().listen<AnnotationSelection | null>("pin:annotation-selection", ({ payload }) => {
+      setAnnotationSelection(payload);
+      if (payload) setAnnotationTool("select");
     });
     const unHistory = listen<{ canUndo: boolean; canRedo: boolean }>("pin:annotation-history", ({ payload }) => {
       setAnnotationHistory(payload);
     });
     return () => {
       void unState.then((unlisten) => unlisten());
+      void unSelection.then((unlisten) => unlisten());
       void unHistory.then((unlisten) => unlisten());
     };
   }, []);
@@ -279,6 +286,9 @@ export default function PinTools() {
         } else if (mod && !e.altKey && key === "z") {
           e.preventDefault();
           sendPinCommand(e.shiftKey ? "redo" : "undo");
+        } else if (e.key === "Delete" || e.key === "Backspace") {
+          e.preventDefault();
+          sendPinCommand("delete");
         }
         return;
       }
@@ -304,7 +314,7 @@ export default function PinTools() {
   if (!pinId) return null;
 
   const editToolbarMaxWidth = Math.min(600, Math.max(0, viewport.width - 16));
-  const editToolbarOverflowMode = editToolbarMaxWidth < 540 ? "scroll" : "wrap";
+  const editToolbarOverflowMode = editToolbarMaxWidth < 571 ? "scroll" : "wrap";
 
   return (
     <div
@@ -393,6 +403,10 @@ export default function PinTools() {
         >
           <AnnotationToolbar
             editor={null}
+            selection={annotationSelection}
+            onSelectionConfigChange={patch => {
+              void getCurrentWindow().emitTo(`pin-${pinId}`, "pin:selection-config", patch).catch(() => {});
+            }}
             tool={annotationTool}
             maxWidth={editToolbarMaxWidth}
             overflowMode={editToolbarOverflowMode}
