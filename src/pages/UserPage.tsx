@@ -402,7 +402,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
           okButtonProps={{ danger: true }}
           onConfirm={() => removeDev(r.id, r.name)}
         >
-          <Button type="text" size="small" danger icon={<Trash2 size={14} />} />
+          <Button type="text" size="small" danger icon={<Trash2 size={14} />} aria-label={`移除设备 ${r.name}`} />
         </Popconfirm>
       ),
     },
@@ -417,6 +417,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
         mode="multiple"
         allowClear
         size="small"
+        aria-label="目标设备"
         value={chatTargets}
         onChange={setChatTargets}
         placeholder="目标设备"
@@ -536,10 +537,10 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
           </Tag>
           <div style={{ flex: 1 }} />
           <Tooltip title="刷新数据">
-            <Button icon={<RefreshCw size={15} />} onClick={loadAll} shape="circle" />
+            <Button icon={<RefreshCw size={15} />} onClick={loadAll} shape="circle" aria-label="刷新数据" />
           </Tooltip>
           <Popconfirm title="确定退出当前控制台?" okText="退出" onConfirm={onLogout}>
-            <Button icon={<LogOut size={15} />} danger shape="circle" />
+            <Button icon={<LogOut size={15} />} danger shape="circle" aria-label="退出登录" />
           </Popconfirm>
         </header>
       ) : (
@@ -576,10 +577,17 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                 </Tag>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
-                <Text type="secondary" style={{ fontSize: 12 }}>用户ID:</Text>
+                {editingName ? (
+                  <label htmlFor="desktop-user-id-input" style={{ display: 'inline-flex', alignItems: 'center' }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>用户ID:</Text>
+                  </label>
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 12 }}>用户ID:</Text>
+                )}
                 {editingName ? (
                   <Space size={4}>
                     <Input
+                      id="desktop-user-id-input"
                       size="small"
                       value={nameInput}
                       onChange={(e) => setNameInput(e.target.value)}
@@ -596,7 +604,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                       {userName || uid}
                     </Text>
                     <Tooltip title="修改用户ID">
-                      <Button type="text" size="small" icon={<Pencil size={12} />} onClick={() => setEditingName(true)} />
+                      <Button type="text" size="small" icon={<Pencil size={12} />} onClick={() => setEditingName(true)} aria-label="修改用户ID" />
                     </Tooltip>
                   </Space>
                 )}
@@ -640,10 +648,10 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
           {/* 右侧全局操作 */}
           <Space size={8}>
             <Tooltip title="刷新数据">
-              <Button icon={<RefreshCw size={15} />} onClick={loadAll} shape="circle" />
+              <Button icon={<RefreshCw size={15} />} onClick={loadAll} shape="circle" aria-label="刷新数据" />
             </Tooltip>
             <Popconfirm title="确定退出当前控制台?" okText="退出" onConfirm={onLogout}>
-              <Button icon={<LogOut size={15} />} danger shape="circle" />
+              <Button icon={<LogOut size={15} />} danger shape="circle" aria-label="退出登录" />
             </Popconfirm>
           </Space>
         </div>
@@ -821,6 +829,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                             type="text"
                             size="small"
                             icon={<Copy size={14} />}
+                            aria-label={item.type === 'Image' ? `复制来自 ${item.deviceName || '远端设备'} 的图片` : `复制来自 ${item.deviceName || '远端设备'} 的文本`}
                             onClick={() => handleCopyEntry(item)}
                           />
                         </div>
@@ -892,6 +901,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 14 }}>
               {/* 搜索框 */}
               <Input
+                aria-label="搜索剪贴板记录"
                 placeholder="搜索剪贴板文本、代码或来源设备..."
                 prefix={<Search size={15} color="#9CA3AF" />}
                 value={searchQuery}
@@ -924,7 +934,18 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                         <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', lineHeight: 0 }}>
                           {o.icon}
                         </span>
-                        {!isMobile && <span style={{ lineHeight: '20px' }}>{o.title}</span>}
+                        {isMobile ? (
+                          <span
+                            style={{
+                              position: 'absolute', width: 1, height: 1, padding: 0, margin: -1,
+                              overflow: 'hidden', clip: 'rect(0, 0, 0, 0)', whiteSpace: 'nowrap', border: 0,
+                            }}
+                          >
+                            {o.title}
+                          </span>
+                        ) : (
+                          <span style={{ lineHeight: '20px' }}>{o.title}</span>
+                        )}
                       </div>
                     </Tooltip>
                   ),
@@ -935,7 +956,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
               {/* 操作按钮 (窄屏纯图标) */}
               <Space>
                 <Tooltip title="刷新">
-                  <Button icon={<RefreshCw size={14} />} onClick={() => loadHistory(searchQuery)}>
+                  <Button icon={<RefreshCw size={14} />} onClick={() => loadHistory(searchQuery)} aria-label="刷新">
                     {!isMobile && '刷新'}
                   </Button>
                 </Tooltip>
@@ -947,7 +968,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                   onConfirm={handleClearHistory}
                 >
                   <Tooltip title="清空历史">
-                    <Button danger icon={<Trash2 size={14} />}>
+                    <Button danger icon={<Trash2 size={14} />} aria-label="清空历史">
                       {!isMobile && '清空历史'}
                     </Button>
                   </Tooltip>
@@ -1083,6 +1104,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                             type="primary"
                             size="middle"
                             icon={<Copy size={15} />}
+                            aria-label={item.type === 'Image' ? `复制来自 ${item.deviceName || '远端设备'} 的图片` : `复制来自 ${item.deviceName || '远端设备'} 的文本`}
                             onClick={() => handleCopyEntry(item)}
                             style={{ borderRadius: 8 }}
                           >
@@ -1096,7 +1118,13 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                           onConfirm={() => handleDeleteEntry(item.id)}
                         >
                           <Tooltip title="删除该条记录">
-                            <Button type="text" danger icon={<Trash2 size={15} />} style={{ borderRadius: 8 }} />
+                            <Button
+                              type="text"
+                              danger
+                              icon={<Trash2 size={15} />}
+                              aria-label={`删除来自 ${item.deviceName || '远端设备'} 的记录`}
+                              style={{ borderRadius: 8 }}
+                            />
                           </Tooltip>
                         </Popconfirm>
                       </Space>
@@ -1120,10 +1148,17 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
           {isMobile && (
             <Card style={{ borderRadius: 16 }} styles={{ body: { padding: '14px 16px' } }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <Text type="secondary" style={{ fontSize: 13, flexShrink: 0 }}>用户ID</Text>
+                {editingName ? (
+                  <label htmlFor="mobile-user-id-input" style={{ flexShrink: 0 }}>
+                    <Text type="secondary" style={{ fontSize: 13 }}>用户ID</Text>
+                  </label>
+                ) : (
+                  <Text type="secondary" style={{ fontSize: 13, flexShrink: 0 }}>用户ID</Text>
+                )}
                 {editingName ? (
                   <>
                     <Input
+                      id="mobile-user-id-input"
                       size="small"
                       value={nameInput}
                       onChange={(e) => setNameInput(e.target.value)}
@@ -1146,7 +1181,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                       {userName || uid}
                     </Text>
                     <Tooltip title="修改用户ID">
-                      <Button type="text" size="small" icon={<Pencil size={13} />} onClick={() => setEditingName(true)} />
+                      <Button type="text" size="small" icon={<Pencil size={13} />} onClick={() => setEditingName(true)} aria-label="修改用户ID" />
                     </Tooltip>
                   </>
                 )}
@@ -1319,7 +1354,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                             okButtonProps={{ danger: true }}
                             onConfirm={() => removeDev(dev.id, dev.name)}
                           >
-                            <Button type="text" size="small" danger icon={<Trash2 size={15} />} />
+                            <Button type="text" size="small" danger icon={<Trash2 size={15} />} aria-label={`移除设备 ${dev.name}`} />
                           </Popconfirm>
                         </div>
                       </div>
@@ -1498,6 +1533,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                 type="primary"
                 shape="circle"
                 icon={<Send size={20} />}
+                aria-label="快速同步"
                 onClick={() => setPushOpen(true)}
                 style={{
                   position: 'fixed', right: 16, bottom: 76, width: 48, height: 48, zIndex: 90,
