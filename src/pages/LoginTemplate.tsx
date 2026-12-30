@@ -35,13 +35,15 @@ export default function LoginTemplate({ mode }: { mode: 'user' }) {
       </aside>
       <form id="clipsync-login-card" method="post" className={'entry-form entry-' + mode}>
         {secret}
-          <div>
-            <div className="entry-code-label">6 位配对码（可选）<small>10 分钟有效</small></div>
+          <fieldset className="entry-code-group">
+            <legend className="entry-code-label">
+              <span className="entry-code-label-inner">6 位配对码（可选）<small>10 分钟有效</small></span>
+            </legend>
             <div className="entry-code">
               {Array.from({length: 6}, (_, i) => <input key={i} inputMode="numeric" maxLength={6}
                 aria-label={'配对码第 ' + (i + 1) + ' 位'} autoComplete={i ? 'off' : 'one-time-code'} />)}
             </div>
-          </div>
+          </fieldset>
           <div><label htmlFor="entry-device">本设备名称（选填）</label>
             <div className="entry-field"><input id="entry-device" maxLength={32} placeholder="设备名称" /></div>
           </div>

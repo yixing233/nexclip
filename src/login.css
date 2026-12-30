@@ -39,7 +39,10 @@ html[data-theme=dark] :is(.entry-page,.entry-loading) {
 .entry-form button { display: inline-flex; align-items: center; justify-content: center; border: none; cursor: pointer; font: inherit }
 .entry-eye { background: transparent; padding: 6px; margin-right: -6px; color: inherit }
 .entry-eye[aria-pressed=false] svg:last-child,.entry-eye[aria-pressed=true] svg:first-child { display: none }
-.entry-code,.entry-code-label { display: flex; justify-content: space-between; gap: 8px }
+.entry-code-group { border: 0; margin: 0; padding: 0; min-width: 0 }
+.entry-code-label { display: block; width: 100%; padding: 0; margin: 0 }
+.entry-code, .entry-code-label-inner { display: flex; justify-content: space-between; gap: 8px }
+.entry-code-label-inner { align-items: center }
 .entry-code { justify-content: center }
 .entry-code input { max-width: 46px; height: 52px; text-align: center; font: 700 22px monospace }
 .entry-code-label small { color: var(--primary); background: #60a5fa1a; padding: 2px 6px; border-radius: 6px }

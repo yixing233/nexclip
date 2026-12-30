@@ -203,8 +203,11 @@ export default function FileTransferPanel({
         styles={{ header: { flexWrap: 'wrap', gap: 8 } }}
       >
         <div style={{ marginBottom: 12 }}>
-          <div style={{ fontSize: 12, color: '#9CA3AF', marginBottom: 4 }}>目标设备(不选 = 全员广播,无需对方确认)</div>
+          <label htmlFor="file-transfer-targets" style={{ display: 'block', fontSize: 12, color: '#9CA3AF', marginBottom: 4 }}>
+            目标设备(不选 = 全员广播,无需对方确认)
+          </label>
           <Select
+            id="file-transfer-targets"
             mode="multiple"
             allowClear
             placeholder="选择接收文件的目标设备"
