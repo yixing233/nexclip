@@ -424,12 +424,14 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
         maxTagCount="responsive"
         options={devices.map(d => ({ value: d.id, label: d.online ? d.name : d.name + '（离线）' }))}
       />
-      <a
+      <Button
+        type="link"
+        size="small"
         onClick={() => setChatTargets(onlineDevices.map(d => d.id))}
-        style={{ color: '#2563EB', whiteSpace: 'nowrap', fontSize: 12 }}
+        style={{ color: '#2563EB', whiteSpace: 'nowrap', fontSize: 12, paddingInline: 4, minHeight: 24, minWidth: 24 }}
       >
         全选在线
-      </a>
+      </Button>
     </div>
   )
 
@@ -606,7 +608,8 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
 
           {/* 中间 Tab 切换胶囊组 (桌面;移动端用底部导航栏) */}
           {!isMobile && (
-          <div
+          <nav
+            aria-label="主导航"
             style={{
               display: 'flex',
               gap: 6,
@@ -627,6 +630,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                   shape="round"
                   size="middle"
                   icon={t.icon}
+                  aria-current={activeTab === t.key ? 'page' : undefined}
                   onClick={() => setActiveTab(t.key)}
                   style={{ fontWeight: 600, fontSize: 13, height: 34 }}
                 >
@@ -634,7 +638,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                 </Button>
               </Tooltip>
             ))}
-          </div>
+          </nav>
           )}
 
           {/* 右侧全局操作 */}
@@ -975,7 +979,6 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
                 return (
                   <Card
                     key={item.id}
-                    hoverable
                     style={{
                       borderRadius: 14,
                       transition: 'all 0.2s ease',
@@ -1508,6 +1511,7 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
           )}
           {/* 底部导航栏 (图标 + 小字标签,App 标准模式) */}
           <nav
+            aria-label="主导航"
             style={{
               position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 100,
               display: 'flex', background: '#FFFFFF', borderTop: '1px solid rgba(0, 0, 0, 0.08)',
@@ -1520,18 +1524,22 @@ export default function UserPage({ refreshTick, receivedFiles, requestedFiles, r
               { key: 'files', icon: <HardDrive size={20} />, label: '文件' },
               { key: 'settings', icon: <Settings size={20} />, label: '设置' },
             ] as const).map(t => (
-              <div
+              <button
                 key={t.key}
+                type="button"
+                className="cs-mobile-nav-btn"
+                aria-current={activeTab === t.key ? 'page' : undefined}
                 onClick={() => setActiveTab(t.key)}
                 style={{
                   flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
-                  padding: '6px 0 8px', cursor: 'pointer',
+                  padding: '6px 0 8px', margin: 0, border: 'none', background: 'transparent',
+                  font: 'inherit', cursor: 'pointer',
                   color: activeTab === t.key ? '#2563EB' : '#6B7280',
                 }}
               >
                 {t.icon}
                 <span style={{ fontSize: 11, fontWeight: activeTab === t.key ? 600 : 400 }}>{t.label}</span>
-              </div>
+              </button>
             ))}
           </nav>
           {/* 快速推送底部抽屉 (高度贴合内容) */}
