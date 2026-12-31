@@ -108,6 +108,7 @@ export default function LinkToast() {
   const [card, setCard] = useState<ActiveCard | null>(null);
   const [displaySeconds, setDisplaySeconds] = useState(DEFAULT_TOAST_SECONDS);
   const [hovered, setHovered] = useState(false);
+  const [focusedWithin, setFocusedWithin] = useState(false);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const [browsers, setBrowsers] = useState<LinkBrowser[]>([]);
   const refreshBrowsersAt = useRef(0);
@@ -167,6 +168,7 @@ export default function LinkToast() {
       assignPending(null);
       setCard(null);
       setHovered(false);
+      setFocusedWithin(false);
     }
   }, [assignPending]);
 
@@ -211,7 +213,7 @@ export default function LinkToast() {
   }), [paintProgress]);
 
   const busyRole = card && pending?.revision === card.revision ? pending.role : null;
-  const paused = hovered || busyRole != null;
+  const paused = hovered || focusedWithin || busyRole != null;
   const activeRevision = card?.revision ?? 0;
   const isWebLink = card?.action.kind === "url" && card.action.primary.kind === "open_url";
 
@@ -227,6 +229,18 @@ export default function LinkToast() {
       refreshBrowsersAt.current = Date.now() + 5_000;
     });
   }, [isWebLink, activeRevision]);
+
+  useEffect(() => {
+    if (!activeRevision) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void closeCard(activeRevision);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeRevision, closeCard]);
 
   useEffect(() => {
     if (!activeRevision || paused) return;
@@ -309,6 +323,12 @@ export default function LinkToast() {
       className={`link-toast${paused ? " is-paused" : ""}`}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocusedWithin(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setFocusedWithin(false);
+        }
+      }}
       aria-busy={busyRole != null}
     >
       <div className="link-toast-header">
@@ -325,9 +345,11 @@ export default function LinkToast() {
           title={
             hovered
               ? "悬停已暂停，移开后继续"
-              : busyRole != null
-                ? "操作处理中，倒计时已暂停"
-                : "自动关闭倒计时"
+              : focusedWithin
+                ? "键盘聚焦已暂停，移出后继续"
+                : busyRole != null
+                  ? "操作处理中，倒计时已暂停"
+                  : "自动关闭倒计时"
           }
           aria-label={`剩余 ${displaySeconds} 秒${paused ? "，倒计时已暂停" : ""}`}
         >

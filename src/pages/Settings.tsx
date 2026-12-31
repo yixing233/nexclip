@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
@@ -595,6 +595,10 @@ function SyncSection({
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, margin: "10px 0 6px" }}>
                 <div
+                  className="settings-pairing-code"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`复制配对码 ${pairing.code}`}
                   style={{
                     fontSize: 34,
                     fontWeight: 700,
@@ -607,6 +611,13 @@ function SyncSection({
                   onClick={() => {
                     void navigator.clipboard.writeText(pairing.code);
                     void message.success("配对码已复制");
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void navigator.clipboard.writeText(pairing.code);
+                      void message.success("配对码已复制");
+                    }
                   }}
                 >
                   {pairing.code}
@@ -1755,6 +1766,7 @@ function HotkeyInput({
 }) {
   const [capturing, setCapturing] = useState(false);
   const [draft, setDraft] = useState(value);
+  const escapeHintId = useId();
 
   useEffect(() => {
     setDraft(value);
@@ -1781,10 +1793,20 @@ function HotkeyInput({
 
   return (
     <div className="settings-hotkey-control" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+      {capturing && (
+        <span
+          id={escapeHintId}
+          className="settings-hotkey-escape-hint"
+          style={{ fontSize: 11, color: "var(--ant-color-text-tertiary, #999)", whiteSpace: "nowrap" }}
+        >
+          按 Esc 取消
+        </span>
+      )}
       <Input
         className="settings-mono-input"
         size="small"
         readOnly
+        aria-describedby={capturing ? escapeHintId : undefined}
         style={{ width: 150, cursor: "pointer", textAlign: "center" }}
         value={capturing ? "按下组合键…" : draft}
         onFocus={() => {
@@ -1795,6 +1817,9 @@ function HotkeyInput({
           setCapturing(false);
         }}
         onKeyDown={(e) => {
+          if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+            return;
+          }
           e.preventDefault();
           if (e.key === "Escape") {
             (e.target as HTMLInputElement).blur();

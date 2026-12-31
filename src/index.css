@@ -282,6 +282,25 @@ html[color-scheme="dark"] .chat-composer {
   animation: entry-fade-up 0.22s ease-out both;
   user-select: none;
 }
+.entry-card:focus-visible {
+  outline: 2px solid var(--ant-color-primary, #2563eb);
+  outline-offset: -2px;
+}
+.entry-drag-handle {
+  border-radius: 4px;
+}
+.entry-drag-handle:focus-visible {
+  outline: 2px solid var(--ant-color-primary, #2563eb);
+  outline-offset: -1px;
+  color: var(--ant-color-primary, #2563eb);
+}
+.settings-pairing-code {
+  border-radius: 6px;
+}
+.settings-pairing-code:focus-visible {
+  outline: 2px solid var(--ant-color-primary, #2563eb);
+  outline-offset: 2px;
+}
 
 .entry-text {
   position: relative;
@@ -325,10 +344,12 @@ html[color-scheme="dark"] .chat-composer {
 .entry-text.has-remark .entry-text-content {
   visibility: hidden;
 }
-.entry-card:hover .entry-text.has-remark .entry-text-content {
+.entry-card:hover .entry-text.has-remark .entry-text-content,
+.entry-card:focus-within .entry-text.has-remark .entry-text-content {
   visibility: visible;
 }
-.entry-card:hover .entry-remark-overlay {
+.entry-card:hover .entry-remark-overlay,
+.entry-card:focus-within .entry-remark-overlay {
   visibility: hidden;
 }
 
