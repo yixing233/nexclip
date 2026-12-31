@@ -113,6 +113,17 @@ CREATE TABLE IF NOT EXISTS "Sessions" (
   if (!pairCols.has('SessionIssuedAt')) db.exec('ALTER TABLE "PairingRequests" ADD COLUMN "SessionIssuedAt" TEXT NULL');
   const actCols = new Set((db.prepare('PRAGMA table_info("Activities")').all() as { name: string }[]).map(c => c.name));
   if (!actCols.has('DeviceId')) db.exec('ALTER TABLE "Activities" ADD COLUMN "DeviceId" TEXT NULL');
+
+  // 针对高频查询与淘汰路径的增量索引(需在所有增量加列之后创建，兼容旧库平滑升级)
+  db.exec(`
+CREATE INDEX IF NOT EXISTS "IX_Entries_ImageRef" ON "Entries" ("ImageRef");
+CREATE INDEX IF NOT EXISTS "IX_Entries_UploadUserId_Id" ON "Entries" ("UploadUserId", "Id" DESC);
+CREATE INDEX IF NOT EXISTS "IX_Entries_DeviceId_Id" ON "Entries" ("DeviceId", "Id" DESC);
+CREATE INDEX IF NOT EXISTS "IX_Entries_Legacy_DeviceId_Id" ON "Entries" ("DeviceId", "Id" DESC) WHERE "UploadUserId" IS NULL;
+CREATE INDEX IF NOT EXISTS "IX_Entries_Unstarred_Id" ON "Entries" ("Id" DESC) WHERE COALESCE("Starred", 0) = 0;
+CREATE INDEX IF NOT EXISTS "IX_Devices_UserId_LastSeenAt" ON "Devices" ("UserId", "LastSeenAt" DESC);
+CREATE INDEX IF NOT EXISTS "IX_Activities_DeviceId_Id" ON "Activities" ("DeviceId", "Id" DESC);
+`);
   // 平滑修复历史遗留的 Unknown Web 平台设备
   try {
     db.exec(`
