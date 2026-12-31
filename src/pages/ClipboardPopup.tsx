@@ -30,6 +30,12 @@ import {
   type CodeTokenKind, type ScrollBookmark,
 } from "../utils/historyView";
 import { useTextOverflow } from "../utils/useTextOverflow";
+import {
+  resolveArrowSelection,
+  resolveDragHandleKeyAction,
+  resolveEntryCardKeyAction,
+  shouldWindowHandleEnterPaste,
+} from "../utils/clipboardKeyboard";
 import { defaultView, mainUiReady, saveMainView, type MainViewState } from "../ipc/lifecycle";
 
 // 分类与旧版 SelectorBar 一致
@@ -159,7 +165,16 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
   const segRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<InputRef>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const pendingFocusIdRef = useRef<number | null>(null);
   const virtualRef = useRef<HistoryVirtualListHandle>(null);
+  const focusEntryCard = useCallback((id: number) => {
+    const card = listRef.current?.querySelector<HTMLElement>(`.entry-card[data-id="${id}"]`);
+    if (!card) return false;
+    if (document.activeElement !== card) {
+      card.focus({ preventScroll: true });
+    }
+    return true;
+  }, []);
   const scrollBookmarkTimer = useRef<number | null>(null);
   const saveCurrentScrollBookmark = useCallback(() => {
     if (scrollBookmarkTimer.current != null) {
@@ -552,26 +567,49 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         if (actionFocused && target instanceof HTMLButtonElement) target.blur();
         e.preventDefault();
-        setSelectedId((cur) => {
-          const idx = items.findIndex((it) => it.id === cur);
-          const next =
-            e.key === "ArrowDown"
-              ? Math.min(items.length - 1, idx < 0 ? 0 : idx + 1)
-              : Math.max(0, idx <= 0 ? 0 : idx - 1);
-          return items[next]?.id ?? null;
-        });
-      } else if (e.key === "Enter" && !e.defaultPrevented && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey
-        && selectedId != null) {
-        if (target?.closest("button,a,[role=button],[role=menuitem],[role=tab],[role=radio],.ant-segmented-item")) {
-          return;
+        const nextId = resolveArrowSelection(
+          items.map((it) => it.id),
+          selectedId,
+          e.key,
+        );
+        if (nextId != null) {
+          if (nextId === selectedId) {
+            focusEntryCard(nextId);
+          } else {
+            pendingFocusIdRef.current = nextId;
+            setSelectedId(nextId);
+          }
         }
-        const item = items.find((it) => it.id === selectedId);
-        if (item) void paste(item);
+      } else {
+        const isInteractiveTarget = !!target?.closest(
+          "button,a,[role=button],[role=menuitem],[role=tab],[role=radio],.ant-segmented-item",
+        );
+        if (shouldWindowHandleEnterPaste(e, { batchMode, selectedId, isInteractiveTarget })) {
+          const item = items.find((it) => it.id === selectedId);
+          if (item) void paste(item);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [items, selectedId, paste, category, search, saveCurrentScrollBookmark]);
+  }, [items, selectedId, batchMode, paste, category, search, saveCurrentScrollBookmark, focusEntryCard]);
+
+  // 方向键切换选中后同步 DOM 焦点到目标卡片，避免 Enter 仍落回旧聚焦卡片。
+  useLayoutEffect(() => {
+    const pendingId = pendingFocusIdRef.current;
+    if (pendingId == null || pendingId !== selectedId) return;
+    if (focusEntryCard(pendingId)) {
+      pendingFocusIdRef.current = null;
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      if (pendingFocusIdRef.current === pendingId) {
+        focusEntryCard(pendingId);
+        pendingFocusIdRef.current = null;
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selectedId, items, focusEntryCard]);
 
   const togglePin = useCallback(async () => {
     const next = !pinned;
@@ -915,6 +953,19 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
     }
   }, []);
 
+  // 键盘无法在无鼠标按下时发起 Win32 OLE 拖放，改为复制到剪贴板供目标应用粘贴。
+  const copyForDragFallback = useCallback(async (item: HistoryItem) => {
+    try {
+      await copyItem(item.id);
+      void message.success({
+        key: "clipboard-drag-fallback",
+        content: "已复制到剪贴板，可切换目标应用粘贴",
+      });
+    } catch (error) {
+      void message.error({ key: "clipboard-write", content: `复制失败，${String(error)}` });
+    }
+  }, []);
+
 
   const openSettings = useCallback(async () => {
     try {
@@ -1154,6 +1205,7 @@ export default function ClipboardPopup({ initialView = defaultView, initialPinne
                   onEditTags={() => openTagEditor(item)}
                   onOcr={() => void runOcr(item)}
                   onDragOut={() => void dragOut(item)}
+                  onKeyboardDragOut={() => void copyForDragFallback(item)}
                   onToggleStar={() => void toggleStar(item)}
                   onDelete={() => void deleteItems([item.id])}
                 />
@@ -1493,7 +1545,7 @@ function ToolbarButton({
 function EntryCard({
   index, item, selected, batchMode, checked, onToggleCheck, onSelect, onCopy, onPaste,
   onToggleStar, onDelete, onUpdated, quickActions, loadDetail, detailRevision, tags,
-  tagRevision, loadEntryTags, onEditTags, onOcr, onDragOut,
+  tagRevision, loadEntryTags, onEditTags, onOcr, onDragOut, onKeyboardDragOut,
 }: {
   index: number;
   item: HistoryItem;
@@ -1516,6 +1568,7 @@ function EntryCard({
   onEditTags: () => void;
   onOcr: () => void;
   onDragOut: () => void;
+  onKeyboardDragOut: () => void;
 }) {
   const [hover, setHover] = useState(false);
   const [smart, setSmart] = useState<SmartAction | null>(null);
@@ -1717,12 +1770,25 @@ function EntryCard({
         data-index={index}
         tabIndex={0}
         onClick={() => batchMode ? onToggleCheck() : onSelect()}
+        onFocus={(event) => {
+          if (event.target === event.currentTarget && !batchMode) {
+            onSelect();
+          }
+        }}
         onKeyDown={(event) => {
-          if (event.target !== event.currentTarget) return;
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            if (batchMode) onToggleCheck();
-            else onSelect();
+          const action = resolveEntryCardKeyAction(event, {
+            batchMode,
+            isSelfTarget: event.target === event.currentTarget,
+          });
+          if (action === "none") return;
+          event.preventDefault();
+          if (action === "select") {
+            onSelect();
+          } else if (action === "toggle-check") {
+            onToggleCheck();
+          } else if (action === "select-and-paste") {
+            onSelect();
+            onPaste(false);
           }
         }}
         onDoubleClick={() => { if (!batchMode) onPaste(false); }}
@@ -1789,18 +1855,20 @@ function EntryCard({
                 draggable
                 role="button"
                 tabIndex={0}
-                aria-label="拖到其他应用"
-                title="按住拖到其他应用"
+                aria-label="拖到其他应用（按回车或空格复制）"
+                title="按住拖到其他应用（键盘回车/空格复制）"
                 onDragStart={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
                   onDragOut();
                 }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    onDragOut();
+                  const action = resolveDragHandleKeyAction(event);
+                  if (action === "none") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (action === "copy-fallback") {
+                    onKeyboardDragOut();
                   }
                 }}
                 onClick={(event) => event.stopPropagation()}
