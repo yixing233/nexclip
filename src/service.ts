@@ -141,18 +141,19 @@ export class SyncService {
             WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
           ) AS c`,
     ).get(...(like ? [userId, like, userId, like] : [userId, userId])) as { c: number }).c);
-    const rows = this.db.prepare(
+    if (total === 0 || offset >= total) return { items: [], total };
+    const idRows = this.db.prepare(
       like
-        ? `SELECT * FROM (
-            SELECT * FROM (
-              SELECT e.* FROM "Entries" e
+        ? `SELECT "Id" FROM (
+            SELECT "Id" FROM (
+              SELECT e."Id" FROM "Entries" e
               WHERE e."UploadUserId" = ? AND e."Text" LIKE ? ESCAPE '\\'
               ORDER BY e."Id" DESC
               LIMIT ?
             )
             UNION ALL
-            SELECT * FROM (
-              SELECT e.* FROM "Devices" d
+            SELECT "Id" FROM (
+              SELECT e."Id" FROM "Devices" d
               CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
               WHERE d."UserId" = ? AND e."UploadUserId" IS NULL AND e."Text" LIKE ? ESCAPE '\\'
               ORDER BY e."Id" DESC
@@ -161,16 +162,16 @@ export class SyncService {
           )
           ORDER BY "Id" DESC
           LIMIT ? OFFSET ?`
-        : `SELECT * FROM (
-            SELECT * FROM (
-              SELECT e.* FROM "Entries" e
+        : `SELECT "Id" FROM (
+            SELECT "Id" FROM (
+              SELECT e."Id" FROM "Entries" e
               WHERE e."UploadUserId" = ?
               ORDER BY e."Id" DESC
               LIMIT ?
             )
             UNION ALL
-            SELECT * FROM (
-              SELECT e.* FROM "Devices" d
+            SELECT "Id" FROM (
+              SELECT e."Id" FROM "Devices" d
               CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
               WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
               ORDER BY e."Id" DESC
@@ -181,7 +182,13 @@ export class SyncService {
           LIMIT ? OFFSET ?`,
     ).all(...(like
       ? [userId, like, branchLimit, userId, like, branchLimit, limit, offset]
-      : [userId, branchLimit, userId, branchLimit, limit, offset])) as unknown as EntryRow[];
+      : [userId, branchLimit, userId, branchLimit, limit, offset])) as Array<{ Id: number }>;
+    if (idRows.length === 0) return { items: [], total };
+    const pageIds = idRows.map(r => r.Id);
+    const placeholders = pageIds.map(() => '?').join(',');
+    const rows = this.db.prepare(
+      `SELECT * FROM "Entries" WHERE "Id" IN (${placeholders}) ORDER BY "Id" DESC`,
+    ).all(...pageIds) as unknown as EntryRow[];
     return { items: rows.map(r => this.toDto(r)), total };
   }
 
@@ -358,9 +365,8 @@ export class SyncService {
     const uniqueIds = [...new Set(ids.filter(id => Number.isInteger(id) && id > 0))];
     if (uniqueIds.length === 0) return 0;
     const imagesToDelete: string[] = [];
+    const deletedByDevice = new Map<string, { deviceName: string | null; count: number }>();
     let changed = 0;
-    let firstDeviceName: string | null = null;
-    let firstDeviceId: string | null = null;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const chunk of chunkArray(uniqueIds, SQL_CHUNK_SIZE)) {
@@ -373,12 +379,15 @@ export class SyncService {
             AND (e."UploadUserId" = ? OR (e."UploadUserId" IS NULL AND d."UserId" = ?))
         `).all(...chunk, userId, userId) as Array<{ Id: number; ImageRef: string | null; DeviceId: string; DeviceName: string | null }>;
         if (authorized.length === 0) continue;
-        if (firstDeviceId === null) {
-          firstDeviceId = authorized[0].DeviceId;
-          firstDeviceName = authorized[0].DeviceName;
-        }
         for (const row of authorized) {
           if (row.ImageRef) imagesToDelete.push(row.ImageRef);
+          const stats = deletedByDevice.get(row.DeviceId);
+          if (stats) {
+            stats.count += 1;
+            if (!stats.deviceName && row.DeviceName) stats.deviceName = row.DeviceName;
+          } else {
+            deletedByDevice.set(row.DeviceId, { deviceName: row.DeviceName, count: 1 });
+          }
         }
         const authIds = authorized.map(r => r.Id);
         const delPlaceholders = authIds.map(() => '?').join(',');
@@ -386,7 +395,10 @@ export class SyncService {
         changed += Number(res.changes);
       }
       if (changed > 0) {
-        this.addActivity('delete', firstDeviceName ?? '?', `删除了 ${changed} 条剪贴板记录`, dbNow(), firstDeviceId);
+        const now = dbNow();
+        for (const [deviceId, stats] of deletedByDevice) {
+          this.addActivity('delete', stats.deviceName ?? '?', `删除了 ${stats.count} 条剪贴板记录`, now, deviceId);
+        }
         this.trimHistory(imagesToDelete);
       }
       this.db.exec('COMMIT');

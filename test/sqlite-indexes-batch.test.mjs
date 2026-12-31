@@ -53,12 +53,18 @@ async function makeEnv(t, maxHistoryCount = 1000) {
 test('openDb idempotently creates indexes on fresh and legacy-upgraded databases without backfilling UploadUserId', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'nexclip-upgrade-'));
   const dbPath = join(dir, 'legacy.db');
+  let legacy = null;
+  let db1 = null;
+  let db2 = null;
   t.after(async () => {
+    for (const handle of [db2, db1, legacy]) {
+      try { handle?.close(); } catch { /* already closed */ }
+    }
     await rm(dir, { recursive: true, force: true });
   });
 
   // Simulate an older EF Core / legacy SQLite DB missing incremental columns
-  const legacy = new DatabaseSync(dbPath);
+  legacy = new DatabaseSync(dbPath);
   legacy.exec(`
     CREATE TABLE "Entries" (
       "Id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -95,10 +101,10 @@ test('openDb idempotently creates indexes on fresh and legacy-upgraded databases
   cfg.databasePath = dbPath;
 
   // First open upgrades schema and creates indexes; second open is idempotent
-  const db1 = openDb(cfg);
+  db1 = openDb(cfg);
   db1.close();
-  const db2 = openDb(cfg);
-  t.after(() => db2.close());
+  db1 = null;
+  db2 = openDb(cfg);
 
   const indexes = new Set(
     db2.prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all().map((r) => r.name),
@@ -164,17 +170,17 @@ test('EXPLAIN QUERY PLAN uses index SEARCH (no SCAN e / SCAN Entries) for hot qu
         CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
         WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
       ) AS c`,
-    getHistory_rows: `
-      SELECT * FROM (
-        SELECT * FROM (
-          SELECT e.* FROM "Entries" e
+    getHistory_page_ids: `
+      SELECT "Id" FROM (
+        SELECT "Id" FROM (
+          SELECT e."Id" FROM "Entries" e
           WHERE e."UploadUserId" = ?
           ORDER BY e."Id" DESC
           LIMIT ?
         )
         UNION ALL
-        SELECT * FROM (
-          SELECT e.* FROM "Devices" d
+        SELECT "Id" FROM (
+          SELECT e."Id" FROM "Devices" d
           CROSS JOIN "Entries" e ON e."DeviceId" = d."Id"
           WHERE d."UserId" = ? AND e."UploadUserId" IS NULL
           ORDER BY e."Id" DESC
@@ -183,6 +189,10 @@ test('EXPLAIN QUERY PLAN uses index SEARCH (no SCAN e / SCAN Entries) for hot qu
       )
       ORDER BY "Id" DESC
       LIMIT ? OFFSET ?`,
+    getHistory_page_rows: `
+      SELECT * FROM "Entries"
+      WHERE "Id" IN (?, ?, ?)
+      ORDER BY "Id" DESC`,
     trimHistory: `
       SELECT "Id", "ImageRef" FROM "Entries"
       WHERE COALESCE("Starred", 0) = 0 AND "Id" > 0
@@ -248,6 +258,14 @@ test('legacy UploadUserId IS NULL ownership works across read, batch, clear, and
   const hist = svc.getHistory(0, 10, user1, null);
   assert.equal(hist.total, 2);
   assert.deepEqual(hist.items.map((x) => x.id), [legacyId, modern.id]);
+
+  // Deep-page pagination (offset=1, limit=1) and past-end pagination (offset=2)
+  const histPage2 = svc.getHistory(1, 1, user1, null);
+  assert.equal(histPage2.total, 2);
+  assert.deepEqual(histPage2.items.map((x) => x.id), [modern.id]);
+  const histPastEnd = svc.getHistory(2, 10, user1, null);
+  assert.equal(histPastEnd.total, 2);
+  assert.deepEqual(histPastEnd.items, []);
 
   // Text search works across both branches
   const searchLegacy = svc.getHistory(0, 10, user1, 'legacy');
@@ -322,6 +340,91 @@ test('batchDeleteEntries runs transactionally, chunks >500 IDs, deletes images, 
   trimCalls = 0;
   assert.equal(svc.batchDeleteEntries(user1, [imgOther.id, 8888888]), 0);
   assert.equal(trimCalls, 0);
+});
+
+test('batchDeleteEntries logs per-device delete activities for mixed devices and cleans up images', async (t) => {
+  const { db, cfg, svc } = await makeEnv(t, 100);
+  const p1 = svc.pair('', 'dev-a', 'Desktop A', null, 'Windows', null, cfg.enrollmentCode);
+  const invite = svc.generatePairingCode({ kind: 'device', id: 'dev-a', tokenHash: svc.getDevice('dev-a').Token });
+  svc.pair(invite.code, 'dev-b', 'Phone B', null, 'Android', null, cfg.enrollmentCode);
+  const pOther = svc.pair('', 'dev-other', 'Other PC', null, 'Linux', null, cfg.enrollmentCode);
+  const user1 = p1.userId;
+
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const a1 = svc.uploadText('from-a-1', null, 'dev-a', 'Desktop A', 'Windows', null, null, false).entry;
+  const aImg = svc.uploadImage('a.png', Buffer.concat([png, Buffer.from([11])]), 'dev-a', 'Desktop A', null);
+  const b1 = svc.uploadText('from-b-1', null, 'dev-b', 'Phone B', 'Android', null, null, false).entry;
+  const b2 = svc.uploadText('from-b-2', null, 'dev-b', 'Phone B', 'Android', null, null, false).entry;
+  const bImg = svc.uploadImage('b.png', Buffer.concat([png, Buffer.from([22])]), 'dev-b', 'Phone B', null);
+  const otherImg = svc.uploadImage('other.png', Buffer.concat([png, Buffer.from([33])]), 'dev-other', 'Other PC', null);
+
+  assert.ok(existsSync(join(cfg.imageStoragePath, aImg.imageRef)));
+  assert.ok(existsSync(join(cfg.imageStoragePath, bImg.imageRef)));
+  assert.ok(existsSync(join(cfg.imageStoragePath, otherImg.imageRef)));
+
+  const changed = svc.batchDeleteEntries(user1, [a1.id, aImg.id, b1.id, b2.id, bImg.id, otherImg.id]);
+  assert.equal(changed, 5);
+
+  // Verify separate delete activities recorded per real device with exact counts
+  const deleteActs = db.prepare(`
+    SELECT "DeviceId", "DeviceName", "Content"
+    FROM "Activities"
+    WHERE "Action" = 'delete'
+    ORDER BY "DeviceId" ASC
+  `).all().map((r) => ({ ...r }));
+  assert.deepEqual(deleteActs, [
+    { DeviceId: 'dev-a', DeviceName: 'Desktop A', Content: '删除了 2 条剪贴板记录' },
+    { DeviceId: 'dev-b', DeviceName: 'Phone B', Content: '删除了 3 条剪贴板记录' },
+  ]);
+
+  // Verify images for both deleted devices were cleaned up while other user's image remains
+  assert.equal(existsSync(join(cfg.imageStoragePath, aImg.imageRef)), false);
+  assert.equal(existsSync(join(cfg.imageStoragePath, bImg.imageRef)), false);
+  assert.equal(existsSync(join(cfg.imageStoragePath, otherImg.imageRef)), true);
+  assert.ok(svc.getById(otherImg.id));
+  assert.equal(svc.getHistory(0, 10, pOther.userId, null).total, 1);
+});
+
+test('batchDeleteEntries rolls back DB changes and preserves image files on mid-transaction failure', async (t) => {
+  const { db, cfg, svc } = await makeEnv(t, 100);
+  const p1 = svc.pair('', 'dev-a', 'Desktop A', null, 'Windows', null, cfg.enrollmentCode);
+  const invite = svc.generatePairingCode({ kind: 'device', id: 'dev-a', tokenHash: svc.getDevice('dev-a').Token });
+  svc.pair(invite.code, 'dev-b', 'Phone B', null, 'Android', null, cfg.enrollmentCode);
+  const user1 = p1.userId;
+
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const aImg = svc.uploadImage('rollback-a.png', Buffer.concat([png, Buffer.from([41])]), 'dev-a', 'Desktop A', null);
+  const bImg = svc.uploadImage('rollback-b.png', Buffer.concat([png, Buffer.from([42])]), 'dev-b', 'Phone B', null);
+  const aText = svc.uploadText('keep-on-rollback', null, 'dev-a', 'Desktop A', 'Windows', null, null, false).entry;
+
+  const origTrim = svc.trimHistory.bind(svc);
+  svc.trimHistory = () => {
+    throw new Error('simulated trim failure');
+  };
+
+  assert.throws(
+    () => svc.batchDeleteEntries(user1, [aImg.id, bImg.id, aText.id]),
+    /simulated trim failure/,
+  );
+
+  // Entries must be restored by ROLLBACK
+  assert.ok(svc.getById(aImg.id), 'aImg entry must survive rollback');
+  assert.ok(svc.getById(bImg.id), 'bImg entry must survive rollback');
+  assert.ok(svc.getById(aText.id), 'aText entry must survive rollback');
+
+  // No delete activity may be committed
+  const deleteActs = db.prepare(`SELECT * FROM "Activities" WHERE "Action" = 'delete'`).all();
+  assert.equal(deleteActs.length, 0, 'no delete activity should be committed after rollback');
+
+  // Image files must NOT have been deleted since COMMIT never happened
+  assert.equal(existsSync(join(cfg.imageStoragePath, aImg.imageRef)), true, 'aImg file must remain after rollback');
+  assert.equal(existsSync(join(cfg.imageStoragePath, bImg.imageRef)), true, 'bImg file must remain after rollback');
+
+  // Restore trimHistory and confirm DB is clean (not stuck in a transaction) and delete now succeeds
+  svc.trimHistory = origTrim;
+  assert.equal(svc.batchDeleteEntries(user1, [aImg.id, bImg.id, aText.id]), 3);
+  assert.equal(existsSync(join(cfg.imageStoragePath, aImg.imageRef)), false);
+  assert.equal(existsSync(join(cfg.imageStoragePath, bImg.imageRef)), false);
 });
 
 test('POST /api/clipboard/batch endpoint returns exact changed count for mixed authorized and unauthorized IDs', async (t) => {
